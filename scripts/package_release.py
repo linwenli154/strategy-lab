@@ -3,7 +3,8 @@ from pathlib import Path
 from zipfile import ZipFile,ZIP_DEFLATED
 import hashlib
 import json
-import shutil
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 root=Path(__file__).resolve().parents[1]
 dest=root/'output/release';dest.mkdir(parents=True,exist_ok=True)
@@ -13,7 +14,9 @@ for directory,suffixes in [('assets/fonts',{'.ttf','.txt','.md'}),('data',{'.csv
     files.extend(p for p in (root/directory).rglob('*') if p.is_file() and p.suffix in suffixes and '__pycache__' not in p.parts)
 files=sorted(set(files));missing=[str(p) for p in files if not p.exists()]
 if missing: raise SystemExit('Missing required release files: '+str(missing))
-manifest={'release':'2.1','prepared_on':'2026-12-08','status':'local_verified_not_deployed','deployment':{'url':'https://linwenli-strategy-lab.streamlit.app/','repository':'linwenli154/strategy-lab','branch':'main','entrypoint':'app.py'},'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
+# This is a new local package, not proof that every packaged byte is already online.
+# Documentation may be updated locally after the verified production deployment.
+manifest={'release':'2.1','prepared_on':datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat(),'status':'post_deployment_local_package','deployment':{'url':'https://linwenli-strategy-lab.streamlit.app/','repository':'linwenli154/strategy-lab','branch':'main','entrypoint':'app.py','deployed_on':'2026-12-10','verified_commit':'051ffe22384237e994a28f2fc9a20400c0d89bc2','pull_request':'https://github.com/linwenli154/strategy-lab/pull/1','verification':'cloud_demo_verified_via_embed_url','root_access':'blocked_by_source_ip_in_current_proxy_network','real_model_calls':0,'real_search_calls':0},'package_note':'Local package prepared after the recorded deployment; these file hashes do not by themselves prove the package matches the deployed commit.','files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
 archive=dest/'Strategy-Lab-2.1-deploy.zip'
 with ZipFile(archive,'w',ZIP_DEFLATED) as z:
     for p in files:z.write(p,p.relative_to(root))
