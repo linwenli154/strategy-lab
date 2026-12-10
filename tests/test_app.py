@@ -51,6 +51,22 @@ def test_missing_credentials_no_request_no_demo_substitution():
     assert '缺少' in p['start_error'] and not at.exception
 
 
+def test_new_research_after_demo_selects_project_without_widget_warning():
+    with patch('streamlit.elements.lib.policies._shown_default_value_warning',False):
+        at=start(); button(at,'快速体验').click().run()
+        demo_id=at.session_state['active_project']
+        at.radio(key='page').set_value('工作台').run()
+        next(x for x in at.text_area if x.label=='研究问题').set_value('核验另一家企业的公开财报')
+        with patch('providers.post_json') as api:
+            button(at,'开始自动研究').click().run()
+            api.assert_not_called()
+        new_id=at.session_state['active_project']
+        assert new_id!=demo_id
+        assert at.selectbox(key='project_selector').value==new_id
+        assert not at.exception
+        assert not any('Session State API' in x.value for x in at.warning)
+
+
 def test_demo_assistant_no_model_and_project_restore():
     at=start(); button(at,'快速体验').click().run()
     demo_id=at.session_state['active_project']
