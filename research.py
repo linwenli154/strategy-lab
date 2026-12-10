@@ -62,42 +62,40 @@ def fetch_models():
 
 def render_connection():
     import streamlit as st
-    with st.expander('模型与连接 · 选择你的 AI', expanded=False):
-        a,b,c=st.columns([1,1.4,1.3])
-        with a:
-            provider=st.selectbox('AI 服务商',['OpenRouter','DeepSeek'],key='provider',on_change=lambda: st.session_state.pop('research_api_key',None))
-            st.caption('OpenRouter 可选择多家模型；DeepSeek 使用官方直连接口。')
-        with b:
-            if provider=='OpenRouter':
-                free=st.toggle('仅免费推理模型',value=True)
-                options={'openrouter/free':'免费模型 · 自动分配'} if free else {'openai/gpt-4.1-mini':'OpenAI · GPT-4.1 mini','anthropic/claude-sonnet-4':'Anthropic · Claude Sonnet 4','google/gemini-2.5-flash':'Google · Gemini 2.5 Flash'}
-                if free:
-                    options.update(st.session_state.get('free_catalog',{}))
-                    if st.button('刷新免费模型列表'):
-                        try:
-                            st.session_state['free_catalog']=fetch_models()
-                            st.rerun()
-                        except Exception:
-                            st.warning('暂时无法获取目录，可使用免费自动分配或手动填写型号。')
-                options['custom']='手动填写模型型号'
-                selected=st.selectbox('模型型号',list(options),format_func=lambda x:options[x],key=f'model_{provider}_{free}')
-                model=st.text_input('模型 ID',placeholder='服务商控制台中的完整型号') if selected=='custom' else selected
-            else:
-                selected=st.selectbox('模型型号',['deepseek-flash','deepseek-v4-pro','自定义型号'])
-                model=st.text_input('模型 ID') if selected=='自定义型号' else selected
-        with c:
-            st.text_input(f'{provider} API key',type='password',key='research_api_key')
-            links={'OpenRouter':'https://openrouter.ai/settings/keys','DeepSeek':'https://platform.deepseek.com/api_keys'}
-            st.link_button('获取密钥 ↗',links[provider])
-            st.button('清除密钥',on_click=lambda: st.session_state.pop('research_api_key',None))
-        online=st.toggle('联网检索 · 获取最新公开信息',value=False,key=f'online_{provider}',disabled=provider!='OpenRouter')
-        if provider!='OpenRouter':
-            st.caption('此直连模式暂未接入搜索，只分析已有知识与输入材料，不提供最新动态。')
-        elif online:
-            st.caption('联网搜索单独计费，即使选择免费模型也可能产生费用。')
+    st.markdown('### AI 连接')
+    connected=bool(st.session_state.get('research_api_key','').strip())
+    st.caption('密钥已填写 · 尚不代表验证成功' if connected else '未配置 · 财务计算与模拟仍可使用')
+    with st.expander('设置服务商与密钥', expanded=not connected):
+        provider=st.selectbox('AI 服务商',['OpenRouter','DeepSeek'],key='provider',on_change=lambda: st.session_state.pop('research_api_key',None))
+        st.text_input(f'{provider} API key',type='password',key='research_api_key')
+        if provider=='OpenRouter':
+            free=st.toggle('仅免费推理模型',value=True,key='free_models_only')
+            options={'openrouter/free':'免费模型 · 自动分配'} if free else {'openai/gpt-4.1-mini':'OpenAI · GPT-4.1 mini','anthropic/claude-sonnet-4':'Anthropic · Claude Sonnet 4','google/gemini-2.5-flash':'Google · Gemini 2.5 Flash'}
+            if free:
+                options.update(st.session_state.get('free_catalog',{}))
+            options['custom']='手动填写模型型号'
+            selected=st.selectbox('模型型号',list(options),format_func=lambda x:options[x],key=f'model_{provider}_{free}')
+            model=st.text_input('模型 ID',key='custom_openrouter_model') if selected=='custom' else selected
+            if free and st.button('刷新免费模型列表'):
+                try:
+                    st.session_state['free_catalog']=fetch_models()
+                    st.rerun()
+                except Exception:
+                    st.warning('目录暂不可用，可继续使用免费自动分配。')
         else:
-            st.caption('未启用搜索：提供非实时分析，不宣称掌握最新动态。免费模型需要 API key，受平台额度和可用性限制。')
-        st.caption('密钥仅保留于当前会话；切换服务商会清除密钥。研究问题将发送给所选服务商，上传的财务文件不会发送。')
+            selected=st.selectbox('模型型号',['deepseek-flash','deepseek-v4-pro','自定义型号'])
+            model=st.text_input('模型 ID',key='custom_deepseek_model') if selected=='自定义型号' else selected
+        links={'OpenRouter':'https://openrouter.ai/settings/keys','DeepSeek':'https://platform.deepseek.com/api_keys'}
+        st.link_button('获取密钥',links[provider])
+        st.button('清除密钥',on_click=lambda: st.session_state.pop('research_api_key',None))
+        st.caption('仅当前会话保留密钥；切换服务商会清除。不会发送上传的财务文件。')
+    online=st.toggle('联网检索',value=False,key=f'online_{provider}',disabled=provider!='OpenRouter')
+    if online and provider=='OpenRouter':
+        st.caption('搜索可能额外收费，包含免费模型。生成或发送时才调用。')
+    elif provider!='OpenRouter':
+        st.caption('当前直连尚未接入搜索，回答为非实时分析。')
+    else:
+        st.caption('当前不联网，无法核实最新动态。免费模型有额度限制。')
     return provider, model, online
 
 def show_answer(report):
@@ -118,64 +116,107 @@ def show_answer(report):
 
 def render_research(company, identity, config, scope='公司研究', context=''):
     import streamlit as st
+    from workflow import remember_widget, report_context
     provider, model, online=config
     session_key=(company,identity,scope)
     reports=st.session_state.setdefault('research_reports',{})
     chats=st.session_state.setdefault('research_chats',{})
     history=chats.setdefault(session_key,[])
+    versions=st.session_state.setdefault('report_versions',{}).setdefault(session_key,[])
+    pending=st.session_state.setdefault('pending_questions',{})
     prompts={
         '公司研究':'请重点研究公司当前经营问题、竞争环境和战略选择。',
-        '财务分析':'检索该公司最新可获得的年度财报及上一年度可比数据，逐项列出营业收入、营业成本、净利润、币种、单位、报告期和原文链接。不要把季度与年度混用。无法核实则写缺失。最后在 csv 代码块提供可核实的完整年度数据，列名仅为：期间,营业收入,营业成本,净利润；金额统一为财报原币种的元，期间为YYYY。不确定的行不要输出。',
-        '情景模拟':'检索该公司的产品定价、公开销量及成本信息，明确分部与报告期。列出哪些参数是已披露事实、哪些只能是假设，不得用集团成本直接代替单件成本。提出三种情景及可验证的经营建议。'}
-    question=st.text_input('本次研究重点',placeholder='输入你关心的问题，也可以直接生成分析',key=f'focus_{scope}',max_chars=2000)
-    run=st.button('开始研究 ↗',type='primary',key=f'run_{scope}')
+        '财务分析':'检索最新可得年度财报及上一年可比数据，列营业收入、营业成本、净利润、币种、单位、报告期、原文链接。不得混合季度和年度。不确定写缺失。最后在 csv 代码块提供完整且可核实的年度数据：期间,营业收入,营业成本,净利润；统一为原币种的元，期间YYYY。不确定的行不要输出。',
+        '情景模拟':'检索公司产品定价、公开销量及成本，明确分部和报告期。区分披露事实与假设，不得用集团成本代替单件成本。给出三种情景与可验证建议。'}
     key=st.session_state.get('research_api_key','').strip()
     def ready():
-        missing=[label for label,value in [('公司名称',company),('公司标识',identity),('模型型号',model),('API key',key)] if not value.strip()]
+        missing=[label for label,value in [('侧栏公司名称',company),('侧栏公司标识',identity),('侧栏模型型号',model),('侧栏 API key',key)] if not value.strip()]
         if missing:
             st.error('请先填写：'+'、'.join(missing)+'。')
             return False
         return True
-    if run and ready():
-        with st.spinner('正在研究公司资料…'):
-            try:
-                report=research(company,identity,key,model,prompts[scope]+'\n'+question+'\n'+context,provider,online)
-                reports[session_key]=report
-                chats[session_key]=[]
-                history=chats[session_key]
-            except ValueError as exc:
-                st.error(str(exc))
-            except Exception:
-                st.error('服务暂时不可用，请稍后重试。')
+    if not key:
+        st.info('先在左侧填写 AI 密钥，再生成报告或提问。也可以直接使用财务样例和情景模拟。')
+    label='联网研究' if online and provider=='OpenRouter' else '非实时分析'
+    st.caption(f'本次调用：{company or "未选择公司"} · {provider} / {model} · {label}')
     report=reports.get(session_key)
-    if report:
-        show_answer(report)
-        st.download_button('导出报告 ↓',report['content'],file_name='company_research.md',key=f'download_{scope}')
-    else:
-        st.caption('尚未生成研究。可先生成报告，或直接在下方提问。')
-    st.subheader('继续对话')
-    st.caption(f'当前对话：{company or "未选择公司"} · {scope}。每次发送使用上方当前模型与联网设置，可能计费。上下文包含报告和最近 6 轮对话；新报告会开始新的对话。')
-    if history and st.button('清空当前对话',key=f'clear_chat_{scope}'):
-        chats[session_key]=[]
-        history=chats[session_key]
-    for message in history:
-        with st.chat_message(message['role']):
-            if message['role']=='assistant':
-                show_answer(message['report'])
-            else:
-                st.markdown(message['content'])
-    followup=st.chat_input('继续追问：为什么？还有哪些方案？需要验证什么？',key=f'chat_{scope}',max_chars=4000)
-    if followup and ready():
-        with st.chat_message('user'):
-            st.markdown(followup)
-        with st.chat_message('assistant'):
-            with st.spinner('正在分析你的问题…'):
+    with st.expander('更新研究报告' if report else '生成研究报告',expanded=not bool(report)):
+        question=st.text_area('本次研究重点',placeholder='例如：增长放缓由什么驱动？哪些战略更值得验证？',max_chars=2000,**remember_widget(st,f'focus_{session_key}',''))
+        if report:
+            st.caption('更新成功后保留旧报告和已有对话；不会因切换页面自动调用。')
+        if st.button('更新报告' if report else '开始研究',type='primary',key=f'run_{scope}') and ready():
+            with st.spinner('正在生成报告，通常需要几十秒…'):
                 try:
-                    answer=research(company,identity,key,model,followup,provider,online,history=history,context=(report['content'] if report else '')+'\n'+context)
-                    history.extend([{'role':'user','content':followup},{'role':'assistant','content':answer['content'],'report':answer}])
-                    show_answer(answer)
+                    updated=research(company,identity,key,model,prompts[scope]+'\n'+question,provider,online)
+                    if report:
+                        versions.append(dict(report))
+                    reports[session_key]=updated
+                    st.rerun()
                 except ValueError as exc:
-                    st.error(str(exc)+' 本次追问未保存，请重新发送。')
+                    st.error(str(exc))
                 except Exception:
-                    st.error('请求失败，本次追问未保存，请重新发送。')
+                    st.error('服务暂时不可用，研究重点和已有报告已保留。')
+    conversation,report_tab=st.tabs(['研究对话','研究报告'])
+    with report_tab:
+        if report:
+            selected=report
+            if versions:
+                options=list(range(len(versions)+1))
+                chosen=st.selectbox('报告版本',options,index=len(versions),format_func=lambda n: '当前报告 · '+report['time'] if n==len(versions) else f'历史版本 {n+1} · '+versions[n]['time'],key=f'version_{session_key}_{len(versions)}')
+                selected=report if chosen==len(versions) else versions[chosen]
+            show_answer(selected)
+            st.download_button('下载此报告',selected['content'],file_name='company_research.md',key=f'download_{scope}')
+        else:
+            st.caption('还没有报告。可以先直接对话，或在上方生成完整研究报告。')
+    with conversation:
+        st.caption('回答会参考本公司各模块已生成报告及最近六轮对话；不包含上传文件。每次发送可能计费。')
+        if history:
+            with st.expander('对话记录管理'):
+                transcript='\n\n'.join(('用户：' if m['role']=='user' else 'AI：')+m['content'] for m in history)
+                st.download_button('下载对话记录',transcript,'research_chat.md',key=f'export_chat_{scope}')
+                if st.checkbox('确认清空当前公司在本模块的对话',key=f'confirm_clear_{session_key}'):
+                    if st.button('清空当前对话',key=f'clear_chat_{scope}'):
+                        chats[session_key]=[]
+                        pending.pop(session_key,None)
+                        st.rerun()
+        for message in history:
+            with st.chat_message(message['role']):
+                if message['role']=='assistant':
+                    show_answer(message['report'])
+                else:
+                    st.markdown(message['content'])
+        if not history:
+            st.write('可以直接提问，不必先生成整篇报告。')
+        draft_key=f'draft_{session_key}'
+        if not history:
+            def choose_question(text):
+                st.session_state[draft_key]=text
+                st.session_state.setdefault('workflow_preferences',{})[draft_key]=text
+            for col,text in zip(st.columns(3),['这家公司最需要解决什么问题？','比较两条可能的增长路径','有哪些证据还不足以支持结论？']):
+                col.button(text,on_click=choose_question,args=(text,),key=f'quick_{scope}_{text}')
+        followup=st.text_area('输入问题',placeholder='继续追问，或开始一个新的分析角度…',max_chars=4000,**remember_widget(st,draft_key,''))
+        send=st.button('发送问题',type='primary',key=f'send_{scope}')
+        retry=False
+        if session_key in pending:
+            st.warning('上次请求失败，问题已保留：'+pending[session_key])
+            retry=st.button('重试上次问题',key=f'retry_{scope}')
+        text=pending.get(session_key,'') if retry else followup.strip()
+        if (send or retry):
+            if not text:
+                st.error('请先输入问题。')
+            elif ready():
+                with st.spinner('正在回答…'):
+                    try:
+                        answer=research(company,identity,key,model,text,provider,online,history=history,context=report_context(reports,company,identity,scope)+'\n'+context)
+                        history.extend([{'role':'user','content':text},{'role':'assistant','content':answer['content'],'report':answer}])
+                        pending.pop(session_key,None)
+                        st.session_state['workflow_preferences'][draft_key]=''
+                        st.session_state['clear_next_draft']=draft_key
+                        st.rerun()
+                    except ValueError as exc:
+                        pending[session_key]=text
+                        st.error(str(exc)+' 问题已保留，可再次发送。')
+                    except Exception:
+                        pending[session_key]=text
+                        st.error('服务响应异常，问题与对话已保留。')
     return report
