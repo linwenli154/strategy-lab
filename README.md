@@ -2,9 +2,11 @@
 
 AI 驱动的企业战略与经营决策。以 `docs/SPEC_2_1.md` 为最新需求，在原 Streamlit 项目上重构。
 
-**交付状态：本地实现和自动化测试已完成，原线上应用尚未更新。真实模型端到端验收待有效凭据和可访问网络。当前对外称 AI 辅助研究平台。**
+**交付状态（2026-12-10）：2.1 已发布到原 Streamlit 应用，本地 96 项自动化测试通过（2026-12-10 回归；此前为 95 项）。云端快速体验、计算、演示追问和报告下载已复测；真实模型与 Tavily 端到端验收仍待有效凭据、调用授权和可访问网络。当前对外称 AI 辅助研究平台。**
 
 原地址保留：[Strategy Lab](https://linwenli-strategy-lab.streamlit.app/)。更新同一 GitHub 仓库 `linwenli154/strategy-lab` 的 `main` 分支、入口 `app.py`；不新建 Streamlit 应用。
+
+发布经 [PR #1](https://github.com/linwenli154/strategy-lab/pull/1) 合并，提交为 `fa6771447f36e8c3840caf6c3e1072c78b45c5dc`。本次云端复测使用同域 `/?embed=true` 显示的 2.1 页面；当前代理网络下，普通根地址访问仍在 `share.streamlit.io` 认证跳转遇到 `source IP address not allowed`。这项网络问题尚未解决，不能据此承诺所有网络均可直接打开。详见 `docs/DEPLOY.md` 和 `docs/ACCEPTANCE.md`。云端无密钥研究中发现的项目选择器警告已修复，补丁 `051ffe22384237e994a28f2fc9a20400c0d89bc2` 已发布并在线复测通过。
 
 ## 启动
 
