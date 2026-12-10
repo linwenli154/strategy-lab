@@ -27,7 +27,9 @@ with st.sidebar:
     if st.session_state['projects']:
         ids=list(st.session_state['projects'])
         labels={i:('体验 · ' if item['mode']=='demo' else '')+item['company']+' / '+item['question'][:14] for i,item in st.session_state['projects'].items()}
-        selected=st.selectbox('当前研究项目',ids,index=ids.index(p['id']) if p else 0,format_func=lambda i:labels[i],key='project_selector')
+        if st.session_state.get('project_selector') not in ids:
+            st.session_state['project_selector']=p['id'] if p else ids[0]
+        selected=st.selectbox('当前研究项目',ids,index=None,format_func=lambda i:labels[i],key='project_selector')
         if p is None or selected!=p['id']:
             st.session_state['active_project']=selected; st.rerun()
     st.button('模型与连接',on_click=connection_dialog,use_container_width=True)
