@@ -172,7 +172,9 @@ def result_view(p):
         if candidates:
             chosen=st.selectbox('请选择研究对象',candidates,format_func=lambda x:str(x),key='entity_'+p['id'])
             if st.button('确认研究对象'):
-                confirm_entity(run,chosen); st.rerun()
+                confirm_entity(run,chosen)
+                p['company']=run['company']; p['identity']=run['identity']
+                st.rerun()
     if run.get('report'):
         if run.get('status') not in ('completed','complete'): st.caption('以下为已取得的阶段性结果。')
         if run.get('data_stale'): st.warning('数据或经营假设已变化，下面的 AI 判断基于之前的数据；请继续追问以更新分析。')
