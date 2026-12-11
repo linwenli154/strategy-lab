@@ -137,7 +137,7 @@ def _safe_diagnostics(value, secret=""):
     routing = value.get('routing')
     if isinstance(routing, dict) and isinstance(routing.get('attempts'), list):
         attempts = []
-        for item in routing['attempts'][:3]:
+        for item in routing['attempts'][:5]:
             if not isinstance(item, dict):
                 continue
             safe = {}
@@ -278,7 +278,7 @@ def _service_http_error(status, body=b""):
         401: ("authentication_failed", "密钥无效、已过期或与当前平台不匹配，请重新检查连接。"),
         402: ("quota_exhausted", "服务账户额度不足，请检查余额或预算。"),
         403: ("access_denied", "服务拒绝当前权限、地域或来源网络；请核对密钥地域和模型开通状态。"),
-        404: ("model_unavailable", "模型或地址不存在，或当前账户无权使用，请检查型号和接口地址。"),
+        404: ("model_unavailable", "当前型号或接口没有符合权限、隐私和参数要求的可用服务。"),
         408: ("timeout", "服务请求超时；已有成果保留，请核对用量后再继续。"),
         413: ("request_too_large", "请求内容超出服务限制，请缩小资料或问题范围。"),
         422: ("request_invalid", "请求参数与当前模型不兼容，请检查模型和调用模式。"),
@@ -428,6 +428,9 @@ class ModelAdapter:
         message, usage = self._call(messages, tools if self.native_tools else None,
                                     response_format=response_format)
         calls = message.get("tool_calls") or []
+        if self.structured_research and calls:
+            raise ServiceError('模型没有遵守本次登记动作的输出格式，未执行动作。',
+                               code='action_invalid', diagnostics=self.last_diagnostics)
         if calls:
             if not isinstance(calls, list) or len(calls) != 1:
                 raise ServiceError("模型一次提出多个动作；为控制费用和依赖，本轮未执行。",
@@ -445,6 +448,18 @@ class ModelAdapter:
                                    diagnostics=self.last_diagnostics) from None
         else:
             try:
+                if self.structured_research:
+                    # JSON mode guarantees syntax, not the application schema.
+                    # Apply the same strict envelope locally for every model.
+                    try:
+                        envelope = json.loads(message.get('content'))
+                        if (not isinstance(envelope, dict) or set(envelope) != {'action', 'arguments_json'}
+                                or not isinstance(envelope.get('action'), str)
+                                or envelope['action'] not in RESEARCH_ACTION_NAMES
+                                or not isinstance(envelope.get('arguments_json'), str)):
+                            raise ValueError()
+                    except (ValueError, TypeError):
+                        raise ServiceError('模型动作结构无效，未执行动作。', code='action_invalid') from None
                 action = parse_action(message.get("content"))
             except ServiceError as exc:
                 raise ServiceError(str(exc), code=exc.code, http_status=exc.http_status,

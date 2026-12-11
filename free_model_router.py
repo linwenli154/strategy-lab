@@ -1,4 +1,4 @@
-"""Public catalog and process-local health for explicitly free schema models.
+"""Public catalog and process-local health for explicitly free JSON models.
 
 No credentials, prompts, reports, or upstream error bodies are kept here. Model
 capabilities are declarations, not live verification; the request still enforces
@@ -15,12 +15,12 @@ import time
 
 from providers import ServiceError, safe_request
 
-CATALOG_URL = 'https://openrouter.ai/api/v1/models?output_modalities=text&supported_parameters=structured_outputs'
+CATALOG_URL = 'https://openrouter.ai/api/v1/models?output_modalities=text&supported_parameters=response_format'
 CATALOG_TIMEOUT = 5.0
 CATALOG_TTL = 300.0
 CATALOG_FAILURE_TTL = 30.0
 MODEL_COOLDOWN = 60.0
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 5
 CALL_SECONDS = 55.0
 
 
@@ -68,6 +68,7 @@ class FreeModel:
     context_length: int
     max_completion_tokens: int | None = None
     reasoning: bool = False
+    structured_outputs: bool = False
 
 
 def eligible_models(data):
@@ -93,7 +94,7 @@ def eligible_models(data):
         if (not isinstance(pricing, dict) or not {'prompt', 'completion'} <= pricing.keys()
                 or not all(_zero(price) for price in pricing.values())
                 or not isinstance(parameters, list)
-                or not {'structured_outputs', 'response_format', 'max_tokens'} <= set(p for p in parameters if isinstance(p, str))
+                or not {'response_format', 'max_tokens'} <= set(p for p in parameters if isinstance(p, str))
                 or not isinstance(inputs, list) or 'text' not in inputs
                 or not isinstance(outputs, list) or 'text' not in outputs
                 or not isinstance(endpoints, list) or '/api/v1/chat/completions' not in endpoints):
@@ -105,7 +106,8 @@ def eligible_models(data):
         maximum = top.get('max_completion_tokens') if isinstance(top, dict) else None
         if maximum is not None and (type(maximum) is not int or maximum <= 0):
             continue
-        models[name] = FreeModel(name, context, maximum, 'reasoning' in parameters)
+        models[name] = FreeModel(name, context, maximum, 'reasoning' in parameters,
+                                 'structured_outputs' in parameters)
     return tuple(model for name, model in models.items() if name not in duplicated)
 
 
@@ -168,6 +170,13 @@ class FreeModelRouter:
             for model in self._models or ():
                 if model.id == name:
                     return model.reasoning
+        return None
+
+    def supports_structured_outputs(self, name):
+        with self._lock:
+            for model in self._models or ():
+                if model.id == name:
+                    return model.structured_outputs
         return None
 
     def succeeded(self, name):

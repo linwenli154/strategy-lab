@@ -281,9 +281,16 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                     seconds = min(cfg['timeout'], _remaining(deadline))
                     sent = deepcopy(safe)
                     sent['model'] = selected
+                    if (sent.get('response_format') is not None
+                            and _MODEL_ROUTER.supports_structured_outputs(selected) is False):
+                        # The adapter's fixed envelope prompt and exact local
+                        # validation are unchanged. Only the server chooses JSON
+                        # mode when this verified free candidate lacks schemas;
+                        # caller-supplied formats still fail validation above.
+                        sent['response_format'] = {'type': 'json_object'}
                     if _MODEL_ROUTER.supports_reasoning(selected) is False:
                         # Do not require a reasoning knob the selected model
-                        # explicitly does not advertise. Strict JSON, token
+                        # explicitly does not advertise. Validated JSON, token
                         # ceiling, privacy and zero-price rules stay unchanged.
                         sent.pop('reasoning', None)
                     attempt = {'requested_model': selected, 'outcome': 'response'}
