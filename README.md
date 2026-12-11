@@ -4,9 +4,9 @@ AI Strategy & Business Intelligence Lab｜AI 企业战略与经营决策平台�
 
 最新开发要求为 [2.2 产品需求与执行指令](docs/SPEC_2_2.md)，在 2.1 上增量改造；未冲突的原有计算、证据和隐私规则继续保留。
 
-**交付状态（2026-12-11）：2.2 已实现并完成本地回归，225 项自动化测试通过；尚未发布到原站。** 本地浏览器已实际操作免配置体验、降价计算、报告同步及 PDF/Word 下载，模型与搜索连接、托管预算等另有模拟测试。真实模型、Tavily 和外部 Redis 调用均为 **0 次**；四川长虹真实自主研究、真实托管体验尚未验证，托管入口默认关闭。不能把本地功能或模拟服务测试称为真实 AI 研究已验证。
+**交付状态（2026-12-11）：2.2 已发布到原 Streamlit 应用，本地 225 项自动化测试通过。** 重建后已通过原站同域 [嵌入入口](https://linwenli-strategy-lab.streamlit.app/?embed=true) 实际验证完整 2.2 首页、六类服务商向导、免配置降价案例、报告同步、演示追问及 PDF/Word/SVG 下载。普通根地址和管理页在当前网络仍因 `source IP address not allowed` 受阻；不能承诺所有网络均可直接访问。真实模型、Tavily 和外部 Redis 调用均为 **0 次**；四川长虹真实自主研究、真实托管体验尚未验证，未配置后台 Secrets，托管保持关闭。不能把网页上线或模拟测试称为全部验收通过。
 
-原地址继续保留：[Strategy Lab](https://linwenli-strategy-lab.streamlit.app/)。部署目标仍为 `linwenli154/strategy-lab` 的 `main` 分支、`app.py` 入口。升级前线上基线为 `9ce5b732e19afcce452ae6b6b979e59300d72f56`；2.2 上线后另行记录发布提交与原站复测结果。详细状态见 [2.2 验收表](docs/ACCEPTANCE_2_2.md) 和 [部署与回退](docs/DEPLOY.md)。
+原地址继续保留：[Strategy Lab](https://linwenli-strategy-lab.streamlit.app/)。部署目标仍为 `linwenli154/strategy-lab` 的 `main` 分支、`app.py` 入口。升级前线上基线为 `9ce5b732e19afcce452ae6b6b979e59300d72f56`。[PR #2](https://github.com/linwenli154/strategy-lab/pull/2) 合并提交为 `e48bee48a38a678c2e77cabecd55cdb230d6e045`；随后提交 `9a7bfe99e318fbd8a5d1d5830131c6b581102418` 仅为 requirements.txt 添加注释以触发重建，解决云端旧模块缓存，八个依赖版本未变。详细状态见 [2.2 验收表](docs/ACCEPTANCE_2_2.md) 和 [部署与回退](docs/DEPLOY.md)。
 
 ## 开始使用
 
@@ -104,4 +104,4 @@ python scripts/verify_live.py --authorize --provider DeepSeek --model deepseek-f
 | `docs/ACCEPTANCE_2_2.md`、`docs/DEPLOY.md` | 最新逐项验收、原地址部署与回退 |
 | `docs/DEMO_SCRIPT.md`、`docs/HOSTED_SETUP.md` | 招聘展示与后台一次性配置 |
 
-旧 `research.py`、`workflow.py` 保留兼容；新入口不导入旧研究流程。2.1 历史验收保留在 `docs/ACCEPTANCE.md`，不代表 2.2 已在线复测。发布包按白名单收录源码、四个既有模板/样例和字体，排除密钥、用户上传、虚拟环境和 `output/`；新打包不等于已部署。
+旧 `research.py`、`workflow.py` 保留兼容；新入口不导入旧研究流程。2.1 历史验收保留在 `docs/ACCEPTANCE.md`；2.2 本次云端复测及尚未验证事项以 `docs/ACCEPTANCE_2_2.md` 为准。发布包按白名单收录源码、四个既有模板/样例和字体，排除密钥、用户上传、虚拟环境和 `output/`；新打包不等于已部署。
