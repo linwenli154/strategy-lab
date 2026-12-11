@@ -10,11 +10,11 @@ import free_model_router as routing
 from providers import ServiceError, report_response_format
 
 
-def entry(name='unit/model-a:free', context=100_000, *, reasoning=True):
+def entry(name='unit/model-a:free', context=100_000, *, reasoning=True, structured=True):
     return {'id': name, 'context_length': context,
             'pricing': {'prompt': '0', 'completion': '0'},
-            'supported_parameters': ['structured_outputs', 'response_format', 'max_tokens']
-                + (['reasoning'] if reasoning else []),
+            'supported_parameters': ['response_format', 'max_tokens']
+                + (['reasoning'] if reasoning else []) + (['structured_outputs'] if structured else []),
             'architecture': {'input_modalities': ['text'], 'output_modalities': ['text']},
             'endpoints': ['/api/v1/chat/completions']}
 
@@ -60,8 +60,8 @@ def ask(model):
     {'pricing': {'prompt': 'NaN', 'completion': '0'}},
     {'pricing': {'prompt': '-1', 'completion': '0'}},
     {'pricing': {'prompt': False, 'completion': '0'}},
-    {'supported_parameters': ['response_format', 'max_tokens']},
-    {'supported_parameters': ['json_schema', 'response_format', 'max_tokens']},
+    {'supported_parameters': ['structured_outputs', 'max_tokens']},
+    {'supported_parameters': ['json_schema', 'max_tokens']},
     {'supported_parameters': ['structured_outputs', 'response_format']},
     {'architecture': {'input_modalities': None, 'output_modalities': ['text']}},
     {'architecture': {'input_modalities': ['text'], 'output_modalities': ['image']}},
@@ -132,14 +132,16 @@ def test_rate_limit_switches_different_explicit_model_preserves_context_and_poli
     assert not service._GUARD.active
 
 
-def test_three_attempt_ceiling_and_error_diagnostics(env):
+def test_five_attempt_ceiling_and_error_diagnostics(env):
+    service.fetch_catalog.return_value = {'data': [entry(f'unit/model-{i}:free', 100_000 - i)
+                                                 for i in range(7)]}
     service.post_json.side_effect = ServiceError('受限', code='rate_limited', http_status=429)
     with pytest.raises(ServiceError) as error:
         ask(adapter())
-    assert service.post_json.call_count == 3
+    assert service.post_json.call_count == 5
     assert error.value.code == 'rate_limited'
-    assert error.value.diagnostics['routing']['switches'] == 2
-    assert len(error.value.diagnostics['routing']['attempts']) == 3
+    assert error.value.diagnostics['routing']['switches'] == 4
+    assert len(error.value.diagnostics['routing']['attempts']) == 5
     assert not service._GUARD.active
 
 
@@ -359,3 +361,88 @@ def test_pre_cancelled_call_does_not_fetch_catalog_or_model(env, monkeypatch):
     assert error.value.diagnostics['routing'] == {'attempts': [], 'switches': 0}
     service.fetch_catalog.assert_not_called()
     service.post_json.assert_not_called()
+
+
+def test_json_mode_candidates_are_eligible_without_claiming_schema_support():
+    row = entry(structured=False)
+    selected, = routing.eligible_models({'data': [row]})
+    assert selected.id == row['id'] and selected.structured_outputs is False
+    assert routing.eligible_models({'data': [{**row, 'id': '~unit/model-latest:free'}]}) == ()
+
+
+def test_switch_to_json_mode_preserves_fixed_report_prompt_and_policy(env):
+    service.fetch_catalog.return_value = {'data': [entry(context=100_000),
+        entry('unit/json-only:free', 90_000, structured=False, reasoning=False)]}
+    service.post_json.side_effect = [ServiceError('受限', code='rate_limited', http_status=429),
+                                    response('unit/json-only:free')]
+    result = ask(adapter())
+    calls = service.post_json.call_args_list
+    first, second = calls[0].args[1], calls[1].args[1]
+    assert first['response_format'] == report_response_format()
+    assert second['response_format'] == {'type': 'json_object'}
+    assert first['messages'] == second['messages']
+    assert '{"report":"报告正文"}' in second['messages'][-1]['content']
+    assert second['provider'] == first['provider']
+    assert second['max_tokens'] == 3000 and second['plugins'] == []
+    assert result['routing']['switches'] == 1 and result['actual_model'] == 'unit/json-only:free'
+    assert result['content'] == '测试报告，仅验证本地传输与解析。'
+
+
+@pytest.mark.parametrize('content', ['not JSON', '{}', '{"report": 1}',
+                                    '{"report":"测试报告","extra":"unexpected"}'])
+def test_json_mode_invalid_report_still_fails_without_fabrication_or_retry(env, content):
+    service.fetch_catalog.return_value = {'data': [entry(structured=False)]}
+    data = response('unit/model-a:free')
+    data['choices'][0]['message']['content'] = content
+    service.post_json.side_effect = None
+    service.post_json.return_value = data
+    with pytest.raises(ServiceError) as error:
+        ask(adapter())
+    assert error.value.code == 'report_invalid'
+    assert error.value.diagnostics['actual_model'] == 'unit/model-a:free'
+    assert len(error.value.diagnostics['routing']['attempts']) == 1
+    assert service.post_json.call_count == 1
+
+
+def test_json_mode_public_action_uses_same_envelope_and_local_validation(env):
+    service.fetch_catalog.return_value = {'data': [entry(structured=False)]}
+    data = response('unit/model-a:free')
+    data['choices'][0]['message']['content'] = json.dumps({
+        'action': 'plan', 'arguments_json': json.dumps({'tasks': [{'id': 't1', 'title': '测试任务'}]})})
+    service.post_json.side_effect = None
+    service.post_json.return_value = data
+    result = adapter('public').decide([{'role': 'user', 'content': '测试问题'}], [])
+    assert result['action'] == 'plan' and result['arguments']['tasks'][0]['id'] == 't1'
+    sent = service.post_json.call_args.args[1]
+    assert sent['response_format'] == {'type': 'json_object'}
+    assert 'arguments_json' in sent['messages'][-1]['content']
+    assert sent['provider']['data_collection'] == 'deny'
+
+
+@pytest.mark.parametrize('content', [
+    '{"action":"plan","arguments":{}}',
+    '{"action":"not_registered","arguments_json":"{}"}',
+    '{"action":"plan","arguments_json":"{}","extra":1}',
+    '{"action":"plan","arguments_json":"[]"}',
+])
+def test_json_mode_invalid_public_action_never_passes_adapter(env, content):
+    service.fetch_catalog.return_value = {'data': [entry(structured=False)]}
+    data = response('unit/model-a:free')
+    data['choices'][0]['message']['content'] = content
+    service.post_json.side_effect = None
+    service.post_json.return_value = data
+    with pytest.raises(ServiceError) as error:
+        adapter('public').decide([{'role': 'user', 'content': '测试问题'}], [])
+    assert error.value.code == 'action_invalid'
+    assert service.post_json.call_count == 1
+
+
+def test_caller_cannot_choose_its_own_json_mode_to_skip_fixed_schema_validation(env):
+    model = adapter()
+    with pytest.raises(ServiceError) as error:
+        model.transport(service.ENDPOINT, {'model': service.MODEL,
+            'messages': [{'role': 'user', 'content': '测试问题'}],
+            'response_format': {'type': 'json_object'}}, 'unit-model-key-not-a-credential', 55)
+    assert error.value.code == 'request_invalid'
+    service.post_json.assert_not_called()
+    service.fetch_catalog.assert_not_called()

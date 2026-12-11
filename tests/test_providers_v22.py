@@ -381,3 +381,28 @@ def test_provider_capacity_remains_eligible_for_bounded_model_switch():
     error = _service_http_error(429, body)
     assert error.code == 'rate_limited'
     assert error.diagnostics['limit_source'] == 'upstream_provider_shared_pool'
+
+
+@pytest.mark.parametrize('content', [
+    '{"action":"search","arguments":{}}',
+    '{"action":"search","arguments_json":"{}","extra":"ignored?"}',
+    '{"action":"execute_code","arguments_json":"{}"}',
+    '{"action":"search","arguments_json":{}}',
+    '{"action":"search","arguments_json":"[]"}',
+    '```json\n{"action":"search","arguments_json":"{}"}\n```',
+])
+def test_json_mode_planning_still_requires_exact_registered_action_envelope(content):
+    adapter=ModelAdapter('OpenRouter','openrouter/free',SECRET,structured_research=True,
+                         native_tools=False,transport=Mock(return_value=response(content)))
+    with pytest.raises(ServiceError) as error:
+        adapter.decide([{'role':'user','content':'仅为离线结构测试'}],[])
+    assert error.value.code=='action_invalid'
+
+
+def test_all_five_physical_attempts_are_retained_in_safe_routing_diagnostics():
+    from providers import response_diagnostics
+    data=response('OK')
+    data['_routing']={'attempts':[{'requested_model':f'unit/model-{i}:free','outcome':'rate_limited'}
+                                 for i in range(5)],'switches':4}
+    safe=response_diagnostics(data,SECRET)
+    assert len(safe['routing']['attempts'])==5 and safe['routing']['switches']==4

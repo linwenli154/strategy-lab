@@ -256,7 +256,9 @@ def test_real_adapter_contract_runs_search_read_and_report(monkeypatch):
 
     def transport(endpoint, payload, key, timeout):
         if endpoint == service.ENDPOINT:
-            return response(json.dumps(next(actions), ensure_ascii=False))
+            action = next(actions)
+            return response(json.dumps({'action': action['action'],
+                'arguments_json': json.dumps(action['arguments'], ensure_ascii=False)}, ensure_ascii=False))
         assert endpoint == 'https://api.tavily.com/search'
         return {'results': [{'url': url, 'title': '明确的测试文档', 'content': source_text}], 'usage': {'credits': 1}}
 
