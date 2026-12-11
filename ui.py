@@ -100,7 +100,9 @@ def home(p):
                           placeholder=LIVE_QUESTION,label_visibility='collapsed')
     c=config()
     platform_available=platform.get('available',False)
-    modes=['个人模型']+(['平台限额体验'] if platform_available else [])
+    # Keep an unavailable hosted selection visible; never silently switch a visitor
+    # from exhausted platform credit to a previously configured personal account.
+    modes=['个人模型','平台限额体验']
     if st.session_state.get('research_route') not in modes:
         st.session_state['research_route']='平台限额体验' if platform_available else '个人模型'
     with st.expander('研究选项',expanded=False):
@@ -130,8 +132,8 @@ def home(p):
         if st.session_state.get('home_hosted_service')!=service:
             st.session_state['home_hosted_consent']=False
             st.session_state['home_hosted_service']=service
-        st.caption('AI 已连接 · 平台限额体验 · '+platform.get('provider','')+' / '+platform.get('model',''))
-        hosted_consent=st.checkbox('允许平台模型和搜索服务处理本次研究问题与公开资料；我已移除不宜外发的敏感内容',key='home_hosted_consent')
+        st.caption(('AI 已连接 · 平台限额体验 · '+platform.get('provider','')+' / '+platform.get('model','')) if platform_available else '平台限额体验：'+platform.get('reason','尚未开放'))
+        hosted_consent=st.checkbox('允许平台模型和搜索服务处理本次研究问题与公开资料；我已移除不宜外发的敏感内容',key='home_hosted_consent',disabled=not platform_available)
         available=available and hosted_consent
     else:
         st.caption(ready['status'])
@@ -144,7 +146,7 @@ def home(p):
         if route=='个人模型':
             st.button('连接 AI，开始自主研究',on_click=connection_dialog,key='home_connect')
             st.caption('现在可以直接体验本地测算。'+ready.get('reason',''))
-        else: st.caption('确认本次公开资料处理范围后才能开始。')
+        elif platform_available: st.caption('确认本次公开资料处理范围后才能开始。')
     if start:
         if company.strip() and not confirmed:
             st.error('请在研究选项中确认手动填写的企业主体，或留空让模型识别。')
