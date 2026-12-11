@@ -124,7 +124,7 @@ def _calculations(case,p):
     calculations=calculate_case(case)
     st.caption('以下数值由程序基于档案数据计算，AI 不负责算数。缺失或口径不一致时不计算。')
     st.dataframe([{'记录':c['id'],'指标':c.get('label',LABELS.get(c['metric'],c['metric'])),'年度':c['period'],
-        '结果':_number(c.get('value'))+' '+c.get('unit',''),'状态':c['status'],
+        '结果':_number(c.get('value'))+' '+c.get('unit',''),'状态':'可复算' if c['status']=='valid' else '缺少可比数据',
         '公式':c['formula'],'输入记录':'、'.join(c.get('input_ids',[])),
         '说明':c.get('reason','')} for c in calculations],hide_index=True,use_container_width=True)
     if calculations:
@@ -173,7 +173,7 @@ def _updates(case,p):
                 before,after=change.get('before'),change.get('after')
                 if isinstance(before,dict) or isinstance(after,dict):
                     before=before or {}; after=after or {}
-                    for field,label in [('value','数值'),('period','年度'),('scope','口径'),('source_id','来源'),('page','页码'),('quote','原文摘录'),('text','判断')]:
+                    for field,label in [('value','数值'),('unit','单位'),('currency','币种'),('metric','指标'),('entity','主体'),('period','年度'),('scope','口径'),('source_id','来源'),('page','页码'),('quote','原文摘录'),('text','判断')]:
                         if before.get(field)!=after.get(field):
                             rows.append({'记录':change['id'],'变更项':label,'更新前':str(before.get(field,'无')),'更新后':str(after.get(field,'无'))})
                 else: rows.append({'记录':change['id'],'变更项':'范围或限制','更新前':str(before),'更新后':str(after)})
@@ -249,10 +249,18 @@ def render_case(p):
     if p.get('workspace_error'): st.warning(p['workspace_error'])
     if run:
         with st.expander('本次 AI 调用记录'):
-            st.caption('实际响应模型：'+'、'.join(run.get('actual_models',[])))
+            st.caption('实际响应模型：'+('、'.join(run.get('actual_models',[])) or '尚无模型回答'))
             st.caption('请求：'+str(run.get('metrics',{}).get('model_calls',0))+' 次 · 状态：'+run.get('status','未知'))
+            for event in run.get('routing_events',[])[-12:]:
+                for attempt in event.get('attempts',[]):
+                    result={'rate_limited':'限流','response':'已响应','model_unavailable':'不可用',
+                            'upstream_unavailable':'服务暂不可用','timeout':'超时',
+                            'network_error':'连接失败'}.get(attempt.get('outcome'),'请求未完成')
+                    st.caption(str(attempt.get('requested_model',''))+' · '+result)
             if run.get('error_code'): st.caption('未完成原因：'+run['error_code'])
-            st.caption('引用已做存在性检查，AI 的分析判断不因此自动成为已核实事实。')
+            if run.get('case_citation_check',{}).get('valid'):
+                st.caption('回答引用已做存在性检查，AI 的分析判断不因此自动成为已核实事实。')
+            else: st.caption('尚无通过档案引用检查的本次回答。')
     question=st.chat_input('追问：哪些问题最值得管理层优先处理？',key='case_chat_'+p['id'],disabled=running)
     if question:
         if start_research(p,question,consent=p.get('material_consent',False)): st.rerun()
