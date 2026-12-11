@@ -236,6 +236,24 @@ def test_ui_finished_snapshot_refreshes_report_and_download_controls(monkeypatch
     finally: release.set()
 
 
+def test_ui_displays_dispatched_request_while_model_still_blocked(monkeypatch):
+    from research_tasks import publish_request_progress
+    started, release = Event(), Event()
+    def step(p, visitor):
+        publish_request_progress('model','started',requested_model='unit/slow:free')
+        started.set(); assert release.wait(5)
+    manager=ResearchTasks(advance=step);p=ui_project()
+    try:
+        at=ui_app(p,manager,monkeypatch);assert started.wait(1)
+        at.run(timeout=3)
+        captions='\n'.join(str(x.value) for x in at.caption)
+        assert '已发出模型请求：1 次' in captions
+        assert 'unit/slow:free' in captions
+        assert not at.exception
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize('kwargs', [{'max_workers': 3}, {'deadline_seconds': 0},
                                     {'deadline_seconds': float('inf')}])
 def test_configuration_cannot_make_unbounded_workers_or_waits(kwargs):
@@ -273,3 +291,125 @@ def test_step_control_blocks_new_outbound_attempt_after_cancel_or_deadline(mode)
         assert remaining_request_seconds() == float('inf')
     finally:
         release.set()
+
+
+def test_request_progress_survives_timeout_without_merging_late_report_or_double_counting():
+    from research_tasks import publish_request_progress
+    clock=Clock(); started,release=Event(),Event()
+    def advance(value,visitor):
+        token=publish_request_progress('model','started',requested_model='test/slow:free')
+        assert publish_request_progress('model','started',token=token)==token
+        value['run']['metrics']['model_calls']+=1
+        started.set(); assert release.wait(3)
+        publish_request_progress('model','completed',token=token,actual_model='test/slow:free',http_status=200)
+        value['run'].update(status='completed',report='禁止合并的迟到正文')
+    manager=ResearchTasks(advance=advance,clock=clock,deadline_seconds=2)
+    p=project(); p['run']['metrics']['model_calls']=4
+    try:
+        manager.poll(p,'v1'); assert started.wait(1)
+        for _ in range(10): assert manager.poll(p,'v1')=='waiting'
+        assert p['run']['metrics']['model_calls']==4  # independent live metadata
+        assert p['run']['request_progress']['model_calls']==5
+        assert p['run']['request_progress']['in_flight']==1
+        assert p['run']['request_progress']['requested_models']==['test/slow:free']
+        clock.now=2
+        assert manager.poll(p,'v1')=='timed_out'
+        assert p['run']['metrics']['model_calls']==5
+        assert p['run']['async_request_outcome_unknown']
+        frozen=deepcopy(p)
+        release.set(); finish(manager,p)
+        assert manager.poll(p,'v1')=='inactive'
+        assert p==frozen and not p['run']['report']
+    finally: release.set()
+
+
+def test_cancel_restores_known_route_attempts_but_never_copies_payloads_or_late_changes():
+    from research_tasks import publish_request_progress
+    started,release=Event(),Event()
+    def advance(value,visitor):
+        first=publish_request_progress('model','started',requested_model='test/a:free')
+        publish_request_progress('model','failed',token=first,http_status=429)
+        second=publish_request_progress('model','started',requested_model='test/b:free')
+        value['materials'][0]['text']='PRIVATE-UPLOAD-BODY'
+        value['chat'].append({'role':'assistant','content':'PRIVATE-ANSWER'})
+        started.set(); assert release.wait(3)
+        publish_request_progress('model','completed',token=second,actual_model='test/b:free')
+    manager=ResearchTasks(advance=advance); p=project()
+    try:
+        manager.poll(p,'v1'); assert started.wait(1)
+        p['run']['status']='cancelled'; manager.abandon(p,'v1')
+        assert p['run']['metrics']['model_calls']==2
+        assert p['run']['metrics']['model_switches']==1
+        progress=p['run']['request_progress']
+        assert progress['events'][0]['http_status']==429
+        assert progress['actual_models']==[] and progress['in_flight']==1
+        assert 'PRIVATE-' not in repr(p)
+        frozen=deepcopy(p)
+        release.set(); finish(manager,p); manager.poll(p,'v1')
+        assert p==frozen
+    finally: release.set()
+
+
+def test_final_merge_does_not_add_progress_calls_a_second_time():
+    from research_tasks import publish_request_progress
+    def advance(value,visitor):
+        catalog=publish_request_progress('catalog','started')
+        publish_request_progress('catalog','completed',token=catalog)
+        first=publish_request_progress('model','started',requested_model='test/a:free')
+        publish_request_progress('model','failed',token=first,http_status=429)
+        second=publish_request_progress('model','started',requested_model='test/b:free')
+        publish_request_progress('model','completed',token=second,actual_model='test/b:free')
+        value['run']['metrics'].update(model_calls=5,model_switches=1,model_responses=1)
+        value['run'].update(status='completed',report='离线测试成功报告')
+    manager=ResearchTasks(advance=advance); p=project(); p['run']['metrics']['model_calls']=3
+    manager.poll(p,'v1'); finish(manager,p)
+    assert manager.poll(p,'v1')=='merged'
+    assert p['run']['metrics']['model_calls']==5
+    assert p['run']['metrics']['model_switches']==1
+    assert p['run']['metrics']['model_responses']==1
+    assert p['run']['request_progress']['catalog_calls_in_step']==1
+    assert p['run']['request_progress']['model_calls_in_step']==2
+    assert p['run']['actual_models']==['test/b:free']
+
+
+def test_metadata_allowlist_rejects_secret_names_and_arbitrary_content():
+    from research_tasks import publish_request_progress
+    observed=[]
+    def advance(value,visitor):
+        assert publish_request_progress('report','started') is None
+        assert publish_request_progress([], 'started') is None
+        token=publish_request_progress('model','started',requested_model='test/sk-or-v1-PRIVATE')
+        publish_request_progress('model','failed',token=token,actual_model='test/tvly-PRIVATE',http_status=True)
+        assert publish_request_progress('model','failed',token=[]) is None
+        with pytest.raises(TypeError):
+            publish_request_progress('model','completed',token=token,prompt='PRIVATE-PROMPT')
+        for _ in range(30):
+            observed.append(publish_request_progress('search','started'))
+        value['run']['status']='failed'
+    manager=ResearchTasks(advance=advance); p=project()
+    manager.poll(p,'v1'); finish(manager,p); manager.poll(p,'v1')
+    progress=p['run']['request_progress']
+    assert len(progress['events'])==16
+    assert progress['model_calls']==1 and progress['requested_models']==[] and progress['actual_models']==[]
+    assert 'PRIVATE' not in repr(progress) and 'http_status' not in progress['events'][0]
+    assert publish_request_progress('model','started',requested_model='test/outside:free') is None
+
+
+def test_retired_safe_progress_survives_cross_visitor_cleanup_without_replaying_request():
+    from research_tasks import publish_request_progress
+    calls=[]; clock=Clock()
+    def advance(value,visitor):
+        calls.append(visitor)
+        token=publish_request_progress('model','started',requested_model='test/a:free')
+        publish_request_progress('model','completed',token=token,actual_model='test/a:free')
+        value['run'].update(status='completed',report='PRIVATE-REPORT-NOT-IN-RETIRED-METADATA')
+    manager=ResearchTasks(advance=advance,clock=clock,deadline_seconds=2,max_workers=1)
+    first,second=project(),project('r2','p2')
+    manager.poll(first,'v1'); finish(manager,first)
+    clock.now=3
+    manager.poll(second,'v2'); finish(manager,second,'v2')
+    assert 'PRIVATE-REPORT' not in repr(manager._retired_progress)
+    assert manager.poll(first,'v1')=='discarded'
+    assert first['run']['metrics']['model_calls']==1
+    assert first['run']['request_progress']['actual_models']==['test/a:free']
+    assert not first['run']['report'] and calls==['v1','v2']

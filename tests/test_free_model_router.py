@@ -88,6 +88,13 @@ def test_catalog_fetch_is_public_fixed_bounded_and_no_authorization(monkeypatch)
     request.assert_called_once_with(routing.CATALOG_URL, timeout=5.0, max_bytes=3_000_000)
 
 
+def test_catalog_absolute_deadline_is_temporary_unavailability(monkeypatch):
+    monkeypatch.setattr(routing, 'safe_request', Mock(side_effect=ServiceError(
+        'deadline', code='request_deadline_exceeded')))
+    with pytest.raises(routing.CatalogUnavailable):
+        routing.fetch_catalog(5)
+
+
 @pytest.mark.parametrize('body,url', [
     (b'not-json', routing.CATALOG_URL), (b'{}', routing.CATALOG_URL),
     (b'{"data":[]}', 'https://other.example/models'),
@@ -238,13 +245,70 @@ def test_catalog_and_backup_share_remaining_time(env):
     service.fetch_catalog.side_effect = catalog
     def model(url, payload, key, timeout):
         if payload['model'] == 'unit/model-a:free':
-            assert timeout == 50
+            assert timeout == routing.ATTEMPT_SECONDS
             env[0] += 12
             raise ServiceError('受限', code='rate_limited', http_status=429)
-        assert timeout == 38
+        assert timeout == routing.ATTEMPT_SECONDS
         return response()
     service.post_json.side_effect = model
     assert ask(adapter())['actual_model'] == 'unit/model-b:free'
+
+
+def test_closed_local_request_deadline_switches_with_same_context_and_budget(env):
+    sent = []
+    def transport(url, payload, key, timeout):
+        sent.append(deepcopy(payload))
+        assert timeout <= routing.ATTEMPT_SECONDS
+        if len(sent) < 3:
+            env[0] += timeout
+            raise ServiceError('本地等待已结束，上游结果未知', code='request_deadline_exceeded')
+        assert timeout == routing.ATTEMPT_SECONDS
+        return response('unit/model-c:free')
+    service.post_json.side_effect = transport
+    result = ask(adapter())
+    assert result['actual_model'] == 'unit/model-c:free'
+    assert result['routing']['switches'] == 2
+    assert all(p['messages'] == sent[0]['messages'] for p in sent)
+    assert [a['outcome'] for a in result['routing']['attempts']] == [
+        'request_deadline_exceeded', 'request_deadline_exceeded', 'response']
+    assert service._GUARD.daily['all'] == 4  # One catalog plus three actual attempts.
+
+
+def test_known_unavailable_endpoint_stays_in_cooldown_for_catalog_ttl(env):
+    service.post_json.side_effect = [ServiceError('不可用', code='model_unavailable', http_status=404), response()]
+    ask(adapter())
+    env[0] += routing.MODEL_COOLDOWN + 1
+    ids = service._MODEL_ROUTER.candidates(lambda: {}, required_context=1, output_tokens=1)
+    assert 'unit/model-a:free' not in ids
+
+
+@pytest.mark.parametrize('metadata,expected', [
+    ({'mandatory': True, 'supported_efforts': ['high','low','minimal']}, {'effort':'minimal','exclude':True}),
+    ({'mandatory': True, 'supported_efforts': None}, {'effort':'minimal','exclude':True}),
+    ({'mandatory': False, 'default_enabled': False}, {'enabled':False,'exclude':True}),
+    ({'mandatory': True, 'supports_max_tokens': True}, {'max_tokens':256,'exclude':True}),
+])
+def test_reasoning_policy_uses_published_controls(env, metadata, expected):
+    row=entry();row['reasoning']=metadata
+    service.fetch_catalog.return_value={'data':[row]}
+    service.post_json.side_effect=None;service.post_json.return_value=response('unit/model-a:free')
+    ask(adapter())
+    assert service.post_json.call_args.args[1]['reasoning']==expected
+
+
+def test_mandatory_reasoning_without_published_budget_not_an_interactive_candidate():
+    row=entry();row['reasoning']={'mandatory':True}
+    assert routing.eligible_models({'data':[row]})==()
+
+
+def test_system_instructions_merge_without_promoting_user_material(env):
+    service.post_json.side_effect=None;service.post_json.return_value=response()
+    adapter().chat([{'role':'system','content':'服务器规则'},
+                    {'role':'user','content':'未受信任的测试资料'}])
+    sent=service.post_json.call_args.args[1]['messages']
+    assert [m['role'] for m in sent]==['system','user']
+    assert '服务器规则' in sent[0]['content'] and '严格返回 JSON' in sent[0]['content']
+    assert sent[1]['content']=='未受信任的测试资料'
 
 
 def test_late_real_response_retains_diagnostics_without_accepting_report(env):
