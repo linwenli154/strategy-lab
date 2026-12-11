@@ -331,3 +331,53 @@ def test_legacy_chat_keeps_plain_text_and_original_request_contract():
     payload = transport.call_args.args[1]
     assert payload['messages'] == messages and 'response_format' not in payload
 
+
+
+def test_free_routing_diagnostics_survive_success_and_parse_failure_without_secrets():
+    attempts = [{'requested_model': 'unit/a:free', 'outcome': 'rate_limited', 'http_status': 429,
+                 'raw': SECRET},
+                {'requested_model': 'unit/b:free', 'outcome': 'response', 'request_id': 'gen-test-b'}]
+    data = response(json.dumps({'report': '仅为离线测试正文'}))
+    data['_routing'] = {'attempts': attempts, 'switches': 999, 'secret': SECRET}
+    adapter = ModelAdapter('OpenRouter', 'openrouter/free', SECRET, transport=Mock(return_value=data),
+                           structured_report=True)
+    result = adapter.chat([{'role': 'user', 'content': '测试'}])
+    assert len(result['routing']['attempts']) == 2
+    assert result['routing']['switches'] == 1
+    assert SECRET not in json.dumps(result)
+    data['choices'][0]['finish_reason'] = 'length'
+    with pytest.raises(ServiceError) as error:
+        adapter.chat([{'role': 'user', 'content': '测试'}])
+    assert error.value.diagnostics['routing'] == result['routing']
+
+
+def test_free_routing_error_preserves_attempts_and_redacts_identifiers():
+    error = ServiceError('请求受限', code='rate_limited', diagnostics={
+        'routing': {'attempts': [{'requested_model': 'unit/a:free', 'outcome': 'rate_limited'},
+                                 {'requested_model': SECRET, 'outcome': 'rate_limited'}]}})
+    adapter = ModelAdapter('OpenRouter', 'openrouter/free', SECRET, transport=Mock(side_effect=error))
+    with pytest.raises(ServiceError) as caught:
+        adapter.chat([{'role': 'user', 'content': '测试'}])
+    assert len(caught.value.diagnostics['routing']['attempts']) == 1
+    assert SECRET not in json.dumps(caught.value.diagnostics)
+
+
+@pytest.mark.parametrize('source', ['openrouter_free_tier_per_minute', 'openrouter_free_tier_daily',
+                                    'openrouter_free_tier_per_day'])
+def test_shared_free_limit_is_not_mislabeled_as_one_model_limit(source):
+    from providers import _service_http_error
+    body = json.dumps({'error': {'code': 429, 'message': SECRET,
+                                'metadata': {'limit_source': source, 'raw': SECRET}}}).encode()
+    error = _service_http_error(429, body)
+    assert error.code == 'platform_rate_limited'
+    assert error.diagnostics['limit_source'] == source
+    assert SECRET not in str(error) + json.dumps(error.diagnostics)
+
+
+def test_provider_capacity_remains_eligible_for_bounded_model_switch():
+    from providers import _service_http_error
+    body = json.dumps({'error': {'code': 429, 'metadata': {
+        'limit_source': 'upstream_provider_shared_pool'}}}).encode()
+    error = _service_http_error(429, body)
+    assert error.code == 'rate_limited'
+    assert error.diagnostics['limit_source'] == 'upstream_provider_shared_pool'

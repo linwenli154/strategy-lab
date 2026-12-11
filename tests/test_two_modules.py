@@ -411,3 +411,33 @@ def test_embedded_scenario_discount_and_restore_sync_numeric_and_slider_inputs()
     assert current['scenario']['current']==values
     assert current['run']['data_stale']
     assert any(x.label=='月经营利润' and '40,000' in x.value for x in at.metric)
+
+
+def test_failed_followup_keeps_previous_report_downloadable_with_clear_provenance():
+    from providers import ServiceError
+    model=Mock()
+    model.chat.return_value={'content':'【模拟响应，仅测试】此前收入合计 300。',
+                             'actual_model':'test/a:free','usage':{'cost':0}}
+    p=finished_local_project(model)
+    original_id=p['run']['id']
+    at=app_with_local_project(p)
+    model.chat.side_effect=ServiceError('离线模拟全部候选限流',code='rate_limited',http_status=429,
+        diagnostics={'routing':{'attempts':[{'requested_model':'test/a:free','outcome':'rate_limited'},
+                                            {'requested_model':'test/b:free','outcome':'rate_limited'}]}})
+    with patch('auto_service.get_service_runtime',return_value=runtime('local')),patch('auto_service.make_research_services',return_value=(model,None)):
+        at.chat_input[0].set_value('再解释成本').run(timeout=30)
+        finish_ui_step(at)
+    text=public_text(at)
+    assert '此前收入合计 300' in text
+    assert '此前成功报告，本次追问尚未生成新报告' in text
+    assert '自动切换模型：1 次' in text and '模型请求：2 次' in text
+    assert 'test/a:free · 限流' in text and 'test/b:free · 限流' in text
+    stored=at.session_state['workspace_projects'][p['id']]
+    assert stored['run']['status']=='failed' and not stored['run']['report']
+    assert '下载 Markdown 报告' in [b.proto.label for b in at.get('download_button')]
+    next(b for b in at.button if b.label=='生成 PDF / Word 下载').click().run(timeout=30)
+    assert not at.exception
+    cache=at.session_state['workspace_projects'][p['id']]['workspace_export']
+    assert cache['stamp'][0]==original_id and cache['stamp'][2] is True
+    assert cache['pdf'].startswith(b'%PDF') and cache['docx'].startswith(b'PK')
+    assert len(at.chat_input)==1 and not at.chat_input[0].disabled

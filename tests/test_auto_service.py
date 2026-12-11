@@ -13,6 +13,11 @@ SEARCH_SECRET = 'unit-only-search-secret'
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
     monkeypatch.setattr(service, '_GUARD', service._RateGuard())
+    router = service.FreeModelRouter()
+    # Legacy transport fixtures intentionally exercise the catalog-unavailable
+    # path without fetching public metadata or certifying real AI availability.
+    monkeypatch.setattr(router, 'candidates', lambda *args, **kwargs: None)
+    monkeypatch.setattr(service, '_MODEL_ROUTER', router)
     monkeypatch.setattr(service, '_secrets', lambda: {})
     monkeypatch.setattr(service, 'post_json', Mock(side_effect=AssertionError('Network prohibited')))
 
@@ -428,7 +433,9 @@ def test_local_rate_limit_is_failure_without_fabricated_report(monkeypatch):
     with pytest.raises(ServiceError) as error:
         adapter.chat([{'role': 'user', 'content': '分析已授权资料'}])
     assert error.value.code == 'rate_limited' and error.value.http_status == 429
-    assert error.value.diagnostics == {'actual_model': None, 'request_id': None, 'usage': {}}
+    assert error.value.diagnostics == {'actual_model': None, 'request_id': None, 'usage': {},
+        'routing': {'attempts': [{'requested_model': service.MODEL, 'outcome': 'rate_limited',
+                                  'http_status': 429}], 'switches': 0}}
     assert service.post_json.call_count == 1
 
 

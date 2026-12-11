@@ -240,3 +240,36 @@ def test_ui_finished_snapshot_refreshes_report_and_download_controls(monkeypatch
                                     {'deadline_seconds': float('inf')}])
 def test_configuration_cannot_make_unbounded_workers_or_waits(kwargs):
     with pytest.raises(ValueError): ResearchTasks(**kwargs)
+
+
+@pytest.mark.parametrize('mode', ['cancel', 'deadline'])
+def test_step_control_blocks_new_outbound_attempt_after_cancel_or_deadline(mode):
+    from research_tasks import remaining_request_seconds
+    from providers import ServiceError
+    started, release = Event(), Event()
+    observed = []
+    clock = Clock()
+    def advance(value, visitor):
+        observed.append(remaining_request_seconds())
+        started.set()
+        assert release.wait(3)
+        try:
+            remaining_request_seconds()
+            observed.append('would-send-new-request')
+        except ServiceError as exc:
+            observed.append(exc.code)
+    manager = ResearchTasks(advance=advance, clock=clock, deadline_seconds=2)
+    p = project()
+    try:
+        assert manager.poll(p, 'v1') == 'started'
+        assert started.wait(1)
+        if mode == 'cancel':
+            manager.abandon(p, 'v1')
+        else:
+            # Deadline enforcement does not depend on a browser poll arriving.
+            clock.now = 2
+        release.set(); finish(manager, p)
+        assert observed == [2, 'research_cancelled' if mode == 'cancel' else 'background_timeout']
+        assert remaining_request_seconds() == float('inf')
+    finally:
+        release.set()
