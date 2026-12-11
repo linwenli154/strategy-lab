@@ -1,4 +1,4 @@
-# Strategy Lab 2.2 absolute HTTP deadlines, live request progress and verified reasoning controls; dependency pins unchanged.
+# Strategy Lab 2.2 sourced company dossiers and default-disabled capped showcase service; dependency pins unchanged.
 streamlit==1.51.0
 pandas==2.3.3
 plotly==6.3.0

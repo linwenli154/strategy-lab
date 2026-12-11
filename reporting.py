@@ -351,6 +351,21 @@ def chart_svg(report):
     chunks.append('</g></svg>'); return ''.join(chunks).encode('utf-8')
 
 
+def _column_widths(table, total):
+    """Optional relative widths; preserve existing report layouts by default."""
+    count = len(table['headers'])
+    requested = table.get('col_widths')
+    if (isinstance(requested, (list, tuple)) and len(requested) == count
+            and all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                    for value in requested)):
+        weight = sum(requested)
+        if math.isfinite(weight):
+            return [total * value / weight for value in requested]
+    return ([total * .44, total * .28, total * .28] if count == 3 else
+            [total * .24, total * .16, total * .12, total * .48] if count == 4 else
+            [total / count] * count)
+
+
 def export_pdf(report):
     from reportlab.lib import colors
     from reportlab.lib.styles import ParagraphStyle
@@ -380,8 +395,9 @@ def export_pdf(report):
         if section.get('table'):
             t = section['table']; count = len(t['headers'])
             width = A4[0] - 86
-            widths = [width * .44, width * .28, width * .28] if count == 3 else ([width*.24,width*.16,width*.12,width*.48] if count == 4 else [width/count]*count)
-            rows = [[Paragraph(escape(str(v)), cell) for v in row] for row in [t['headers']] + t['rows']]
+            widths = _column_widths(t, width)
+            rows = [[Paragraph(escape(str(v)).replace('\n', '<br/>') if t.get('col_widths') else escape(str(v)), cell)
+                     for v in row] for row in [t['headers']] + t['rows']]
             table = Table(rows, colWidths=widths, repeatRows=1, hAlign='LEFT', splitInRow=1)
             table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#E2E8F0')),('GRID',(0,0),(-1,-1),.4,colors.HexColor('#CBD5E1')),('VALIGN',(0,0),(-1,-1),'TOP'),('LEFTPADDING',(0,0),(-1,-1),7),('RIGHTPADDING',(0,0),(-1,-1),7),('TOPPADDING',(0,0),(-1,-1),6),('BOTTOMPADDING',(0,0),(-1,-1),6)]))
             flow.extend([table, Spacer(1,8)])
@@ -437,7 +453,7 @@ def export_docx(report):
             t=section['table'];table=doc.add_table(rows=1,cols=len(t['headers']));table.autofit=False
             table.style='Table Grid'
             count=len(t['headers']);total=6.77
-            widths=[total*.44,total*.28,total*.28] if count==3 else ([total*.24,total*.16,total*.12,total*.48] if count==4 else [total/count]*count)
+            widths=_column_widths(t,total)
             for i,width in enumerate(widths):
                 table.columns[i].width=Inches(width)
             for i,name in enumerate(t['headers']):

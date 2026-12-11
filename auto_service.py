@@ -68,6 +68,11 @@ class ServiceRuntime:
 def get_service_runtime(purpose='public'):
     if purpose not in {'public', 'local'}:
         raise ServiceError('研究类型无效。', code='purpose_invalid')
+    from showcase_service import get_showcase_setup_status, get_showcase_runtime
+    if get_showcase_setup_status()['enabled']:
+        # Explicit owner opt-in only. A paused/broken paid setup fails closed;
+        # never silently re-route around its budget or expiry.
+        return get_showcase_runtime(purpose)
     values = _secrets()
     enabled = values.get('enabled') is True
     model_key = _key(values.get('model_api_key'))
@@ -108,6 +113,12 @@ def get_service_runtime(purpose='public'):
 
 def get_service_status(purpose='public'):
     runtime = get_service_runtime(purpose)
+    if runtime.config.get('showcase'):
+        return {'enabled': True, 'available': runtime.available, 'reason': runtime.reason,
+                'public_config': dict(runtime.config),
+                'actual_provider_scope': '限时研究服务；实际响应型号以调用记录为准',
+                'verification': '配置状态不代表已通过真实调用',
+                'rate_limit_scope': '当前单实例预算账本；缺失或校验失败时停用'}
     return {'enabled': runtime.enabled, 'available': runtime.available,
             'reason': runtime.reason, 'public_config': dict(runtime.config),
             'actual_provider_scope': 'OpenRouter 当前可用且符合零价与数据策略的免费模型；实际型号以响应为准',
@@ -213,6 +224,9 @@ def _current(runtime):
 
 
 def make_research_services(runtime, visitor_id, request_id, purpose='public'):
+    from showcase_service import ShowcaseRuntime, make_showcase_services
+    if isinstance(runtime, ShowcaseRuntime):
+        return make_showcase_services(runtime, visitor_id, request_id, purpose)
     if not isinstance(runtime, ServiceRuntime) or purpose != runtime.config.get('purpose'):
         raise ServiceError('后台研究服务类型不匹配。', code='purpose_invalid')
     if not runtime.available:

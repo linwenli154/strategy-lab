@@ -70,6 +70,8 @@ def public_input():
         if question.strip(): begin('ai',question.strip())
         else: st.session_state.workspace_input_error='请先输入研究问题。'
     st.caption('后台自动分配可用模型、检索公开资料并生成报告。涉及内部资料，请使用「本地研究」。')
+    from case_ui import home_entry
+    home_entry()
 
 
 def material_preview(materials):
@@ -267,6 +269,22 @@ def result_view(p):
 
 def render_workspace():
     init_workspace()
+    # This maintenance panel exists only while the owner explicitly enables
+    # one-time initialization in server Secrets. It cannot enable billing.
+    from showcase_service import get_showcase_setup_status, initialize_showcase_ledger
+    setup=get_showcase_setup_status()
+    if setup['initialize_ledger']:
+        with st.expander('限时展示维护',expanded=True):
+            st.caption('只初始化当前实例的预算记录，不发送模型请求。之后须由维护者在后台关闭初始化并启用服务。')
+            if setup.get('ledger_state')=='ready':
+                st.success('预算记录已建立；已有记录不会重置。')
+            elif setup.get('can_initialize'):
+                if st.button('建立本次展示预算记录'):
+                    try:
+                        initialize_showcase_ledger(); st.rerun()
+                    except Exception:
+                        st.error('预算记录未能建立，请检查后台配置。已有额度不会重置。')
+            else: st.info('后台配置或已有预算记录需要检查，当前不会启用付费调用。')
     st.markdown('**◈ Strategy Lab**')
     st.radio('研究模块',['AI 研究','本地研究'],horizontal=True,key='workspace_mode',label_visibility='collapsed',
              on_change=lambda: st.session_state.update(workspace_input_error=''))
@@ -274,7 +292,10 @@ def render_workspace():
     p=current_project(kind)
     if p:
         st.button('开始新的研究',on_click=new_research,args=(kind,))
-        result_view(p)
+        if p.get('research_case'):
+            from case_ui import render_case
+            render_case(p)
+        else: result_view(p)
     elif kind=='local': local_input()
     else: public_input()
     if st.session_state.workspace_input_error: st.error(st.session_state.workspace_input_error)
