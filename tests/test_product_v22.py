@@ -107,3 +107,13 @@ def test_model_router_not_recorded_as_actual_without_response_metadata():
     run2=create_run('测试','主体','问题',{'authorized':True,'model':'openrouter/free'})
     step_run(run2,Mock(decide=lambda *a:{'action':'report','arguments':{},'usage':{},'actual_model':'actual/test-model'}))
     assert run2['actual_models']==['actual/test-model']
+
+
+def test_exhausted_hosted_allowance_does_not_switch_to_personal_account():
+    with patch('hosted.hosted_status',return_value={'available':False,'reason':'今日体验额度已用完'}),patch('providers.post_json',side_effect=AssertionError('no external calls')):
+        at=AppTest.from_file('app.py').run()
+        at.radio(key='research_route').set_value('平台限额体验').run()
+        at.text_area(key='home_question').input('研究公开公司').run()
+        assert at.radio(key='research_route').value=='平台限额体验'
+        assert at.button(key='home_start').disabled
+        assert not at.session_state['projects'] and not at.exception
