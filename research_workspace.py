@@ -366,6 +366,8 @@ def workspace_report(p):
         sections.insert(0,{'title':'资料范围与生成方式','text':
             '本解读由真实模型基于已归档研究资料生成，本次未重新联网检索。档案版本：'+str(run.get('case_version','未知'))+
             '。引用编号经过存在性校验，推断仍须结合原文核对；更新或导入的资料不代表已独立核验。'})
+    if run.get('status') not in ('completed','complete'):
+        sections.insert(0,{'title':'报告完成情况','text':'本文件为有来源支持的部分结果，尚未完成全部研究；请结合报告中的待核实问题使用。'})
     if selected['retained']:
         sections.insert(0,{'title':'报告说明','text':'本文件保留此前成功生成的报告；当前追问尚未生成新报告，不能将此前结果视为对当前追问的回答。'})
     sources=[]

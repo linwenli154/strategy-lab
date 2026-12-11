@@ -203,6 +203,7 @@ def messages(run):
     snapshot={k:run[k] for k in ('company','identity','question','dates','plan','facts','calculations','gaps','rounds','last_result')}
     snapshot['entity_resolution']=deepcopy(run.get('entity_resolution'))
     snapshot['entity_confirmed']=bool(run.get('entity_confirmed'))
+    snapshot['remaining_model_calls']=run['config']['max_model_calls']-run['metrics']['model_calls']
     snapshot['research_direction']=run['config'].get('research_direction','综合研究')
     snapshot['research_depth']=run['config'].get('research_depth','标准研究')
     snapshot['recent_conversation']=[{'role':m['role'],'content':str(m['content'])[:6000]} for m in run.get('conversation',[]) if not m.get('sensitive') or run['config'].get('context_authorized')]
@@ -219,6 +220,7 @@ def messages(run):
     system+='\n执行工具时提供task_id，依赖任务必须已完成。一项任务可先search再read/extract/calculate；最后一步加complete_task:true，或使用complete_task动作标记完成。计划中的tools只写实际工具名。非实时/无证据时只提供缺口，不导出确定性结论。引用原句包含字段、年份表头、数值；locator为原文表名或第N页。读取长PDF后可以read同一url并提供page或contains定位内容；只能读取已经搜索到的链接。所有建议及成立条件中的数值须引用证据，通过claims给出，actions/conditions使用不含精确数值的定性描述。'
     system+='\n承接本次问题与此前成功报告；中间失败的提问不代表已完成的分析。last_successful_report 仅为历史回答，不是新证据，不能把其推断自动升级为事实。遵守context_limits和各项截取说明；未提供的段落不得声称已读。'
     system+='\n任务id用唯一字符串，depends_on和工具参数task_id原样引用该id。用户问题已给完整企业名时直接使用，不因缺少简称反复clarify。entity_confirmed为true时沿用已确认主体，不能重新要求确认或切换主体。replan可省略entity和interpretation以保留已确认信息。所需原文/字段/计算工具均已有成功成果的任务会自动完成，无需另占一次模型请求调用complete_task。'
+    system+='\n金额单位及精确数值原样复制已核验字段和计算结果，不自行换算或四舍五入；易读摘要采用定性表达。按remaining_model_calls安排简短计划，为最终report保留一次请求。一次extract优先选择回答问题所需的核心字段，避免输出过长被截断。'
     if snapshot['remaining_tools']<=0:
         system+='\n本次实际工具额度已用完，只能返回report，引用已有证据并列出未完成事项；不得再搜索、读取、提取、计算、规划或澄清。缺少支持的财务数字不能编造。'
     if run['config'].get('open_question'):
