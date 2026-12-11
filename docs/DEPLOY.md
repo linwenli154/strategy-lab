@@ -1,6 +1,6 @@
 # Strategy Lab 2.2 原地址更新与回退
 
-日期：2026-12-11。**当前 2.2 已完成本地开发与回归，尚未发布；线上基线仍为 2.1。** 本文件记录保留原网址的部署步骤，不以本地运行或生成发布包代替上线证据。
+日期：2026-12-11。**2.2 已发布到原 Streamlit 应用，并通过同域嵌入入口完成新版首页、向导、案例、报告、追问及实际下载复测。** 普通根地址和管理页在当前网络仍被来源 IP 限制阻挡；真实 AI、搜索及托管体验尚未验证。本文件分别记录源码发布、云端运行与访问限制，不宣称全部验收通过。
 
 ## 保留的部署信息
 
@@ -12,10 +12,18 @@
 | 主文件 | app.py |
 | 2.2 发布分支 | release-2-2 |
 | 升级前 main | `9ce5b732e19afcce452ae6b6b979e59300d72f56` |
-| 2.2 发布提交 | 尚未发布，待原站复测后记录 |
+| 2.2 PR 合并提交 | `e48bee48a38a678c2e77cabecd55cdb230d6e045`，见 [PR #2](https://github.com/linwenli154/strategy-lab/pull/2) |
+| 2.2 重建及已复测提交 | `9a7bfe99e318fbd8a5d1d5830131c6b581102418` |
+| 本轮可用入口 | https://linwenli-strategy-lab.streamlit.app/?embed=true |
 | 推荐 Python | 3.12；本地验证使用 3.13，未读取当前云端 Python 版本 |
 
 2.2 升级前完整本地快照：`/Users/l/Documents/ChatGPT/Strategy-Lab-2.2-升级前-20261211-135346.tar.gz`。基线测试为 96 passed in 7.99s，记录见 `output/verification/v22/baseline.json`。2.2 本轮最终回归为 225 passed in 6.23s，记录见 `output/verification/v22/tests-final.txt`。
+
+## 本次发布经过
+
+合并提交 e48bee48… 的 53 个源文件经公开下载核对，与当时本地发布包全部 SHA-256 一致，缺失/不符为 0；唯一额外文件为保留的 `.streamlit/.gitignore`。记录在 `output/verification/v22/main-upload-check.json`。
+
+初次更新后云端 app 版本号已为 2.2，但 ui.home 仍显示旧版布局，重复刷新未清除模块缓存。因为当前管理页同样受来源 IP 限制，提交 9a7bfe99… 仅给 requirements.txt 增加一行说明注释以触发 Cloud 重建，八个依赖版本保持不变。重建后实际观察到完整新首页“今天，你想研究什么？”，再执行以下核心复测。该依赖注释不改变业务代码，因此保留已有 225 项本地测试记录，没有为该注释重复全套测试。
 
 ## 发布包和凭据边界
 
@@ -25,7 +33,7 @@
 
 个人模式无需维护者把共享密钥写入仓库。托管模式保持默认关闭；如需开放，依照 [HOSTED_SETUP.md](HOSTED_SETUP.md) 在原应用 Streamlit Secrets 中一次性配置专用服务，完成真实签名验证和可靠预算，不把密钥放到 GitHub 文件或日志。未配置托管不影响案例与本地分析。
 
-## 更新同一个应用
+## 后续更新同一个应用
 
 1. 完成并保存 [2.2 验收表](ACCEPTANCE_2_2.md) 的本地结果，重新生成最终发布包。解压后的 `app.py`、`requirements.txt` 位于仓库根目录，保留 `data/`、`assets/fonts/`、`.streamlit/`、`docs/`、`tests/`、`scripts/` 层级。
 2. 从原 `main` 创建或更新 `release-2-2` 分支，上传/替换解压后的源文件。不要仅上传 ZIP，不删除原仓库，也不将用户上传文件或密钥加入分支。
@@ -39,17 +47,23 @@
 
 ## 当前验证与网络限制
 
-2.2 本地已真实完成免配置案例、降价 590000 → 390000、盈亏平衡 6061 件、维持基准利润 12021 件及报告同步。实际下载 PDF 和 DOCX 分别检查 5 页，数字、中文、图表一致。详细证据见 [EXPORT_VERIFICATION_2_2.md](EXPORT_VERIFICATION_2_2.md)。这仍是本地结果，尚不是 2.2 云端复测。
+通过原站同域 [嵌入入口](https://linwenli-strategy-lab.streamlit.app/?embed=true) 已实际检查：完整 2.2 首页、六类服务商下拉、四步连接向导、无密钥测试按钮禁用、托管未开放与开始研究禁用。免配置案例基准利润 590000 元，降价 20 元后为 390000 元，盈亏平衡 6061 件，维持基准利润 12021 件，增量 20.21%；报告全部同步。继续追问单位成本上涨 10%，利润为 210000 元，维持基准利润需 14692 件，明确标注本地规则计算、未调用 AI。
 
-当前实际公共网页读取 `https://docs.streamlit.io/deploy/streamlit-community-cloud` 被安全校验拒绝，提示“不允许访问本机或内部网络。” 当前网络 DNS/代理解析触发私网地址限制。记录见 `output/verification/v22/source-and-hosted-probe.json`；不能将该尝试写成联网通过，也不能通过放行任意内网地址来解决。部署后应在 Streamlit 服务器网络重新验证。
+云端已实际下载 PDF、Word 和 SVG；其中 PDF 5 页、DOCX 渲染 5 页及 SVG 已独立检查正常，文件内容与排版核验在 [EXPORT_VERIFICATION_2_2.md](EXPORT_VERIFICATION_2_2.md) 中记录。本地先前下载的 PDF 与 DOCX 各 5 页已逐页检查，但其哈希和页数不直接作为云端文件证据。没有使用原生 Microsoft Word。
 
-浏览器访问网站；模型、搜索和原文读取由应用服务器发出请求，因此访问网站与服务器访问供应商是两个独立问题。不要承诺某个 VPN 节点一定可用。真实模型、Tavily、外部 Redis 调用本轮均为 0 次，托管明确未开放。
+云端另以桌面 Chromium/CDP 模拟 375、390、430 px 视口，首页及连接对话框 iframe 的 client/scroll 宽度分别为 371/371、386/386、426/426，无整页横向溢出；不代表实体手机、软键盘、Safari 或微信已测试。页面、下载、响应式和限制记录在 `output/verification/v22/cloud-verification.json`。
+
+**普通根地址和管理页仍在 share.streamlit.io 认证跳转出现 `source IP address not allowed`。** 同域嵌入入口成功并未修复该限制，没有更改网址来另建新站。其他网络、实体设备及未登录窗口的广泛公开访问尚未全部验证。
+
+本地执行环境实际公共网页读取 `https://docs.streamlit.io/deploy/streamlit-community-cloud` 被安全校验拒绝，提示“不允许访问本机或内部网络。” 当前网络 DNS/代理解析触发私网地址限制。记录见 `output/verification/v22/source-and-hosted-probe.json`；不能将该尝试写成联网通过，也不能通过放行任意内网地址来解决。云端原文读取测试按钮需先有成功搜索结果；没有 Tavily 凭据，本轮未进行云端原文读取。不能从页面能打开推断联网读取已通过；管理页受限，完整云端日志也未读取。
+
+浏览器访问网站；模型、搜索和原文读取由应用服务器发出请求，因此访问网站与服务器访问供应商是两个独立问题。不要承诺某个 VPN 节点一定可用。真实模型、Tavily、外部 Redis 调用本轮均为 0 次；未配置后台 Secrets，托管明确未开放。
 
 ## 2.1 历史部署记录
 
 2.1 经 [PR #1](https://github.com/linwenli154/strategy-lab/pull/1) 合并，主版本提交 `fa6771447f36e8c3840caf6c3e1072c78b45c5dc`；项目选择器修复提交 `051ffe22384237e994a28f2fc9a20400c0d89bc2`。随后文档更新形成上述升级前 main 基线。
 
-2026-12-10 曾通过同域 `/?embed=true` 实测 2.1 快速体验、计算、追问、PDF/Word 下载；普通根地址在当时代理网络的 `share.streamlit.io` 认证跳转出现 `source IP address not allowed`。嵌入入口可用不代表根地址网络问题已修复，也不代表 2.2 已上线。历史证据保留在 `output/verification/deployment-20261210.json`、`cloud-export-check.json` 和 `docs/ACCEPTANCE.md`。
+2026-12-10 曾通过同域 `/?embed=true` 实测 2.1 快速体验、计算、追问、PDF/Word 下载；普通根地址在当时代理网络的 `share.streamlit.io` 认证跳转出现 `source IP address not allowed`。当时的嵌入入口结果只证明 2.1 运行，不代表根地址网络问题已修复；2.2 的独立发布和复测记录见上文。历史证据保留在 `output/verification/deployment-20261210.json`、`cloud-export-check.json` 和 `docs/ACCEPTANCE.md`。
 
 ## 回退
 
