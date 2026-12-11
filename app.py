@@ -1,11 +1,11 @@
-"""Strategy Lab 2.1 – original Streamlit deployment entry point."""
+"""Strategy Lab 2.2 – original Streamlit deployment entry point."""
 import streamlit as st
 from state import PAGES
 from settings_ui import init_config, connection_dialog, render_connection_dialog, close_dialog
 
 st.set_page_config(page_title='Strategy Lab',page_icon='◈',layout='wide',initial_sidebar_state='collapsed')
 st.markdown('''<style>
-.block-container{max-width:1380px;padding-top:4.2rem;padding-bottom:3rem}h1{font-size:2.1rem!important;letter-spacing:-.04em}h2{font-size:1.5rem!important}h3{font-size:1.15rem!important}.hero{background:#0F172A;color:#fff;padding:1.7rem 2rem;border-radius:14px;margin:1rem 0}.hero h1{color:#fff;margin:0}.hero p{color:#cbd5e1;margin:.5rem 0}.eyebrow{font-size:.875rem;color:#93c5fd}.subtle{color:#64748b;font-size:.9rem}[data-testid="stMetric"]{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:1rem}[data-testid="stMetricValue"]{font-size:1.65rem}[data-testid="stSidebar"]{background:#fff;border-right:1px solid #e2e8f0}div.stButton>button{border-radius:8px;min-height:42px}div[data-testid="stVerticalBlockBorderWrapper"]>div{border-color:#e2e8f0}footer{display:none}@media(max-width:640px){.st-key-scenario_layout>[data-testid="stVerticalBlock"]>[data-testid="stHorizontalBlock"]{flex-direction:column-reverse}.block-container{padding:4rem .8rem 3rem}.hero{padding:1.2rem}h1{font-size:1.75rem!important}[data-testid="stHorizontalBlock"]{flex-wrap:wrap}[data-testid="stColumn"]{min-width:min(100%,260px)}[data-testid="stMetric"]{padding:.75rem}[data-testid="stMetricValue"]{font-size:1.5rem}iframe{max-width:100%} [data-testid="stRadio"] div[role="radiogroup"]{gap:.35rem} [data-testid="stRadio"] label{font-size:.875rem}}
+.block-container{max-width:1380px;padding-top:4.2rem;padding-bottom:3rem}h1{font-size:2.1rem!important;letter-spacing:-.04em}h2{font-size:1.5rem!important}h3{font-size:1.15rem!important}.hero{background:#0F172A;color:#fff;padding:1.7rem 2rem;border-radius:14px;margin:1rem 0}.hero h1{color:#fff;margin:0}.hero p{color:#cbd5e1;margin:.5rem 0}.eyebrow{font-size:.8rem;color:#64748b;letter-spacing:.08em}.subtle{color:#64748b;font-size:.9rem}[data-testid="stMetric"]{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:1rem}[data-testid="stMetricValue"]{font-size:1.65rem}[data-testid="stSidebar"]{background:#fff;border-right:1px solid #e2e8f0}div.stButton>button{border-radius:8px;min-height:42px}div[data-testid="stVerticalBlockBorderWrapper"]>div{border-color:#e2e8f0}footer{display:none}@media(max-width:640px){.st-key-scenario_layout>[data-testid="stVerticalBlock"]>[data-testid="stHorizontalBlock"]{flex-direction:column-reverse}.block-container{padding:4rem .8rem 3rem}.hero{padding:1.2rem}h1{font-size:1.75rem!important}[data-testid="stHorizontalBlock"]{flex-wrap:wrap}[data-testid="stColumn"]{min-width:min(100%,260px)}[data-testid="stMetric"]{padding:.75rem}[data-testid="stMetricValue"]{font-size:1.5rem}iframe{max-width:100%} [data-testid="stRadio"] div[role="radiogroup"]{gap:.35rem} [data-testid="stRadio"] label{font-size:.875rem}}
 </style>''',unsafe_allow_html=True)
 init_config()
 st.session_state.setdefault('projects',{})
@@ -22,7 +22,7 @@ from ui import home, research_page, financial_page, scenario_page, report_page, 
 p=st.session_state['projects'].get(st.session_state['active_project'])
 with st.sidebar:
     st.markdown('## ◈ Strategy Lab')
-    st.caption('AI 辅助研究平台 · 2.1')
+    st.caption('AI 辅助研究平台 · 2.2')
     st.button('返回工作台',on_click=go,args=('工作台',),use_container_width=True)
     if st.session_state['projects']:
         ids=list(st.session_state['projects'])

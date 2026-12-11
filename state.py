@@ -11,7 +11,8 @@ def new_project(company, identity, question, mode='live'):
     return dict(id=uuid4().hex[:12], mode=mode, company=company.strip(), identity=identity.strip(),
                 question=question.strip(), created=datetime.now().isoformat(timespec='seconds'),
                 run=None, financial=None, scenario=None, reports=[], chat=[], chats=[],
-                data_version=0, stale=[], consent=False, upload=None, draft='', status={})
+                data_version=0, stale=[], consent=False, upload=None, draft='', status={},
+                direction='综合研究', depth='标准研究', route='个人模型', hosted_consent=False)
 
 
 def demo_project():
@@ -56,8 +57,8 @@ def safe_context(project):
     """Only explicitly authorized local figures can join an external request."""
     result={'company':project['company'], 'identity':project['identity'], 'question':project['question']}
     run=project.get('run') or {}
-    result['verified_facts']=[f for f in run.get('facts',[]) if f.get('status')=='verified' or f.get('verified') is True]
-    result['calculations']=[c for c in run.get('calculations',[]) if c.get('status')=='valid' and c.get('input_ids')]
+    result['verified_facts']=[f for f in run.get('facts',[]) if (f.get('status')=='verified' or f.get('verified') is True) and (not f.get('sensitive') or project.get('consent'))]
+    result['calculations']=[c for c in run.get('calculations',[]) if c.get('status')=='valid' and c.get('input_ids') and (not c.get('sensitive') or project.get('consent'))]
     if project.get('consent'):
         if project.get('financial'):
             result['financial_metrics']=project['financial'].get('metrics',[])

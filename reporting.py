@@ -287,7 +287,8 @@ def build_report(project):
     else:
         provider = run.get('provider', (run.get('config') or {}).get('provider', '未记录'))
         model = run.get('model', (run.get('config') or {}).get('model', '未记录'))
-        method = f'预置内容：无企业事实预置，仅通用报告结构及风险提示。\n执行服务商：{provider}；模型：{model}；运行状态：{run.get("status", "未开始")}。\n来源数量：{len(sources)}。是否真实完成外部调用须查研究记录，不以本地测试代替。\n程序计算：财务公式与情景公式。用户假设：以参数来源说明为准。'
+        actual='、'.join(run.get('actual_models',[])) or '未返回或未记录'
+        method = f'预置内容：无企业事实预置，仅通用报告结构及风险提示。\n执行服务商：{provider}；所选型号或路由：{model}；服务返回实际型号：{actual}；运行状态：{run.get("status", "未开始")}。\n来源数量：{len(sources)}。是否真实完成外部调用须查研究记录，不以本地测试代替。\n程序计算：财务公式与情景公式。用户假设：以参数来源说明为准。'
     section('本次分析如何完成', method)
     title = f'{clean(project.get("company", "当前项目"))}经营决策报告'
     metadata = {'project_id': clean(project.get('id', '')), 'run_id': clean(run.get('id', '')),

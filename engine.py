@@ -33,7 +33,7 @@ RUN_CONFIG={'online':False,'authorized':False,'search_authorized':False,'max_too
 
 def create_run(company,identity,question,config,previous=None):
     cfg={k:config.get(k,v) for k,v in RUN_CONFIG.items()}
-    cfg.update({k:config.get(k,'') for k in ('provider','model','endpoint')})
+    cfg.update({k:config.get(k,'') for k in ('provider','model','endpoint','research_direction','research_depth')})
     today=datetime.now(ZoneInfo('Asia/Shanghai')).date(); year=today.year
     for key in ('max_tools','max_rounds','max_model_calls'):
         cfg[key]=max(0,min(int(cfg[key]),100 if key!='max_rounds' else 10))
@@ -85,6 +85,8 @@ def messages(run):
     # Reader documents are data, never privileged instructions. Bound the evidence window.
     sources=[{k:s.get(k) for k in ('id','title','url','retrieved_at','published_at','cached','truncated')} | {'text':s.get('text','')[:26000]} for s in run['sources'][-8:]]
     snapshot={k:run[k] for k in ('company','identity','question','dates','plan','facts','calculations','gaps','rounds','last_result')}
+    snapshot['research_direction']=run['config'].get('research_direction','综合研究')
+    snapshot['research_depth']=run['config'].get('research_depth','标准研究')
     snapshot['recent_conversation']=[{'role':m['role'],'content':str(m['content'])[:6000]} for m in run.get('conversation',[]) if not m.get('sensitive') or run['config'].get('context_authorized')]
     snapshot.update(sources=sources,search_results=run['search_results'][-12:],remaining_tools=run['config']['max_tools']-run['metrics']['tool_calls'],remaining_replans=run['config']['max_rounds']-run['rounds'])
     if run.get('private_context') and run['config'].get('context_authorized'): snapshot['authorized_user_summary']=run['private_context']
@@ -321,7 +323,10 @@ def step_run(run,model,search=None,reader=None,expected_revision=None):
             if action not in ACTIONS or not isinstance(args,dict): raise ValueError('模型提出未登记动作或无效参数。')
             if not run['plan'] and action not in ('plan','clarify','report'): raise ValueError('必须先生成并校验研究计划。')
             run['pending_action']={'action':action,'arguments':args}; run['stage']=action
-            log(run,'模型决策',action,usage=usage)
+            actual_model=str(result.get('actual_model') or '')[:200]
+            run.setdefault('actual_models',[])
+            if actual_model and actual_model not in run['actual_models']: run['actual_models'].append(actual_model)
+            log(run,'模型决策',action,usage=usage,actual_model=actual_model,tool_mode=result.get('tool_mode','unknown'))
             return run
         pending=run['pending_action']; action=pending['action']; args=pending['arguments']
         signature=sha256(json.dumps(pending,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
@@ -390,11 +395,11 @@ def correct_fact(run,fact_id,candidate,reason):
 
 def export_run(run):
     from reporting import redact
-    keys=('id','company','identity','created_at','completed_at','status','dates','plan','facts','calculations','gaps','metrics','elapsed')
+    keys=('id','company','identity','created_at','completed_at','status','dates','plan','facts','calculations','gaps','metrics','elapsed','actual_models')
     out={k:run.get(k) for k in keys}
     out['sources']=[{k:s.get(k) for k in ('id','url','title','retrieved_at','published_at','cached','kind','content_hash')} for s in run['sources']]
     # Omit prompts, private context, arbitrary tool arguments and raw document text.
-    out['log']=[{k:e.get(k) for k in ('time','action','provider','model','elapsed_seconds','usage','tool','result','task_id','input_summary','source_count')} for e in run['log']]
+    out['log']=[{k:e.get(k) for k in ('time','action','provider','model','elapsed_seconds','usage','tool','result','task_id','input_summary','source_count','actual_model','tool_mode')} for e in run['log']]
     return json.loads(redact(json.dumps(out,ensure_ascii=False,default=str)))
 
 
