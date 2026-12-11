@@ -4,7 +4,9 @@ from streamlit.testing.v1 import AppTest
 from state import new_project
 
 
-def button(at,label): return next(x for x in at.button if x.label==label)
+def button(at,label):
+    aliases={'快速体验':'免配置快速体验','配置模型与检索':'连接 AI，开始自主研究'}
+    return next(x for x in at.button if x.label==aliases.get(label,label))
 def start(): return AppTest.from_file('app.py').run(timeout=30)
 
 
@@ -41,14 +43,16 @@ def test_synced_widgets_saved_baseline_and_report_latest():
 
 
 def test_missing_credentials_no_request_no_demo_substitution():
-    at=start()
-    next(x for x in at.checkbox if '已确认手动填写' in x.label).check()
     with patch('providers.post_json') as api:
-        button(at,'开始自动研究').click().run()
+        at=start()
+        assert button(at,'开始研究').disabled
+        next(x for x in at.text_area if x.label=='研究问题').set_value('分析自定义企业').run()
+        assert button(at,'开始研究').disabled
+        button(at,'创建本地分析项目').click().run()
         api.assert_not_called()
     p=at.session_state['projects'][at.session_state['active_project']]
     assert p['mode']=='live' and p['financial'] is None
-    assert '缺少' in p['start_error'] and not at.exception
+    assert p['run'] is None and not at.exception
 
 
 def test_new_research_after_demo_selects_project_without_widget_warning():
@@ -58,7 +62,7 @@ def test_new_research_after_demo_selects_project_without_widget_warning():
         at.radio(key='page').set_value('工作台').run()
         next(x for x in at.text_area if x.label=='研究问题').set_value('核验另一家企业的公开财报')
         with patch('providers.post_json') as api:
-            button(at,'开始自动研究').click().run()
+            button(at,'创建本地分析项目').click().run()
             api.assert_not_called()
         new_id=at.session_state['active_project']
         assert new_id!=demo_id
