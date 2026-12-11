@@ -656,7 +656,19 @@ def build_ai_context(case, max_chars=24000):
                'sources': [], 'facts': [], 'calculations': [], 'limits': c['limits'][:10],
                'omitted': {'sources': 0, 'facts': 0, 'calculations': 0, 'limits': max(0, len(c['limits']) - 10)},
                'excerpt_truncated': []}
-    def encoded(): return json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    def encoded():
+        # A chronological view of the same included program calculations, not a
+        # preset conclusion or a second model-generated computation. Packing
+        # includes its size, and every reference retains its audited inputs.
+        payload['chronological_metrics'] = {
+            'net_profit_margin': [
+                {key: row[key] for key in ('period', 'value', 'unit', 'status', 'id')}
+                for row in sorted(payload['calculations'], key=lambda row: int(row['period']))
+                if row['metric'] == 'net_profit_margin'
+            ],
+            'expected_periods': c['periods'],
+        }
+        return json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
     while len(encoded()) > max_chars - 300 and payload['limits']:
         payload['limits'].pop(); payload['omitted']['limits'] += 1
     sources = {s['id']: s for s in c['sources']}; facts = {f['id']: f for f in c['facts']}

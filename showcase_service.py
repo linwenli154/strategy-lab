@@ -43,8 +43,8 @@ PER_RUN_REQUESTS = 12
 MAX_INPUT_BYTES = 60_000
 MAX_TOKENS = 2000
 MODELS = (
-    ('qwen/qwen3.5-flash-02-23', 'alibaba', Decimal('0.065'), Decimal('0.26')),
     ('openai/gpt-4.1-mini', 'openai', Decimal('0.40'), Decimal('1.60')),
+    ('qwen/qwen3.5-flash-02-23', 'alibaba', Decimal('0.065'), Decimal('0.26')),
 )
 
 
@@ -497,7 +497,7 @@ def make_showcase_services(runtime, visitor_id, request_id, purpose='public'):
                                      'require_parameters': True, 'data_collection': 'deny',
                                      'max_price': {'prompt': float(prompt), 'completion': float(completion),
                                                    'request': 0, 'image': 0}}}
-                if model == MODELS[0][0]:
+                if model == 'qwen/qwen3.5-flash-02-23':
                     sent['reasoning'] = {'enabled': False, 'exclude': True}
                 if len(json.dumps(sent, ensure_ascii=False).encode()) > MAX_INPUT_BYTES:
                     raise _error('input_limit')
