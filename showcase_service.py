@@ -371,16 +371,48 @@ def _verify_key(settings, deadline):
     if not isinstance(data, dict):
         raise _error('showcase_key_unverified')
     limit, usage, remaining = (_number(data.get(k)) for k in ('limit', 'usage', 'limit_remaining'))
+    platform_only = settings['values'].get('platform_only_billing_confirmed') is True
+    included = data.get('include_byok_in_limit')
     if (not 0 < limit <= Decimal('1.8') or data.get('limit_reset') is not None
-            or data.get('include_byok_in_limit') is not True or usage > limit
+            or not isinstance(included, bool) or (not included and not platform_only) or usage > limit
             or remaining > limit - usage + Decimal('.000001') or remaining < Decimal('.05')):
         raise _error('showcase_key_limit', '服务额度已用完或后台费用限制未通过核验，未发送模型请求。')
-    # If the supplier declares expiry it must not outlive this event. Local
-    # expiry is always enforced, including keys without an expires_at field.
+    if platform_only:
+        # This is an administrator's verified workspace prerequisite, not a
+        # request-level BYOK switch. No BYOK credentials may be connected during
+        # the event. Zero past spend alone cannot prove there is no dormant key.
+        for field in ('byok_usage', 'byok_usage_daily', 'byok_usage_weekly', 'byok_usage_monthly'):
+            try:
+                if _number(data.get(field)) != 0:
+                    raise ValueError()
+            except (ServiceError, ValueError):
+                raise _error('showcase_billing_unverified',
+                    '后台计费来源未通过核验，未发送模型请求。') from None
+    # Supplier key validity and this application's event deadline are separate.
+    # Existing OpenRouter keys cannot change their expiration. A valid key may
+    # outlive the event; _current() still enforces the immutable, ledger-bound
+    # application deadline before every dispatch and fallback.
     if data.get('expires_at') is not None:
-        key_expiry = _expiry(data['expires_at'])
-        if not datetime.now(timezone.utc) < key_expiry <= settings['expiry']:
-            raise _error('showcase_key_unverified')
+        value = data['expires_at']
+        try:
+            if not isinstance(value, str):
+                raise ValueError()
+            key_expiry = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if key_expiry.tzinfo is None or key_expiry <= datetime.now(timezone.utc):
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise _error('showcase_key_unverified') from None
+    return platform_only
+
+
+def _platform_billing_confirmed(result):
+    """Require explicit non-BYOK response evidence; never infer missing=false."""
+    evidence = []
+    for field in ('usage', 'openrouter_metadata'):
+        metadata = result.get(field)
+        if isinstance(metadata, dict) and 'is_byok' in metadata:
+            evidence.append(metadata['is_byok'])
+    return bool(evidence) and all(value is False for value in evidence)
 
 
 def _models(deadline):
@@ -458,7 +490,7 @@ def make_showcase_services(runtime, visitor_id, request_id, purpose='public'):
             candidates = _models(deadline)
             for index, (model, provider, prompt, completion) in enumerate(candidates):
                 _remaining(deadline); current = _current(runtime); settings = current._settings
-                _verify_key(settings, deadline)
+                platform_only = _verify_key(settings, deadline)
                 sent = {'model': model, 'messages': messages, 'stream': False, 'max_tokens': MAX_TOKENS,
                         'response_format': expected, 'plugins': [],
                         'provider': {'order': [provider], 'only': [provider], 'allow_fallbacks': False,
@@ -500,6 +532,10 @@ def make_showcase_services(runtime, visitor_id, request_id, purpose='public'):
                         if metadata.get(k): attempt[k] = metadata[k]
                     if not isinstance(result, dict):
                         raise _error('response_invalid')
+                    if platform_only and not _platform_billing_confirmed(result):
+                        block = True
+                        raise ServiceError('上游计费来源未通过核验，服务已暂停，已有报告保留。',
+                            code='showcase_billing_unverified', diagnostics=metadata)
                     usage = result.get('usage', {})
                     if isinstance(usage, dict) and 'cost' in usage:
                         try:
