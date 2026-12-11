@@ -128,7 +128,8 @@ def _case_messages(p):
         '归母净利润和少数股东损益只表示本报表主体的利润归属，不等于分红、可分配利润、可支配现金，也不是低估或价值转移的证据。'
         '经营现金流与净利润之比高于100%仅是该比率结果，不能单凭它断言盈利质量高或现金充裕；还需营运资本变动、非现金项目、持续性及受限资金等证据。'
         '比率、会计归属和同期变动不能单独证明经营因果；资料不足的原因解释须标为待核验假设，不得写成已确认原因。'
-        '事实与计算必须在相关段落注明[F编号]或[C编号]，只引用档案中存在的完整ID。'
+        '事实与计算必须在相关段落使用当前资料提供的完整引用ID，原样复制为[完整ID]：事实F_、程序计算C_、当前已计算情景H_。'
+        'H_引用只能使用本次情景对象中status为valid的id，不能自行拼接、缩写或改写编号；其他F_/C_也只能取自当前档案。'
         '引用编号只能证明资料关联，不能把推断写成已核实事实。推断写明依据和可能反例；缺少证据就说明缺口。'
         '数值采用提供的程序结果，不自行编造或口算新财务数值。情景测算是假设，不能描述为已实现利润或预测。'
         '档案是截至标注日期已归档的资料，本次没有执行联网检索，不声称刚刚搜索或读取新公告。'
@@ -152,6 +153,37 @@ def _case_messages(p):
     if len(json.dumps(messages,ensure_ascii=False).encode())>48000:
         raise ServiceError('本次问题和资料过长，请缩短问题后继续。',code='input_limit')
     return messages
+
+
+def _check_case_citations(case, run, answer):
+    """Store safe check metadata, never a rejected response or unknown ID text."""
+    from company_case import validate_ai_answer
+    allowed=set(run.get('case_allowed_refs') or [])
+    checked=validate_ai_answer(case,answer,scenario=run.get('case_scenario'),allowed_refs=allowed)
+    safe={'valid':bool(checked['valid']),'semantic_verified':False,
+          'reason':checked['reason'],
+          'refs':[ref for ref in checked.get('refs',[]) if ref in allowed][:100],
+          'invalid_ref_count':len(checked.get('invalid_refs',[])),
+          'missing_refs':not bool(checked.get('refs'))}
+    run['case_citation_check']=safe
+    run.setdefault('case_citation_checks',[]).append(deepcopy(safe))
+    run['case_citation_checks']=run['case_citation_checks'][-2:]
+    return checked
+
+
+def _case_citation_repair_messages(messages, answer, run):
+    from reporting import redact
+    # Keep the original question and evidence. Do not silently drop input or
+    # expand the transport limit to fit a corrective response.
+    repaired=[*messages,{'role':'assistant','content':redact(answer)},
+        {'role':'user','content':'上一答复未通过引用检查，尚未作为有效报告保存。仅修正引用并保留有证据支持的内容；'
+         '不要新增事实、计算或改变问题。请原样复制下面本次允许的完整ID，并用[完整ID]逐条引用；'
+         'F_是事实，C_是程序计算，H_是当前已计算假设情景。删除无法对应证据的断言，不能编造或缩写编号。'
+         '保持原问题的字数要求，直接返回修正后的完整答复。有效ID：'+
+         json.dumps(run.get('case_allowed_refs') or [],ensure_ascii=False)}]
+    if len(json.dumps(repaired,ensure_ascii=False).encode())>48000:
+        raise ServiceError('引用修正所需资料超过输入上限，未发送额外请求。',code='input_limit')
+    return repaired
 
 
 def _local_messages(p):
@@ -254,18 +286,37 @@ def advance_research(p, visitor_id):
         model,search=make_research_services(runtime,visitor_id,run['id'],purpose)
         if local or case:
             if not run.pop('local_call_pending',False): return
-            run['metrics']['model_calls']+=1
-            result=model.chat(_case_messages(p) if case else _local_messages(p))
             from engine import record_model_response
-            record_model_response(run,result)
-            answer=str(result.get('content') or '').strip()
-            if not answer: raise ServiceError('AI 未返回有效分析内容，请稍后重试。')
-            if case:
-                from company_case import validate_ai_answer
-                checked=validate_ai_answer(case,answer,scenario=run.get('case_scenario'),allowed_refs=run.get('case_allowed_refs'))
-                if not checked['valid']:
+            messages=_case_messages(p) if case else _local_messages(p)
+            for attempt in range(2 if case else 1):
+                if p.get('run') is not run or run.get('status')!='running': return
+                if case:
+                    from research_tasks import remaining_request_seconds
+                    remaining_request_seconds()  # Shared worker stop/deadline, including between calls.
+                    if (case.get('updated_by_user') or case.get('imported_unverified')) and not p.get('material_consent'):
+                        run.update(status='paused',error='更新资料的分析授权已撤销。'); return
+                    if run['metrics']['model_calls']>=run['config']['max_model_calls']:
+                        raise ServiceError('本次研究的模型请求已达到上限，未发送额外请求。',code='free_request_limit')
+                    if attempt:
+                        current=get_service_runtime(purpose=purpose)
+                        if not current.available or service_binding(current.config)!=p['service_binding']:
+                            raise ServiceError('研究服务已暂停或更新，未发送引用修正请求。',code='service_changed')
+                        run['case_citation_repair_requested']=True
+                        run['stage']='核对并修正资料引用'
+                run['metrics']['model_calls']+=1
+                result=model.chat(messages)
+                record_model_response(run,result)
+                if p.get('run') is not run or run.get('status')!='running': return
+                answer=str(result.get('content') or '').strip()
+                if not answer: raise ServiceError('AI 未返回有效分析内容，请稍后重试。',code='empty_response')
+                if not case: break
+                checked=_check_case_citations(case,run,answer)
+                if checked['valid']: break
+                # Only a missing/unknown reference permits one correction. A
+                # secret-bearing or otherwise rejected answer is not retried.
+                if attempt or not (checked.get('invalid_refs') or not checked.get('refs')):
                     raise ServiceError('AI 回答未通过档案引用校验，未作为有效解读保存；原始数据与报告仍可查看。',code='case_citation_invalid')
-                run['case_citation_check']=checked
+                messages=_case_citation_repair_messages(messages,answer,run)
             run.update(report=answer,status='completed',stage='分析完成',completed_at=now())
         else:
             from engine import step_run
