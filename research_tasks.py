@@ -1,14 +1,33 @@
 """Bounded, process-local research steps; workers never mutate UI session state.
 
 A UI deadline or cancellation abandons a result, not the upstream request. A
-worker keeps its slot until it exits. No queue, automatic retry, or guard reset.
+worker keeps its slot until it exits. Cancellation prevents new fallback requests
+but cannot cancel an HTTP request already sent. No queue or guard reset.
 """
 from copy import deepcopy
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import math
 import threading
 import time
 from uuid import uuid4
+
+_REQUEST_CONTROL = ContextVar('research_request_control', default=None)
+
+
+def remaining_request_seconds():
+    """Cooperative outbound boundary, shared by every attempt of one step."""
+    control = _REQUEST_CONTROL.get()
+    if control is None:
+        return math.inf
+    cancelled, deadline, clock = control
+    from providers import ServiceError
+    if cancelled.is_set():
+        raise ServiceError('研究已停止，未发送后续模型请求。', code='research_cancelled')
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise ServiceError('本次等待已超时，未发送后续模型请求。', code='background_timeout')
+    return remaining
 
 
 @dataclass
@@ -19,6 +38,7 @@ class _Task:
     deadline: float
     project: dict
     done: threading.Event = field(default_factory=threading.Event)
+    cancelled: threading.Event = field(default_factory=threading.Event)
     abandoned: bool = False
     finished_at: float | None = None
     result: dict | None = None
@@ -54,6 +74,7 @@ class ResearchTasks:
         project['workspace_error'] = message
 
     def _work(self, task):
+        token = _REQUEST_CONTROL.set((task.cancelled, task.deadline, self.clock))
         try:
             self.advance(task.project, task.key[0])
         except BaseException:
@@ -61,6 +82,7 @@ class ResearchTasks:
             self._failure(task.project, 'background_failure',
                           '本次处理已中断，资料与问题已保留。请稍后手动重试。', unknown=True)
         finally:
+            _REQUEST_CONTROL.reset(token)
             with self._lock:
                 task.result = task.project
                 task.finished_at = self.clock()
@@ -72,6 +94,7 @@ class ResearchTasks:
             task = self._tasks.get(self._key(project, visitor))
             if task:
                 task.abandoned = True
+                task.cancelled.set()
                 if not task.done.is_set():
                     project['run']['async_request_outcome_unknown'] = True
                 else:
@@ -86,6 +109,7 @@ class ResearchTasks:
             for other_key, other in list(self._tasks.items()):
                 if other_key != key and other_key[0] == visitor:
                     other.abandoned = True
+                    other.cancelled.set()
                 if other_key != key and other.done.is_set() and (
                         other.abandoned or now >= other.deadline):
                     del self._tasks[other_key]
@@ -94,12 +118,14 @@ class ResearchTasks:
             if run.get('status') != 'running':
                 if task:
                     task.abandoned = True
+                    task.cancelled.set()
                     if task.done.is_set(): self._tasks.pop(key, None)
                 return 'inactive'
             if task:
                 if (task.abandoned or run.get('revision', 0) != task.revision
                         or run.get('background_dispatch_token') != task.token):
                     task.abandoned = True
+                    task.cancelled.set()
                     if task.done.is_set(): self._tasks.pop(key, None)
                     self._failure(project, 'background_stale',
                                   '研究状态已变化，本次旧结果不会写入。请手动重新开始。',
@@ -111,6 +137,7 @@ class ResearchTasks:
                            else now >= task.deadline)
                 if expired:
                     task.abandoned = True
+                    task.cancelled.set()
                     if task.done.is_set(): self._tasks.pop(key, None)
                     self._failure(project, 'background_timeout',
                                   '等待服务响应超时，已停止本次等待，资料与问题已保留。'

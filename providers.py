@@ -1,4 +1,7 @@
-"""Explicit model/search transports. No hidden fallback, credential persistence or retries.
+"""Explicit model/search transports with safe response and routing diagnostics.
+
+Generic adapters do not retry. The server-owned free service supplies its own
+bounded routing transport; credentials and upstream response bodies stay private.
 
 API references checked 2026-12-11 (see docs/PROVIDERS.md):
 https://openrouter.ai/docs/guides/features/tool-calling
@@ -112,9 +115,16 @@ def _safe_usage_number(value):
     return type(value) in (int, float) and 0 <= value <= 10**18 and math.isfinite(value)
 
 
+LIMIT_SOURCES = frozenset({'openrouter_free_tier_per_minute', 'openrouter_free_tier_per_day',
+                          'openrouter_free_tier_daily', 'upstream_provider_shared_pool',
+                          'openrouter_in_flight_budget', 'openrouter_key_limit', 'openrouter_credits'})
+
+
 def _safe_diagnostics(value, secret=""):
     value = value if isinstance(value, dict) else {}
     result = {"actual_model": None, "request_id": None, "usage": {}}
+    if isinstance(value.get('limit_source'), str) and value['limit_source'] in LIMIT_SOURCES:
+        result['limit_source'] = value['limit_source']
     for field in ("actual_model", "request_id"):
         item = value.get(field)
         if (isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,250}", item)
@@ -124,6 +134,30 @@ def _safe_diagnostics(value, secret=""):
     if isinstance(usage, dict):
         result["usage"] = {k: v for k, v in usage.items() if k in {
             "prompt_tokens", "completion_tokens", "total_tokens", "cost"} and _safe_usage_number(v)}
+    routing = value.get('routing')
+    if isinstance(routing, dict) and isinstance(routing.get('attempts'), list):
+        attempts = []
+        for item in routing['attempts'][:3]:
+            if not isinstance(item, dict):
+                continue
+            safe = {}
+            for field in ('requested_model', 'actual_model', 'request_id'):
+                text = item.get(field)
+                if (isinstance(text, str) and re.fullmatch(r'[A-Za-z0-9_./:@+-]{1,250}', text)
+                        and not (secret and secret in text)):
+                    safe[field] = text
+            outcome = item.get('outcome')
+            if isinstance(outcome, str) and re.fullmatch(r'[a-z_]{1,60}', outcome):
+                safe['outcome'] = outcome
+            status = item.get('http_status')
+            if type(status) is int and 100 <= status <= 599:
+                safe['http_status'] = status
+            if 'requested_model' in safe and 'outcome' in safe:
+                attempts.append(safe)
+        # Count observed changes, never trust an upstream supplied counter.
+        switches = sum(a['requested_model'] != b['requested_model']
+                       for a, b in zip(attempts, attempts[1:]))
+        result['routing'] = {'attempts': attempts, 'switches': switches}
     return result
 
 
@@ -131,7 +165,8 @@ def response_diagnostics(data, secret=""):
     """Safe metadata from a real response, including unsuccessful completions."""
     data = data if isinstance(data, dict) else {}
     return _safe_diagnostics({"actual_model": data.get("model"),
-                              "request_id": data.get("id"), "usage": data.get("usage")}, secret)
+                              "request_id": data.get("id"), "usage": data.get("usage"),
+                              "routing": data.get('_routing')}, secret)
 
 
 RESEARCH_ACTION_NAMES = ("plan", "clarify", "search", "read", "extract", "calculate",
@@ -209,18 +244,28 @@ def _service_http_error(status, body=b""):
     including echoed credentials, are never returned or logged.
     """
     upstream_code = ""
+    limit_source = None
     try:
         value = json.loads(body)
         if isinstance(value, dict):
             error = value.get("error")
             if isinstance(error, dict):
                 candidate = error.get("code") or error.get("type")
+                metadata = error.get('metadata')
+                if isinstance(metadata, dict) and isinstance(metadata.get('limit_source'), str):
+                    if metadata['limit_source'] in LIMIT_SOURCES:
+                        limit_source = metadata['limit_source']
             else:
                 candidate = value.get("code")
             if isinstance(candidate, str):
                 upstream_code = candidate.lower()
     except (ValueError, TypeError, UnicodeDecodeError):
         pass
+    diagnostics = {'limit_source': limit_source} if limit_source else None
+    if status == 429 and limit_source in {
+            'openrouter_free_tier_per_minute', 'openrouter_free_tier_per_day', 'openrouter_free_tier_daily'}:
+        return ServiceError('免费模型服务的共享额度暂时用尽，切换型号也受同一限制；已有研究已保留，请稍后继续。',
+                            code='platform_rate_limited', http_status=status, diagnostics=diagnostics)
     if upstream_code == "allocationquota.freetieronly":
         return ServiceError("该模型免费额度已用尽或到期，账户已开启用完即停；请在服务商控制台查看额度。",
                             code="free_quota_exhausted", http_status=status)
@@ -240,7 +285,7 @@ def _service_http_error(status, body=b""):
         429: ("rate_limited", "请求频率或账户额度受限，请检查服务商限制后手动继续。"),
     }
     code, message = messages.get(status, ("upstream_unavailable", "服务暂时不可用，请稍后手动继续。"))
-    return ServiceError(message, code=code, http_status=status)
+    return ServiceError(message, code=code, http_status=status, diagnostics=diagnostics)
 
 
 def safe_request(url, data=None, headers=None, timeout=30, max_bytes=8_000_000):
@@ -345,7 +390,14 @@ class ModelAdapter:
             payload.pop("parallel_tool_calls", None)
         self.last_actual_model = None
         self.last_diagnostics = _safe_diagnostics(None)
-        data = self.transport(self.endpoint, payload, self.key, self.timeout)
+        try:
+            data = self.transport(self.endpoint, payload, self.key, self.timeout)
+        except ServiceError as exc:
+            self.last_diagnostics = _safe_diagnostics(exc.diagnostics, self.key)
+            # Keep specialised budget/idempotency errors meaningful to legacy
+            # callers while sanitising the newly attached routing metadata.
+            exc.diagnostics = self.last_diagnostics
+            raise
         self.last_diagnostics = response_diagnostics(data, self.key)
         self.last_actual_model = self.last_diagnostics["actual_model"]
         try:
@@ -400,6 +452,8 @@ class ModelAdapter:
         action.update(usage=usage, provider=self.provider, model=self.model,
                       actual_model=self.last_actual_model, request_id=self.last_diagnostics["request_id"],
                       tool_mode="native" if calls else "structured")
+        if 'routing' in self.last_diagnostics:
+            action['routing'] = self.last_diagnostics['routing']
         return action
 
     def chat(self, messages):
@@ -428,9 +482,12 @@ class ModelAdapter:
             if not content:
                 raise ServiceError("模型没有返回有效报告正文。", code="empty_response",
                                    diagnostics=self.last_diagnostics)
-        return {"content": content, "usage": usage, "provider": self.provider,
+        result = {"content": content, "usage": usage, "provider": self.provider,
                 "model": self.model, "actual_model": self.last_actual_model,
                 "request_id": self.last_diagnostics["request_id"], "time": now(), "online": False}
+        if 'routing' in self.last_diagnostics:
+            result['routing'] = self.last_diagnostics['routing']
+        return result
 
     complete = chat
 

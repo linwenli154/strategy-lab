@@ -3,7 +3,7 @@ import hashlib
 from uuid import uuid4
 import streamlit as st
 from research_workspace import (ACTIVE,new_workspace_project,start_research,
-                                stop_research,revoke_materials,workspace_report)
+                                stop_research,revoke_materials,workspace_report,current_or_retained_report)
 from research_tasks import TASKS
 
 
@@ -146,7 +146,8 @@ def render_running(p):
 
 
 def downloads(p):
-    report=workspace_report(p); run=p['run']; stamp=(run['id'],p['data_version'])
+    report=workspace_report(p); selected=current_or_retained_report(p)
+    stamp=(selected['run']['id'],selected['data_version'],selected['retained'])
     a,b=st.columns(2)
     a.download_button('下载 Markdown 报告',report['markdown'],'研究报告.md','text/markdown',use_container_width=True)
     if b.button('生成 PDF / Word 下载',key='export_'+p['id'],use_container_width=True):
@@ -179,10 +180,16 @@ def result_view(p):
                 confirm_entity(run,chosen)
                 p['company']=run['company']; p['identity']=run['identity']
                 st.rerun()
-    if run.get('report'):
-        if run.get('status') not in ('completed','complete'): st.caption('以下为已取得的阶段性结果。')
-        if run.get('data_stale'): st.warning('数据或经营假设已变化，下面的 AI 判断基于之前的数据；请继续追问以更新分析。')
-        st.markdown(run['report'])
+    selected=current_or_retained_report(p)
+    if selected:
+        shown=selected['run']
+        if selected['retained']:
+            st.info('以下保留此前成功报告，本次追问尚未生成新报告。')
+            st.caption('此前研究问题：'+selected['question'])
+        elif run.get('status') not in ('completed','complete'):
+            st.caption('以下为已取得的阶段性结果。')
+        if shown.get('data_stale'): st.warning('数据或经营假设已变化，下面的 AI 判断基于之前的数据；请继续追问以更新分析。')
+        st.markdown(shown['report'])
         downloads(p)
     elif not running:
         st.warning('本次研究尚未生成报告。资料与问题已保留。')
@@ -215,6 +222,15 @@ def result_view(p):
         st.caption('模型请求：'+str(run.get('metrics',{}).get('model_calls',0))+' 次')
         if run.get('metrics',{}).get('model_responses'):
             st.caption('已收到模型响应：'+str(run['metrics']['model_responses'])+' 次；响应成功不代表研究动作已完成。')
+        if run.get('routing_events'):
+            st.caption('自动切换模型：'+str(run.get('metrics',{}).get('model_switches',0))+' 次；切换时沿用当前问题、前文与证据。')
+            outcomes={'rate_limited':'限流','response':'已收到响应','model_unavailable':'不可用',
+                      'upstream_unavailable':'服务暂不可用','platform_rate_limited':'共享额度受限',
+                      'free_quota_exhausted':'免费额度用尽','timeout':'超时','network_error':'连接失败'}
+            for event in run['routing_events'][-12:]:
+                for attempt in event.get('attempts',[]):
+                    result=outcomes.get(attempt.get('outcome'),'请求未完成')
+                    st.caption(str(attempt.get('requested_model',''))+' · '+result)
         if run.get('plan'): st.json(run['plan'])
         if run.get('calculations'): st.json(run['calculations'])
     if local and not p.get('material_consent'):

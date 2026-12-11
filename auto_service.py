@@ -6,6 +6,7 @@ Availability is configuration readiness, not a successful live connection test.
 from __future__ import annotations
 
 from collections import Counter, deque
+from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -15,6 +16,8 @@ import time
 
 from providers import (ModelAdapter, ServiceError, TavilySearch, post_json,
                        research_response_format, report_response_format, response_diagnostics)
+from free_model_router import (FreeModelRouter, fetch_catalog, can_switch,
+                               CATALOG_TIMEOUT, CALL_SECONDS)
 
 NAMESPACE = 'STRATEGY_FREE_AI'
 ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
@@ -140,7 +143,8 @@ class _RateGuard:
                 global_min >= cfg['global_minute_limit'] or
                 visitor_min >= cfg['visitor_minute_limit']):
                 raise ServiceError('当前免费服务请求额度已用尽或请求过快，请稍后再试。', code='free_rate_limit')
-            ceiling = cfg['max_model_calls'] if kind == 'model' else cfg['max_search_calls']
+            ceiling = {'model': cfg['max_model_calls'], 'search': cfg['max_search_calls'],
+                       'catalog': 3}[kind]
             token = (visitor, request, kind)
             if self.requests[token] >= ceiling:
                 raise ServiceError('本次研究的免费调用次数已用尽，请查看已有结果。', code='free_request_limit')
@@ -167,6 +171,29 @@ class _RateGuard:
 
 
 _GUARD = _RateGuard()
+_MODEL_ROUTER = FreeModelRouter()
+
+
+def _remaining(deadline):
+    # Import lazily to keep task workers independent of model configuration.
+    from research_tasks import remaining_request_seconds
+    seconds = min(deadline - time.monotonic(), remaining_request_seconds())
+    if seconds <= 0.05:
+        raise ServiceError('本次模型等待时间已用尽，资料与问题已保留。', code='routing_timeout')
+    return seconds
+
+
+def _routing(attempts):
+    return {'attempts': deepcopy(attempts),
+            'switches': sum(a['requested_model'] != b['requested_model']
+                            for a, b in zip(attempts, attempts[1:]))}
+
+
+def _routing_error(error, attempts):
+    diagnostics = dict(error.diagnostics)
+    diagnostics['routing'] = _routing(attempts)
+    return ServiceError(str(error), code=error.code, http_status=error.http_status,
+                        diagnostics=diagnostics)
 
 
 def _identifier(value):
@@ -192,7 +219,9 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
     visitor, request = _identifier(visitor_id), _identifier(request_id)
     _current(runtime)
 
-    def model_transport(url, payload, key, timeout):
+    def _model_transport(url, payload, key, timeout):
+        deadline = time.monotonic() + min(float(timeout), CALL_SECONDS)
+        _remaining(deadline)
         current = _current(runtime)
         cfg = current.config
         if url != ENDPOINT or key != current._model_key or payload.get('model') != MODEL:
@@ -221,20 +250,104 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                 raise ServiceError('研究输出结构无效，未发送请求。', code='request_invalid')
             # Reconstruct the fixed strict contract, never relay arbitrary schemas.
             safe['response_format'] = expected_format
-        _GUARD.reserve(visitor, request, 'model', cfg)
+        def catalog_loader():
+            _current(runtime)
+            _remaining(deadline)
+            _GUARD.reserve(visitor, request, 'catalog', cfg)
+            try:
+                seconds = min(CATALOG_TIMEOUT, _remaining(deadline))
+                return fetch_catalog(seconds)
+            finally:
+                _GUARD.release(visitor)
+
+        # A byte-count upper bound is conservative for text tokenization. A
+        # declared smaller context must never be treated as suitable by guess.
+        required_context = len(json.dumps(safe['messages'], ensure_ascii=False).encode()) + safe['max_tokens'] + 1024
+        candidates = _MODEL_ROUTER.candidates(catalog_loader,
+            required_context=required_context, output_tokens=safe['max_tokens'])
+        if candidates == ():
+            raise ServiceError('当前符合免费、资料长度和报告格式要求的模型暂不可用，请稍后再试。',
+                               code='free_models_unavailable')
+        # Only an unavailable catalog may degrade to the existing free route.
+        # A valid catalog with no eligible model never bypasses its exclusions.
+        candidates = candidates if candidates is not None else (MODEL,)
+        attempts = []
+        for selected in candidates:
+            try:
+                current = _current(runtime)
+                _remaining(deadline)
+                _GUARD.reserve(visitor, request, 'model', cfg)
+                try:
+                    seconds = min(cfg['timeout'], _remaining(deadline))
+                    sent = deepcopy(safe)
+                    sent['model'] = selected
+                    if _MODEL_ROUTER.supports_reasoning(selected) is False:
+                        # Do not require a reasoning knob the selected model
+                        # explicitly does not advertise. Strict JSON, token
+                        # ceiling, privacy and zero-price rules stay unchanged.
+                        sent.pop('reasoning', None)
+                    attempt = {'requested_model': selected, 'outcome': 'response'}
+                    # Append only after the actual dispatch boundary, never for
+                    # catalog calls, guard rejections, or cancelled backups.
+                    attempts.append(attempt)
+                    try:
+                        result = post_json(ENDPOINT, sent, current._model_key, seconds)
+                    except ServiceError as error:
+                        attempt['outcome'] = error.code
+                        if error.http_status is not None:
+                            attempt['http_status'] = error.http_status
+                        for field in ('actual_model', 'request_id'):
+                            if error.diagnostics.get(field):
+                                attempt[field] = error.diagnostics[field]
+                        raise
+                    metadata = response_diagnostics(result, current._model_key)
+                    for field in ('actual_model', 'request_id'):
+                        if metadata.get(field):
+                            attempt[field] = metadata[field]
+                    if not isinstance(result, dict):
+                        raise ServiceError('服务未返回有效响应，请稍后再试。', code='response_invalid')
+                    result = dict(result)
+                    # Discard any upstream/caller routing claim; only our own
+                    # transport is authoritative about physical HTTP attempts.
+                    result['_routing'] = _routing(attempts)
+                    usage = result.get('usage', {})
+                    cost = usage.get('cost') if isinstance(usage, dict) else None
+                    if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost != 0):
+                        _GUARD.circuit_break()
+                        raise ServiceError('免费服务返回费用异常，已暂停后续请求，请联系管理员。',
+                                           code='free_cost_anomaly', diagnostics=response_diagnostics(result, current._model_key))
+                    try:
+                        _remaining(deadline)
+                    except ServiceError as error:
+                        raise ServiceError(str(error), code=error.code,
+                            diagnostics=response_diagnostics(result, current._model_key)) from None
+                    choices = result.get('choices')
+                    if (isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                            and choices[0].get('finish_reason') == 'stop'):
+                        _MODEL_ROUTER.succeeded(selected)
+                    return result
+                finally:
+                    _GUARD.release(visitor)
+            except ServiceError as error:
+                if can_switch(error) and selected != MODEL:
+                    _MODEL_ROUTER.failed(selected)
+                    if selected != candidates[-1]:
+                        # The next iteration rechecks cancellation, elapsed
+                        # time, current Secrets and the unchanged abuse guard.
+                        continue
+                raise _routing_error(error, attempts) from None
+
+    def model_transport(url, payload, key, timeout):
         try:
-            result = post_json(ENDPOINT, safe, current._model_key, min(float(timeout), cfg['timeout']))
-            usage = result.get('usage', {}) if isinstance(result, dict) else {}
-            cost = usage.get('cost') if isinstance(usage, dict) else None
-            if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost != 0):
-                _GUARD.circuit_break()
-                raise ServiceError('免费服务返回费用异常，已暂停后续请求，请联系管理员。',
-                                   code='free_cost_anomaly', diagnostics=response_diagnostics(result, current._model_key))
-            return result
-        finally:
-            _GUARD.release(visitor)
+            return _model_transport(url, payload, key, timeout)
+        except ServiceError as error:
+            if 'routing' in error.diagnostics:
+                raise
+            raise _routing_error(error, []) from None
 
     def search_transport(url, payload, key, timeout):
+        deadline = time.monotonic() + min(float(timeout), 30)
+        _remaining(deadline)
         current = _current(runtime)
         if (purpose != 'public' or not current.config['search_authorized'] or
             url != 'https://api.tavily.com/search' or key != current._search_key):
@@ -245,7 +358,7 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                 'auto_parameters': False}
         _GUARD.reserve(visitor, request, 'search', current.config)
         try:
-            return post_json(url, safe, current._search_key, min(float(timeout), 30))
+            return post_json(url, safe, current._search_key, _remaining(deadline))
         finally:
             _GUARD.release(visitor)
 
