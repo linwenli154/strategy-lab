@@ -25,7 +25,7 @@
 
 ## 发布包边界
 
-`source_names` 白名单增加当前入口依赖：`workspace_ui.py`、`research_workspace.py`、`auto_service.py`、`local_materials.py`，并保留 `internal_legacy_app.py` 和旧引擎。原 `app.py`、`requirements.txt`、中文字体、配置、四个既有模板/虚构样例继续保留。
+`source_names` 白名单增加当前入口依赖：`workspace_ui.py`、`research_workspace.py`、`auto_service.py`、`local_materials.py`、`research_tasks.py`、`free_model_router.py`，并保留 `internal_legacy_app.py` 和旧引擎。原 `app.py`、`requirements.txt`、中文字体、配置、四个既有模板/虚构样例继续保留。
 
 准备完成后，维护者可运行：
 
@@ -45,12 +45,12 @@ python scripts/package_release.py
 
 ## 后台配置与费用
 
-当前双模块后台使用 [FREE_MODELS.md](FREE_MODELS.md) 的专用 `STRATEGY_FREE_AI` 配置。普通访客不提供密钥；管理员真实凭据不能出现在仓库、日志、截图或报告。当前尚缺凭据，因此不能把程序适配或模拟测试标记为真实服务通过。
+当前双模块后台使用 [FREE_MODELS.md](FREE_MODELS.md) 的专用 `STRATEGY_FREE_AI` 配置。普通访客不提供密钥；管理员真实凭据不能出现在仓库、日志、截图或报告。独立模型与搜索凭据已经在原应用保存；具体真实成功、失败及自动切换验收范围见本轮验收记录，配置就绪不代表每次调用成功。
 
 模型零价约束、检索上游硬停止声明和进程内限频的实际范围以后台说明为准。它们不构成对所有免费池可用性和永久额度的保证。旧 `STRATEGY_HOSTED` 付费托管方案保留为内部兼容维护路径；不要混用配置或以新路径绕过原持久预算要求。
 
 ## 回退
 
-本轮回退基线为 `b1a8f62db3dcf26680a2931309431376801cbe40`，对应本地备份 `output/release/Strategy-Lab-2.2-before-two-modules.zip`。需要回退时，将该已核对版本作为原分支的新恢复提交，随后重启同一 Streamlit 应用；保留原 App URL 与 `app.py`。不要用删除应用、重建站点或覆盖唯一工作目录作为回退办法。
+新增自动切换前的运行回退点为 `58f8c32f9ce6020b7ed45dd42c895b824ed9638a`。更早的双模块整体回退基线为 `b1a8f62db3dcf26680a2931309431376801cbe40`，对应本地备份 `output/release/Strategy-Lab-2.2-before-two-modules.zip`。需要回退时，将该已核对版本作为原分支的新恢复提交，随后重启同一 Streamlit 应用；保留原 App URL 与 `app.py`。不要用删除应用、重建站点或覆盖唯一工作目录作为回退办法。
 
 先停用本轮后台新请求，再保留已有成果与排错记录。若涉及旧付费托管方案，不清空或改名预算账本；恢复版本与 Secrets 的兼容性需单独核对。
