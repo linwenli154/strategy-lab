@@ -41,3 +41,12 @@
 旧五模块入口保留为 `internal_legacy_app.py`；相关界面与个人连接代码只属于内部兼容层，不回到当前公开导航。分析、财务导入、证据与报告引擎继续复用，历史演示和当前真实研究隔离。
 
 公开入口仍为 `app.py`，仓库 `linwenli154/strategy-lab`、分支 `main`，网址保持 [原 Strategy Lab](https://linwenli-strategy-lab.streamlit.app/)。当前发布与验证过程见 [DEPLOY.md](DEPLOY.md)，逐项验收见 [ACCEPTANCE_WORKSPACE.md](ACCEPTANCE_WORKSPACE.md)。
+
+
+## 2026-12-11：可核验企业研究档案
+
+AI 研究首页新增四川长虹集团2023—2025年真实档案入口。档案内有结论、原文页码、可复算公式、净利率情景、PDF/Word/JSON导出，以及CSV/JSON资料更新和版本历史。它是明确标记的已归档研究，不声称本次实时生成。引用存在性检查不等于验证AI推断为事实。
+
+档案追问以当前资料版本和此前对话为上下文，属于资料分析而非自动重新联网。上传更新经过差异预览、重算和重新授权，导入或更改资料不会自动获得官方核验状态。普通上传资料的本地研究入口继续保留。
+
+可选限时付费展示服务由管理员显式启用，默认关闭，与普通用户密钥设置无关。它只用于单实例活动，预算与失效条件见 SHOWCASE_SERVICE.md；本轮真实AI仍未验收通过，最新证据见 ACCEPTANCE_CHANGHONG.md。
