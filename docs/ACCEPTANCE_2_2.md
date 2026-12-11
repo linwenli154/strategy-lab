@@ -1,3 +1,5 @@
+> 历史验收范围：本表记录此前五模块界面和个人 API 向导版本。当前前台已按最新方向改为 AI 研究 / 本地研究；本表的测试数量、云端提交及通过项不能直接作为本轮验收。当前记录见 [ACCEPTANCE_WORKSPACE.md](ACCEPTANCE_WORKSPACE.md)。
+
 # Strategy Lab 2.2 逐项验收
 
 日期：2026-12-11（Asia/Shanghai）。需求依据：[SPEC_2_2.md](SPEC_2_2.md)。本表覆盖 T01–T15，将每项中的本地真实操作、模拟测试、外部真实服务和部署分开记录。
