@@ -1,0 +1,244 @@
+"""Server-owned, zero-priced model routing. Never store Runtime in session state.
+
+Only STRATEGY_FREE_AI Streamlit Secrets are read. No env/visitor credential fallback.
+Availability is configuration readiness, not a successful live connection test.
+"""
+from __future__ import annotations
+
+from collections import Counter, deque
+from dataclasses import dataclass, field
+import hashlib
+import json
+import math
+import threading
+import time
+
+from providers import ModelAdapter, ServiceError, TavilySearch, post_json
+
+NAMESPACE = 'STRATEGY_FREE_AI'
+ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
+MODEL = 'openrouter/free'
+
+
+def _secrets():
+    try:
+        import streamlit as st
+        return dict(st.secrets.get(NAMESPACE, {}))
+    except Exception:
+        # Never echo configuration exceptions: they may contain secret values.
+        return {}
+
+
+def _key(value):
+    return value.strip() if isinstance(value, str) else ''
+
+
+def _limit(values, name, default, ceiling):
+    try:
+        value = values.get(name, default)
+        if isinstance(value, bool):
+            return default
+        return max(1, min(int(value), ceiling))
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+@dataclass(repr=False)
+class ServiceRuntime:
+    enabled: bool
+    available: bool
+    reason: str
+    config: dict
+    _model_key: str = field(repr=False)
+    _search_key: str = field(repr=False)
+    _fingerprint: str = field(repr=False)
+
+    def __repr__(self):
+        return f'<FreeAIService available={self.available} purpose={self.config["purpose"]!r}>'
+
+    def __getstate__(self):
+        raise TypeError('后台服务对象不可持久化或导出；只保存 public_config。')
+
+
+def get_service_runtime(purpose='public'):
+    if purpose not in {'public', 'local'}:
+        raise ServiceError('研究类型无效。', code='purpose_invalid')
+    values = _secrets()
+    enabled = values.get('enabled') is True
+    model_key = _key(values.get('model_api_key'))
+    search_key = _key(values.get('search_api_key'))
+    # This dedicated free path must not become a workaround for hosted.py's paid
+    # durable budgets. Admin must enforce hard stop/no overage at search vendor.
+    search_ready = bool(search_key and values.get('search_no_overage_confirmed') is True)
+    public_policy = values.get('public_data_collection', 'deny')
+    data_policy = 'allow' if purpose == 'public' and public_policy == 'allow' else 'deny'
+    paused = _GUARD.is_blocked()
+    ready = enabled and bool(model_key) and (purpose == 'local' or search_ready) and not paused
+    reason = ('AI 服务暂未开放，请稍后再试。' if not enabled else
+              '后台 AI 服务尚未配置，请联系管理员。' if not model_key else
+              '实时联网检索尚未接通；目前可以使用本地数据分析。' if purpose == 'public' and not search_ready else
+              '免费服务已暂停，等待管理员核查上游费用异常。' if paused else
+              '后台已配置，将在开始后实际请求免费模型；免费额度或服务繁忙时可能不可用。')
+    config = {
+        'purpose': purpose, 'provider': 'OpenRouter', 'model': MODEL, 'endpoint': ENDPOINT,
+        'free_only': True, 'authorized': ready, 'online': ready and purpose == 'public',
+        'search_authorized': ready and purpose == 'public', 'native_tools': False,
+        'data_collection': data_policy, 'max_model_calls': 12, 'max_tools': 8,
+        'max_rounds': 1, 'timeout': 60, 'max_tokens': 3000,
+        'estimated_request_usd': 0, 'max_cost_usd': 0,
+        'max_search_calls': 3, 'verified': False,
+        'global_daily_limit': _limit(values, 'global_daily_limit', 40, 1000),
+        'visitor_daily_limit': _limit(values, 'visitor_daily_limit', 20, 100),
+        'global_minute_limit': _limit(values, 'global_minute_limit', 12, 20),
+        'visitor_minute_limit': _limit(values, 'visitor_minute_limit', 12, 20),
+    }
+    # Purpose-independent identity binds in-flight requests to the current admin
+    # setup. Hash and raw keys remain backend-only and never enter status output.
+    fingerprint = hashlib.sha256(json.dumps({
+        'enabled': enabled, 'model_key': model_key, 'search_key': search_key,
+        'search_ready': search_ready, 'public_policy': public_policy,
+    }, sort_keys=True).encode()).hexdigest()
+    return ServiceRuntime(enabled, ready, reason, config, model_key, search_key, fingerprint)
+
+
+def get_service_status(purpose='public'):
+    runtime = get_service_runtime(purpose)
+    return {'enabled': runtime.enabled, 'available': runtime.available,
+            'reason': runtime.reason, 'public_config': dict(runtime.config),
+            'actual_provider_scope': 'OpenRouter 当前可用且符合零价与数据策略的免费模型；实际型号以响应为准',
+            'verification': '尚未通过真实请求验证', 'rate_limit_scope': '当前服务进程'}
+
+
+class _RateGuard:
+    """Thread-safe abuse limits, not a durable or multi-instance billing ledger."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.day = None
+        self.daily = Counter()
+        self.requests = Counter()
+        self.minute = deque()
+        self.active = set()
+        self.blocked = False
+
+    def reserve(self, visitor, request, kind, cfg):
+        timestamp = time.time()
+        day = int(timestamp // 86400)
+        with self.lock:
+            if self.blocked:
+                raise ServiceError('免费服务已暂停，等待管理员核查上游费用异常。', code='free_cost_anomaly')
+            if self.day != day:
+                self.day = day
+                self.daily.clear()
+                self.requests.clear()
+            while self.minute and self.minute[0][0] <= timestamp - 60:
+                self.minute.popleft()
+            global_min = len(self.minute)
+            visitor_min = sum(v == visitor for _, v in self.minute)
+            if (self.daily['all'] >= cfg['global_daily_limit'] or
+                self.daily[visitor] >= cfg['visitor_daily_limit'] or
+                global_min >= cfg['global_minute_limit'] or
+                visitor_min >= cfg['visitor_minute_limit']):
+                raise ServiceError('当前免费服务请求额度已用尽或请求过快，请稍后再试。', code='free_rate_limit')
+            ceiling = cfg['max_model_calls'] if kind == 'model' else cfg['max_search_calls']
+            token = (visitor, request, kind)
+            if self.requests[token] >= ceiling:
+                raise ServiceError('本次研究的免费调用次数已用尽，请查看已有结果。', code='free_request_limit')
+            # At most one outbound request per visitor and two globally.
+            if visitor in self.active or len(self.active) >= 2:
+                raise ServiceError('当前研究正在处理，请等待完成后再继续。', code='free_busy')
+            self.active.add(visitor)
+            self.daily['all'] += 1
+            self.daily[visitor] += 1
+            self.requests[token] += 1
+            self.minute.append((timestamp, visitor))
+
+    def release(self, visitor):
+        with self.lock:
+            self.active.discard(visitor)
+
+    def circuit_break(self):
+        with self.lock:
+            self.blocked = True
+
+    def is_blocked(self):
+        with self.lock:
+            return self.blocked
+
+
+_GUARD = _RateGuard()
+
+
+def _identifier(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 250:
+        raise ServiceError('研究会话已失效，请重新进入。', code='session_invalid')
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _current(runtime):
+    if _GUARD.is_blocked():
+        raise ServiceError('免费服务已暂停，等待管理员核查上游费用异常。', code='free_cost_anomaly')
+    current = get_service_runtime(runtime.config['purpose'])
+    if not current.available or current._fingerprint != runtime._fingerprint:
+        raise ServiceError('后台服务设置已更新或暂停，请重新开始。', code='service_changed')
+    return current
+
+
+def make_research_services(runtime, visitor_id, request_id, purpose='public'):
+    if not isinstance(runtime, ServiceRuntime) or purpose != runtime.config.get('purpose'):
+        raise ServiceError('后台研究服务类型不匹配。', code='purpose_invalid')
+    if not runtime.available:
+        raise ServiceError(runtime.reason, code='service_unavailable')
+    visitor, request = _identifier(visitor_id), _identifier(request_id)
+    _current(runtime)
+
+    def model_transport(url, payload, key, timeout):
+        current = _current(runtime)
+        cfg = current.config
+        if url != ENDPOINT or key != current._model_key or payload.get('model') != MODEL:
+            raise ServiceError('免费模型路由配置无效，未发送请求。', code='free_route_invalid')
+        # Allowlist reconstruction removes alternate models, presets, transforms,
+        # server plugins/web tools and any caller-supplied paid routing preference.
+        messages = payload.get('messages')
+        if not isinstance(messages, list) or not messages or len(json.dumps(messages, ensure_ascii=False)) > 100_000:
+            raise ServiceError('研究内容为空或过长，请缩小问题范围。', code='input_limit')
+        if any(not isinstance(m, dict) or not isinstance(m.get('content'), str)
+               or m.get('role') not in {'system', 'user', 'assistant'} for m in messages):
+            raise ServiceError('免费分析仅接受文本摘要。', code='input_invalid')
+        safe = {'model': MODEL, 'messages': [dict(role=m.get('role', 'user'), content=m['content']) for m in messages],
+                'stream': False, 'max_tokens': min(_limit(payload, 'max_tokens', 3000, 3000), cfg['max_tokens']),
+                'provider': {'allow_fallbacks': False, 'require_parameters': True,
+                             'data_collection': cfg['data_collection'],
+                             'max_price': {'prompt': 0, 'completion': 0, 'request': 0, 'image': 0}},
+                'plugins': []}
+        _GUARD.reserve(visitor, request, 'model', cfg)
+        try:
+            result = post_json(ENDPOINT, safe, current._model_key, min(float(timeout), cfg['timeout']))
+            usage = result.get('usage', {}) if isinstance(result, dict) else {}
+            cost = usage.get('cost') if isinstance(usage, dict) else None
+            if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost != 0):
+                _GUARD.circuit_break()
+                raise ServiceError('免费服务返回费用异常，已暂停后续请求，请联系管理员。', code='free_cost_anomaly')
+            return result
+        finally:
+            _GUARD.release(visitor)
+
+    def search_transport(url, payload, key, timeout):
+        current = _current(runtime)
+        if (purpose != 'public' or not current.config['search_authorized'] or
+            url != 'https://api.tavily.com/search' or key != current._search_key):
+            raise ServiceError('实时联网检索尚未授权或未接通。', code='search_unavailable')
+        safe = {'query': payload.get('query', ''), 'search_depth': 'basic',
+                'max_results': min(_limit(payload, 'max_results', 5, 5), 5),
+                'include_answer': False, 'include_raw_content': False, 'include_usage': True,
+                'auto_parameters': False}
+        _GUARD.reserve(visitor, request, 'search', current.config)
+        try:
+            return post_json(url, safe, current._search_key, min(float(timeout), 30))
+        finally:
+            _GUARD.release(visitor)
+
+    cfg = runtime.config
+    model = ModelAdapter('OpenRouter', MODEL, runtime._model_key, endpoint=ENDPOINT,
+                         native_tools=False, timeout=cfg['timeout'], max_tokens=cfg['max_tokens'], transport=model_transport)
+    search = TavilySearch(runtime._search_key, transport=search_transport) if purpose == 'public' else None
+    return model, search

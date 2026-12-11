@@ -528,18 +528,19 @@ def show_sources(run):
             with st.expander('原文摘录 '+str(s.get('id',''))): st.text(s['text'][:6000])
 
 
-def financial_page(p):
+def financial_page(p, embedded=False):
     from analysis import financial_bundle, NUMERIC_FIELDS
     from financial_import import read_upload, upload_sheets, suggest_mapping, apply_mapping, template_bytes
-    st.title('财务分析')
+    if not embedded: st.title('财务分析')
     st.caption('数据先核对，指标再计算。所有比率保留公式与输入记录，缺失不按零处理。')
-    a,b,c=st.columns(3)
-    if a.button('联网获取财报',disabled=p['mode']=='demo',use_container_width=True):
-        if not (p.get('hosted_consent') if p.get('route')=='平台限额体验' else config()['online']): st.error('联网已关闭，请在模型与连接中授权搜索。')
-        else:
-            launch(p,p['question']+' 请重点补齐同一主体近三个完整财年的财务字段，查原文、提取并计算毛利率、费用率、净利率。'); st.rerun()
-    if b.button('上传 Excel / CSV',use_container_width=True): p['show_upload']=not p.get('show_upload',False)
-    c.button('加载示范数据',on_click=quick_start,use_container_width=True,help='切换到独立虚构案例，不把示范数据放进真实企业项目。')
+    if not embedded:
+        a,b,c=st.columns(3)
+        if a.button('联网获取财报',disabled=p['mode']=='demo',use_container_width=True):
+            if not (p.get('hosted_consent') if p.get('route')=='平台限额体验' else config()['online']): st.error('联网已关闭，请在模型与连接中授权搜索。')
+            else:
+                launch(p,p['question']+' 请重点补齐同一主体近三个完整财年的财务字段，查原文、提取并计算毛利率、费用率、净利率。'); st.rerun()
+        if b.button('上传 Excel / CSV',use_container_width=True): p['show_upload']=not p.get('show_upload',False)
+        c.button('加载示范数据',on_click=quick_start,use_container_width=True,help='切换到独立虚构案例，不把示范数据放进真实企业项目。')
     if p.get('start_error'): st.error(p['start_error'])
     if p['mode']=='demo':
         st.info('预置虚构月度数据 · 单位人民币元 · 最新月份与模拟基准完全一致。样例净利润按经营利润减 25% 所得税简化计算；经营利润与净利润不同。')
@@ -548,7 +549,7 @@ def financial_page(p):
         a.download_button('下载 Excel 模板',template_bytes('xlsx'),'财务模板.xlsx',use_container_width=True)
         b.download_button('下载 CSV 模板',template_bytes('csv'),'财务模板.csv','text/csv',use_container_width=True)
         st.caption('模板数字为虚构示例。请替换为同一企业数据。上传文件默认仅在应用服务器当前会话内计算，不外发模型。')
-        file=st.file_uploader('选择财务文件',type=['csv','xlsx'],key='upload_'+p['id'])
+        file=None if embedded else st.file_uploader('选择财务文件',type=['csv','xlsx'],key='upload_'+p['id'])
         if file:
             p['upload']={'name':file.name,'data':file.getvalue()}
         uploaded=p.get('upload')
@@ -620,7 +621,7 @@ def financial_page(p):
     if p.get('financial_gap'): st.warning(p['financial_gap'])
     bundle=p.get('financial')
     if not bundle:
-        st.info('尚无已核验数据。可联网获取、上传文件，或主动切换到独立示范案例。'); return
+        st.info('请核对上传表格的字段、期间与单位后计算指标。' if embedded else '尚无已核验数据。可联网获取、上传文件，或主动切换到独立示范案例。'); return
     meta=bundle['metadata']; df=bundle['data']; latest=df.iloc[-1]
     st.caption(f"来源：{meta['source']} · {meta['currency']} / {meta['unit']} · {meta['scope']} · {meta['period_basis']} · 最新期间 {latest['期间']}")
     for issue in bundle['issues']: st.warning(issue)
@@ -675,10 +676,10 @@ def apply_scenario(p,values):
     touch(p, '经营假设已变化；旧 AI 方案判断需重新确认')
 
 
-def scenario_page(p):
+def scenario_page(p, embedded=False):
     from analysis import simulate, scenario_comparison, sensitivity
     from demo import scenario_advice
-    st.title('战略推演')
+    if not embedded: st.title('战略推演')
     if not p.get('scenario'):
         st.info('公司财务总额不能直接转换为单品参数。请先补齐同一业务与期间的假设。')
         with st.form('scenario_init_'+p['id']):
@@ -699,7 +700,10 @@ def scenario_page(p):
     if a.button('降价 20 元',use_container_width=True):
         apply_scenario(p,{**s['baseline'],'price':max(0,s['baseline']['price']-20)}); st.rerun()
     if b.button('恢复基准',use_container_width=True): apply_scenario(p,s['baseline']); st.rerun()
-    c.button('更新决策报告',on_click=go,args=('决策报告',),type='primary',use_container_width=True)
+    if not embedded:
+        c.button('更新决策报告',on_click=go,args=('决策报告',),type='primary',use_container_width=True)
+    else:
+        c.caption('调整后可在追问中让 AI 重新分析。')
     with st.container(key='scenario_layout'):
         left,right=st.columns([1,2.4])
     with left,st.expander('调整经营参数',expanded=False): params=_scenario_widgets(p,deepcopy(s['current']))
