@@ -14,7 +14,7 @@ import threading
 import time
 
 from providers import (ModelAdapter, ServiceError, TavilySearch, post_json,
-                       research_response_format, response_diagnostics)
+                       research_response_format, report_response_format, response_diagnostics)
 
 NAMESPACE = 'STRATEGY_FREE_AI'
 ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
@@ -216,10 +216,11 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                              'max_price': {'prompt': 0, 'completion': 0, 'request': 0, 'image': 0}},
                 'plugins': []}
         if payload.get('response_format') is not None:
-            if purpose != 'public' or payload['response_format'] != research_response_format():
-                raise ServiceError('规划输出结构无效，未发送请求。', code='request_invalid')
+            expected_format = research_response_format() if purpose == 'public' else report_response_format()
+            if payload['response_format'] != expected_format:
+                raise ServiceError('研究输出结构无效，未发送请求。', code='request_invalid')
             # Reconstruct the fixed strict contract, never relay arbitrary schemas.
-            safe['response_format'] = research_response_format()
+            safe['response_format'] = expected_format
         _GUARD.reserve(visitor, request, 'model', cfg)
         try:
             result = post_json(ENDPOINT, safe, current._model_key, min(float(timeout), cfg['timeout']))
@@ -251,6 +252,7 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
     cfg = runtime.config
     model = ModelAdapter('OpenRouter', MODEL, runtime._model_key, endpoint=ENDPOINT,
                          native_tools=False, timeout=cfg['timeout'], max_tokens=cfg['max_tokens'],
-                         transport=model_transport, structured_research=purpose == 'public')
+                         transport=model_transport, structured_research=purpose == 'public',
+                         structured_report=purpose == 'local')
     search = TavilySearch(runtime._search_key, transport=search_transport) if purpose == 'public' else None
     return model, search

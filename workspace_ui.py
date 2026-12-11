@@ -2,8 +2,9 @@
 import hashlib
 from uuid import uuid4
 import streamlit as st
-from research_workspace import (ACTIVE,new_workspace_project,start_research,advance_research,
+from research_workspace import (ACTIVE,new_workspace_project,start_research,
                                 stop_research,revoke_materials,workspace_report)
+from research_tasks import TASKS
 
 
 def init_workspace():
@@ -133,12 +134,14 @@ def render_running(p):
     @st.fragment(run_every=1)
     def tick():
         run=p['run']
-        if run.get('status')!='running': return
+        if run.get('status')!='running': st.rerun(scope='app')
         st.info('研究进行中 · '+str(run.get('stage') or '规划与分析'))
         if st.button('停止研究',key='stop_'+run['id']):
-            stop_research(p); st.rerun(scope='app')
-        advance_research(p,st.session_state.workspace_visitor)
-        if run.get('status')!='running': st.rerun(scope='app')
+            stop_research(p)
+            TASKS.abandon(p,st.session_state.workspace_visitor)
+            st.rerun(scope='app')
+        TASKS.poll(p,st.session_state.workspace_visitor)
+        if p['run'].get('status')!='running': st.rerun(scope='app')
     tick()
 
 
@@ -165,6 +168,7 @@ def result_view(p):
     local=p['workspace_kind']=='local'; run=p.get('run') or {}
     st.subheader(p.get('submitted_question',p['question']))
     render_running(p)
+    run=p.get('run') or {}
     running=run.get('status') in ACTIVE
     if run.get('status')=='needs_clarification':
         from engine import confirm_entity
@@ -183,6 +187,8 @@ def result_view(p):
     elif not running:
         st.warning('本次研究尚未生成报告。资料与问题已保留。')
     if p.get('workspace_error'): st.error(p['workspace_error'])
+    if run.get('async_request_outcome_unknown'):
+        st.caption('本页已停止等待；上游请求可能仍在执行。迟到结果不会覆盖当前研究，也不会自动重试。')
     if run.get('error'):
         with st.expander('查看本次研究状态'):
             st.write(run['error'])
@@ -197,7 +203,9 @@ def result_view(p):
         if local:
             material_preview(p['materials'])
             if p.get('material_consent') and st.button('撤销资料分析授权',key='revoke_'+p['id']):
-                revoke_materials(p); st.rerun()
+                revoke_materials(p)
+                TASKS.abandon(p,st.session_state.workspace_visitor)
+                st.rerun()
         else:
             from reporting import safe_url
             for source in run.get('sources',[]):

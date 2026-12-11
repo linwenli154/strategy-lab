@@ -153,6 +153,15 @@ def research_response_format():
             "required": ["action", "arguments_json"], "additionalProperties": False}}}
 
 
+def report_response_format():
+    """Plain report text inside a strict envelope for compatible free routing."""
+    return {"type": "json_schema", "json_schema": {
+        "name": "material_report", "strict": True,
+        "schema": {"type": "object", "properties": {
+            "report": {"type": "string", "description": "完整、简明的研究报告正文，可使用 Markdown。"}},
+            "required": ["report"], "additionalProperties": False}}}
+
+
 def public_url(url, *, resolve=True):
     """Only public HTTPS. Recheck every redirect; credentials/query secrets are rejected."""
     if not isinstance(url, str) or len(url) > 2500:
@@ -295,7 +304,7 @@ class ModelAdapter:
     """Actual model ID and endpoint are used for every request, including connection tests."""
     def __init__(self, provider, model, key, endpoint="", native_tools=True, timeout=45,
                  max_tokens=5000, transport=None, region="", reasoning_effort="low",
-                 structured_research=False):
+                 structured_research=False, structured_report=False):
         if not isinstance(key, str) or not key.strip() or not isinstance(model, str) or not model.strip():
             raise ServiceError("缺少模型 ID 或 API 密钥。")
         self.provider, self.model, self.key = provider, model.strip(), key.strip()
@@ -310,6 +319,7 @@ class ModelAdapter:
         self.last_actual_model = None
         self.last_diagnostics = _safe_diagnostics(None)
         self.structured_research = bool(structured_research)
+        self.structured_report = bool(structured_report)
 
     def _call(self, messages, tools=None, max_tokens=None, response_format=None):
         payload = {"model": self.model, "messages": messages,
@@ -393,11 +403,31 @@ class ModelAdapter:
         return action
 
     def chat(self, messages):
-        message, usage = self._call(messages)
+        response_format = None
+        if self.structured_report:
+            response_format = report_response_format()
+            messages = [*messages, {"role": "system", "content":
+                '本轮严格返回 JSON 对象 {"report":"报告正文"}。report 为可直接展示的 Markdown 文本。'
+                '直接回答当前问题，给出完整而简明的结论、资料依据和必要的数据缺口；避免复述全部上传数据，'
+                '优先使用已提供的程序统计，不编造计算或外部核验。不要输出思考、过程说明或其他字段。'}]
+        message, usage = self._call(messages, response_format=response_format)
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             raise ServiceError("模型没有返回有效回答。", code="empty_response",
                                diagnostics=self.last_diagnostics)
+        if self.structured_report:
+            try:
+                report = json.loads(content)
+            except (TypeError, ValueError):
+                raise ServiceError("模型未返回有效的报告结构，本次分析未完成。",
+                                   code="report_invalid", diagnostics=self.last_diagnostics) from None
+            if not isinstance(report, dict) or set(report) != {"report"} or not isinstance(report["report"], str):
+                raise ServiceError("模型报告结构不合法，本次分析未完成。",
+                                   code="report_invalid", diagnostics=self.last_diagnostics)
+            content = report["report"].strip()
+            if not content:
+                raise ServiceError("模型没有返回有效报告正文。", code="empty_response",
+                                   diagnostics=self.last_diagnostics)
         return {"content": content, "usage": usage, "provider": self.provider,
                 "model": self.model, "actual_model": self.last_actual_model,
                 "request_id": self.last_diagnostics["request_id"], "time": now(), "online": False}

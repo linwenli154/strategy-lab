@@ -1,4 +1,4 @@
-# Strategy Lab 2.2 bounded structured planning and real-response diagnostics: reload cloud modules; dependency pins unchanged.
+# Strategy Lab 2.2 structured local reports and bounded responsive research tasks: reload cloud modules; dependency pins unchanged.
 streamlit==1.51.0
 pandas==2.3.3
 plotly==6.3.0
