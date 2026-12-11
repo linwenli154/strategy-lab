@@ -1,57 +1,58 @@
-# Strategy Lab 2.1 原地址更新与回退
+# Strategy Lab 2.2 原地址更新与回退
 
-日期：2026-12-10。Strategy Lab 2.1 已通过 [PR #1](https://github.com/linwenli154/strategy-lab/pull/1) 合并到原仓库 `main`，同一 Streamlit 应用已运行新版；原网址和入口未变。
+日期：2026-12-11。**当前 2.2 已完成本地开发与回归，尚未发布；线上基线仍为 2.1。** 本文件记录保留原网址的部署步骤，不以本地运行或生成发布包代替上线证据。
 
-## 必须保留的部署信息
+## 保留的部署信息
 
 | 项目 | 值 |
 | --- | --- |
 | 原公开地址 | https://linwenli-strategy-lab.streamlit.app/ |
 | GitHub 仓库 | https://github.com/linwenli154/strategy-lab |
-| 分支 | main |
+| 部署分支 | main |
 | 主文件 | app.py |
-| 推荐 Python | 3.12；本轮未读取云端实际 Python 版本 |
-| 主版本发布提交 | `fa6771447f36e8c3840caf6c3e1072c78b45c5dc` |
-| 项目切换修复提交 | `051ffe22384237e994a28f2fc9a20400c0d89bc2` |
+| 2.2 发布分支 | release-2-2 |
+| 升级前 main | `9ce5b732e19afcce452ae6b6b979e59300d72f56` |
+| 2.2 发布提交 | 尚未发布，待原站复测后记录 |
+| 推荐 Python | 3.12；本地验证使用 3.13，未读取当前云端 Python 版本 |
 
-发布前 `main` 为 `d87ef584df3d37ea013177b54798a0c2627fc917`。40 个源文件先上传至 `release-2-1`，在分支提交 `bb1b500f2b7f53c55bde829169609326acf99bea` 上逐文件 SHA-256 核对全部一致，再通过 PR 合并；原有 `.streamlit/.gitignore` 保留。记录见 `output/verification/remote-release-audit.json`。
+2.2 升级前完整本地快照：`/Users/l/Documents/ChatGPT/Strategy-Lab-2.2-升级前-20261211-135346.tar.gz`。基线测试为 96 passed in 7.99s，记录见 `output/verification/v22/baseline.json`。2.2 本轮最终回归为 225 passed in 6.23s，记录见 `output/verification/v22/tests-final.txt`。
 
-## 本次云端复测与访问限制
+## 发布包和凭据边界
 
-同域 [嵌入入口](https://linwenli-strategy-lab.streamlit.app/?embed=true) 已实际显示 2.1，完成快速体验、财务页图表、降价 20 元、演示追问及 PDF/Word 下载：利润 390000 元、盈亏平衡 6061 件、维持基准利润 12021 件；继续问单位成本上涨 10% 后，利润为 210000 元，维持基准利润需 14692 件。页面明确这些回答来自本地规则，没有调用外部 AI。
+运行 `python scripts/package_release.py` 生成 `output/release/Strategy-Lab-2.2-deploy.zip`、清单及 SHA-256。清单按源码白名单打包，补充 `provider_catalog.py`、`research_options.py`、`case_library.py`、`hosted.py`；保留原入口、兼容模块、依赖、中文字体及配置。数据只收录既有四个财务模板/虚构样例，不递归收录未来用户文件。
 
-实际下载的 PDF 为 5 页，已逐页渲染查看，中文、表格未见乱码或裁切；Word 文件的 ZIP 完整性通过。两者均含 390,000、12,021 及虚构、未调用外部模型、程序测算说明。记录见 `output/verification/cloud-export-check.json` 和 `deployment-20261210.json`。云端 Word 未在原生 Word 中复核。
+发布包排除 `.streamlit/secrets.toml`、环境文件、虚拟环境、缓存、上传数据和整个 `output/`。包内的 `release-manifest.json` 是本次本地文件清单；生成时间或文件哈希不证明这些内容已部署。真实研究案例只有经过来源核验与脱敏、明确加入发布白名单后才可公开，不能自动收录私人运行记录。
 
-**当前代理网络下，普通根地址仍在 `share.streamlit.io` 认证跳转遇到 `source IP address not allowed`。** 原网址没有改变，嵌入入口验证成功也不代表根地址网络问题已修复。无代理网络、未登录窗口及另一台设备的完整公开访问仍需复核。
+个人模式无需维护者把共享密钥写入仓库。托管模式保持默认关闭；如需开放，依照 [HOSTED_SETUP.md](HOSTED_SETUP.md) 在原应用 Streamlit Secrets 中一次性配置专用服务，完成真实签名验证和可靠预算，不把密钥放到 GitHub 文件或日志。未配置托管不影响案例与本地分析。
 
-真实模型和 Tavily 调用均为 0 次；模型设置页可打开，空密钥时测试按钮禁用。真实研究端到端验收仍未完成。
+## 更新同一个应用
 
-无密钥新建企业研究已验证会明确显示缺少模型ID/密钥及调用授权，不生成伪研究结果；其中项目选择器的 Streamlit 警告已修复，新增回归后 96 项测试通过（5.74秒）。修复补丁已发布，云端新会话从快速体验切换到新企业研究时已无该警告，当前项目与缺少密钥提示正确。
+1. 完成并保存 [2.2 验收表](ACCEPTANCE_2_2.md) 的本地结果，重新生成最终发布包。解压后的 `app.py`、`requirements.txt` 位于仓库根目录，保留 `data/`、`assets/fonts/`、`.streamlit/`、`docs/`、`tests/`、`scripts/` 层级。
+2. 从原 `main` 创建或更新 `release-2-2` 分支，上传/替换解压后的源文件。不要仅上传 ZIP，不删除原仓库，也不将用户上传文件或密钥加入分支。
+3. 核对远程分支文件与本次 manifest 的逐文件 SHA-256，查看差异和额外文件。原有 `.streamlit/.gitignore` 可保留。隐藏配置无法拖入时，使用 GitHub 文件编辑界面按准确路径创建；中文字体 `assets/fonts/NotoSansSC.ttf` 必须保留。
+4. 将发布 PR 合并到原 `main`。**不要新建或删除 Streamlit 应用，不改 App URL、仓库绑定、部署分支或 app.py 入口。**
+5. 在原应用 Manage app 查看构建日志，等待安装与启动完成；需要时 Reboot app。代码结构改变后只刷新网页可能仍留旧进程，应重启同一应用。
+6. 用原链接建立新会话，实测 2.2 首屏、无密钥路径、连接向导、降价结果、财务页、报告及实际下载。分别记录“云端版本运行”和“公开网络可访问”；未登录窗口/其他设备访问需单独验证。
+7. 记录最终 main 提交、部署时间、实际地址、云端 Python（若可读）、浏览器与文件证据，更新本文件、README 和验收表。真实模型和搜索必须另有实际服务记录，不能因为网页成功启动就标为通过。
 
-## 后续更新同一个应用
+代码提交触发应用更新的官方说明见 [Streamlit 管理应用](https://docs.streamlit.io/deploy/streamlit-community-cloud/manage-your-app)。服务界面变化时以原应用现有菜单为准。
 
-1. 解压交付的 `Strategy-Lab-2.1-deploy.zip`。解压后的 `app.py`、`requirements.txt` 必须位于仓库根目录，保留 `data/`、`assets/fonts/`、`.streamlit/`、`docs/`、`tests/`、`scripts/` 层级。
-2. 登录已有 GitHub 仓库，从当前 `main` 创建发布分支并上传/替换这些文件，核对清单后通过 PR 合并回 `main`。请提交**解压后的文件及文件夹**，不要只上传 ZIP；`.venv`、密钥、上传的私人财务文件不在发布包内。
-3. 隐藏文件拖入不成功时，在 GitHub 通过 Add file → Create new file 创建或更新 `.streamlit/config.toml` 和 `.gitignore`，复制包内对应内容。字体 `assets/fonts/NotoSansSC.ttf` 必须一起上传，否则中文导出无法保证。
-4. 合并发布 PR 到原 `main`。不要删除 Streamlit 应用，不要新建应用，不要改 App URL。现有应用仍跟踪原仓库/分支/入口。
-5. 在 Streamlit 原应用的 Manage app 查看构建日志。依赖安装与启动完成后，必要时使用 Reboot app。若仍运行旧模块，重启整个应用而不是仅刷新网页。
-6. 用原链接打开新会话，检查工作台、快速体验、降价结果、追问、PDF/Word 下载。分别记录云端版本已运行与普通公开访问是否通过；用未登录窗口及另一台设备验证公开访问。访问受网络限制时保留具体限制，不将部分复测写成全网可访问。
-7. 输入自己的模型和 Tavily 密钥、确认费用/数据授权，执行 `docs/ACCEPTANCE.md` 的真实服务复测。不要把密钥放进 GitHub 文件或报告。
+## 当前验证与网络限制
 
-更新源代码触发应用更新的官方说明见 [Streamlit 管理应用](https://docs.streamlit.io/deploy/streamlit-community-cloud/manage-your-app)。服务界面变化时以现有应用的菜单为准。
+2.2 本地已真实完成免配置案例、降价 590000 → 390000、盈亏平衡 6061 件、维持基准利润 12021 件及报告同步。实际下载 PDF 和 DOCX 分别检查 5 页，数字、中文、图表一致。详细证据见 [EXPORT_VERIFICATION_2_2.md](EXPORT_VERIFICATION_2_2.md)。这仍是本地结果，尚不是 2.2 云端复测。
 
-## 网络和依赖
+当前实际公共网页读取 `https://docs.streamlit.io/deploy/streamlit-community-cloud` 被安全校验拒绝，提示“不允许访问本机或内部网络。” 当前网络 DNS/代理解析触发私网地址限制。记录见 `output/verification/v22/source-and-hosted-probe.json`；不能将该尝试写成联网通过，也不能通过放行任意内网地址来解决。部署后应在 Streamlit 服务器网络重新验证。
 
-浏览器访问 Streamlit 网站；模型、搜索和原文读取由 Streamlit 服务器执行。因此是否能打开网站与服务器能否访问模型是两个独立问题。部署后要在真实云端分别测试；不要承诺某个 VPN 节点一定可用。
+浏览器访问网站；模型、搜索和原文读取由应用服务器发出请求，因此访问网站与服务器访问供应商是两个独立问题。不要承诺某个 VPN 节点一定可用。真实模型、Tavily、外部 Redis 调用本轮均为 0 次，托管明确未开放。
 
-本地公共网页读取实测被 DNS 虚拟地址阻断：公共域名解析为 `198.18.0.0/15`，属于非公共可路由范围。请在运行服务器上使用正常公共 DNS/网络，或修复代理的 Fake-IP 配置。应用保留对内网、回环、非 HTTPS 地址的拦截，不通过放行任意内网地址解决此问题。
+## 2.1 历史部署记录
 
-依赖已固定直接版本。云端已成功运行新版和报告导出，但本轮未读取完整构建日志或云端 Python 版本，不能宣称验证了 Python 3.12 的全新安装。出现依赖错误时保留完整构建日志核对，不反复创建新站。
+2.1 经 [PR #1](https://github.com/linwenli154/strategy-lab/pull/1) 合并，主版本提交 `fa6771447f36e8c3840caf6c3e1072c78b45c5dc`；项目选择器修复提交 `051ffe22384237e994a28f2fc9a20400c0d89bc2`。随后文档更新形成上述升级前 main 基线。
+
+2026-12-10 曾通过同域 `/?embed=true` 实测 2.1 快速体验、计算、追问、PDF/Word 下载；普通根地址在当时代理网络的 `share.streamlit.io` 认证跳转出现 `source IP address not allowed`。嵌入入口可用不代表根地址网络问题已修复，也不代表 2.2 已上线。历史证据保留在 `output/verification/deployment-20261210.json`、`cloud-export-check.json` 和 `docs/ACCEPTANCE.md`。
 
 ## 回退
 
-改造前完整本地快照：`/Users/l/Documents/ChatGPT/Strategy-Lab-2.1-改造前-20261207-151816.tar.gz`。保留了原有未提交内容。
+本地回退：先另存当前 2.2 工作目录，再将升级前快照解压到独立目录核对；不要直接覆盖唯一副本。按原启动方式恢复。
 
-本地回退：先另存当前 2.1 目录，再将快照解压到独立目录核对文件，确认后替换原项目并按原启动命令运行。不要直接解压覆盖唯一版本。
-
-线上回退：撤销本次发布提交，或将原提交的代码恢复为原分支的新提交，再重启同一个 Streamlit 应用。保留原 App URL。若上线后出现异常，先停止新增模型请求并导出可保留的成果，再进行回退。
+线上回退：将 `9ce5b732e19afcce452ae6b6b979e59300d72f56` 的源文件恢复为原 `main` 的新提交，或撤销对应 2.2 发布提交，再重启同一 Streamlit 应用。保留 App URL 与 app.py。若已开放托管，先将服务端 `enabled` 设为 false 停止新请求；不要清空或更换预算账本。保留已有成果及排错记录后再回退。
