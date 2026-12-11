@@ -32,12 +32,90 @@ def _change_context_consent(p, binding, key):
     p['consent_binding']=binding if p['consent'] else None
 
 
-def _revoke_hosted(p):
+def _hosted_recipient(c):
+    """Public recipient identity only; never bind or expose a credential."""
+    return tuple(c.get(key) or '' for key in ('provider','model','endpoint','region'))
+
+
+def _hosted_authorized(p, c):
+    binding=p.get('hosted_consent_binding')
+    return bool(p.get('hosted_consent') and isinstance(binding,(tuple,list))
+                and len(binding)==4 and tuple(binding)==_hosted_recipient(c)
+                and c.get('provider') and c.get('model'))
+
+
+def _pause_hosted_authorization(p, message):
+    """Keep evidence, but do not let an old queued action resume after consent changes."""
     p['hosted_consent']=False
+    p.pop('hosted_consent_binding',None)
+    p['hosted_restart_required']=True
     p['consent']=False
+    p.pop('consent_binding',None)
+    p['start_error']=message
+    run=p.get('run')
+    if run and run.get('status') in ('running','pending','planning','executing'):
+        run['status']='paused'; run['error']=message
+
+
+def _revoke_hosted(p):
+    _pause_hosted_authorization(p,'本项目外发授权已撤销。可重新确认当前平台服务，再按当前设置继续；已有证据保留。')
     if p.get('run'):
         from engine import cancel_run
         cancel_run(p['run'])
+
+
+def _confirm_hosted_recipient(p, displayed_binding):
+    """A visible confirmation grants only the recipient that was actually displayed."""
+    if p.get('route')!='平台限额体验': return False
+    try:
+        from hosted import get_hosted_runtime
+        current=get_hosted_runtime().config
+    except Exception as error:
+        from settings_ui import safe_error
+        _pause_hosted_authorization(p,safe_error(error))
+        return False
+    if tuple(displayed_binding)!=_hosted_recipient(current):
+        _pause_hosted_authorization(p,'平台服务刚刚发生变化，请查看新的接收方后再次确认。')
+        return False
+    p['hosted_consent']=True
+    p['hosted_consent_binding']=_hosted_recipient(current)
+    p['hosted_restart_required']=bool(p.get('run'))
+    p['consent']=False
+    p.pop('consent_binding',None)
+    p['start_error']=''
+    # Confirming permission is not a request to resume an old pending action.
+    if p.get('run') and p['run'].get('status') in ('running','pending','planning','executing'):
+        p['run']['status']='paused'
+    return True
+
+
+def _render_hosted_authorization(p, location):
+    """Show the current public recipient and provide a project-local recovery path."""
+    try:
+        from hosted import get_hosted_runtime
+        current=get_hosted_runtime().config
+    except Exception as error:
+        from settings_ui import safe_error
+        st.info('平台研究当前不可用：'+safe_error(error)+' 已有证据和本地分析仍可查看。')
+        if p.get('hosted_consent'):
+            st.button('撤销本项目外发授权',key='revoke_hosted_'+p['id']+'_'+location,on_click=_revoke_hosted,args=(p,))
+        return None,False
+    if not _hosted_authorized(p,current):
+        _pause_hosted_authorization(p,'请确认当前平台模型与搜索的资料处理授权；已有证据保留。')
+    st.caption('当前平台接收方：'+current['provider']+' / '+current['model']+
+               (' · 地域 '+current['region'] if current.get('region') else '')+'；联网搜索：Tavily。')
+    if current.get('endpoint'):
+        st.caption('模型接口：'+current['endpoint'])
+    ready=_hosted_authorized(p,current)
+    if ready:
+        st.button('撤销本项目外发授权',key='revoke_hosted_'+p['id']+'_'+location,on_click=_revoke_hosted,args=(p,))
+        if p.get('hosted_restart_required'):
+            st.info('授权已确认。请点击“按当前平台设置继续研究”，或发送新的追问；不会自动执行旧的待处理动作。')
+    else:
+        st.info('授权范围：本项目研究问题与公开资料；上传财务数据的摘要仍须单独授权。确认不会立即调用模型。')
+        st.button('确认并授权当前平台服务',key='authorize_hosted_'+p['id']+'_'+location,
+                  on_click=_confirm_hosted_recipient,args=(p,_hosted_recipient(current)),type='primary')
+    return current,ready
 
 
 def active_submission(projects, question, route, depth, direction, *, company='', identity='', service=None):
@@ -83,6 +161,12 @@ def _new_home_question():
     st.session_state['home_hosted_consent']=False
 
 
+def _open_personal_connection():
+    st.session_state['research_route']='个人模型'
+    st.session_state['home_hosted_consent']=False
+    connection_dialog()
+
+
 def home(p):
     from research_options import DIRECTIONS, DEPTHS, EXAMPLES, infer_direction
     from settings_ui import connection_readiness
@@ -102,9 +186,22 @@ def home(p):
     platform_available=platform.get('available',False)
     # Keep an unavailable hosted selection visible; never silently switch a visitor
     # from exhausted platform credit to a previously configured personal account.
-    modes=['个人模型','平台限额体验']
+    modes=['平台限额体验','个人模型']
     if st.session_state.get('research_route') not in modes:
-        st.session_state['research_route']='平台限额体验' if platform_available else '个人模型'
+        st.session_state['research_route']='个人模型' if ready['model_ready'] else '平台限额体验'
+    st.radio('研究方式',modes,key='research_route',horizontal=True,
+             format_func=lambda value: '平台限额体验 · 无需个人密钥' if value=='平台限额体验' else '使用个人 API · 可选',
+             on_change=_new_home_question)
+    route=st.session_state['research_route']
+    if route=='平台限额体验':
+        if platform_available:
+            st.caption('平台提供模型与联网搜索，你无需注册服务商或填写 API Key。确认资料处理范围后即可开始，额度用完后暂停。')
+        else:
+            st.info('平台 AI 体验暂未开放。模型和联网搜索由维护者在后台统一配置，普通用户无需申请 API Key。现在可以先体验本地测算，也可自愿连接个人 API。')
+            with st.expander('查看平台服务状态'):
+                st.caption(platform.get('reason','尚未配置并验证托管服务'))
+    else:
+        st.caption('使用你自己的模型账户，费用由该账户承担。先填写模型 API Key 并测试；需要检索最新网页时，再单独连接搜索服务。')
     with st.expander('研究选项',expanded=False):
         a,b=st.columns(2)
         direction=a.selectbox('研究方向',DIRECTIONS,key='home_direction',help='综合研究会按问题自动识别方向；你也可以指定。')
@@ -112,8 +209,6 @@ def home(p):
         profile=DEPTHS[depth]
         st.caption(profile['scope']+'。'+profile['minutes']+'，实际耗时取决于来源和服务响应；不会因选深度自动提高已确认的费用上限。')
         if direction=='综合研究' and question.strip(): st.caption('根据问题建议：'+infer_direction(question)+'（本地关键词提示，模型会进一步理解）')
-        st.radio('研究方式',modes,key='research_route',horizontal=True)
-        if not platform_available: st.caption('平台限额体验未开放：'+platform.get('reason','尚未配置并验证托管服务'))
         with st.expander('补充主体信息（选填）'):
             company=st.text_input('企业全称（选填）',key='home_company',placeholder='留空时从问题识别；有歧义再确认')
             identity=st.text_input('主体标识（选填）',key='home_identity',placeholder='股票代码 / 官网 / 国家')
@@ -125,15 +220,21 @@ def home(p):
             limits=platform['limits']; remaining=platform.get('remaining',{})
             st.caption(f"平台本次研究预留上限 ${limits['research_budget_usd']:.2f}；最多 {min(limits['max_tools'],profile['max_tools'])} 次工具调用。日/月额度和访客频率另行限制。")
         st.button('模型与联网设置',on_click=connection_dialog,key='home_advanced')
-    route=st.session_state['research_route']
     available=platform_available if route=='平台限额体验' else (ready['model_ready'] and (not c['online'] or ready['search_ready']))
     if route=='平台限额体验':
-        service=(platform.get('provider'),platform.get('model'))
+        service=_hosted_recipient(platform)
         if st.session_state.get('home_hosted_service')!=service:
             st.session_state['home_hosted_consent']=False
             st.session_state['home_hosted_service']=service
-        st.caption(('AI 已连接 · 平台限额体验 · '+platform.get('provider','')+' / '+platform.get('model','')) if platform_available else '平台限额体验：'+platform.get('reason','尚未开放'))
-        hosted_consent=st.checkbox('允许平台模型和搜索服务处理本次研究问题与公开资料；我已移除不宜外发的敏感内容',key='home_hosted_consent',disabled=not platform_available)
+        if platform_available:
+            st.caption('AI 已连接 · 平台限额体验 · '+platform.get('provider','')+' / '+platform.get('model',''))
+            with st.expander('查看本次资料接收服务'):
+                st.write('模型：'+platform.get('provider','')+' / '+platform.get('model',''))
+                st.caption('模型接口：'+(platform.get('endpoint') or '服务商官方默认接口')+'；地域：'+(platform.get('region') or '服务商默认地域')+'；联网搜索：Tavily。')
+            hosted_consent=st.checkbox('允许平台模型和搜索服务处理本次研究问题与公开资料；我已移除不宜外发的敏感内容',key='home_hosted_consent')
+        else:
+            st.session_state['home_hosted_consent']=False
+            hosted_consent=False
         available=available and hosted_consent
     else:
         st.caption(ready['status'])
@@ -143,9 +244,9 @@ def home(p):
     start=a.button('开始研究',type='primary',disabled=not (available and question.strip()),use_container_width=True,key='home_start')
     b.button('免配置快速体验',on_click=quick_start,use_container_width=True,key='home_quick')
     if not available:
-        if route=='个人模型':
-            st.button('连接 AI，开始自主研究',on_click=connection_dialog,key='home_connect')
-            st.caption('现在可以直接体验本地测算。'+ready.get('reason',''))
+        if route=='个人模型' or not platform_available:
+            st.button('连接个人 API（可选）',on_click=_open_personal_connection,key='home_connect')
+            st.caption('仅本地分析可用 · 快速体验由程序计算，不会调用 AI。'+(ready.get('reason','') if route=='个人模型' else ''))
         elif platform_available: st.caption('确认本次公开资料处理范围后才能开始。')
     if start:
         if company.strip() and not confirmed:
@@ -158,6 +259,8 @@ def home(p):
                 activate(existing); go('企业研究'); st.rerun()
             created=new_project(company or '待识别企业',identity or '由研究问题识别',question)
             created.update(direction=chosen_direction,depth=depth,route=route,hosted_consent=st.session_state.get('home_hosted_consent',False))
+            if route=='平台限额体验' and created['hosted_consent']:
+                created['hosted_consent_binding']=_hosted_recipient(platform)
             created.update(submission_identity=(company.strip(),identity.strip()),submission_service=submission_service)
             activate(created)
             if launch(created,question):
@@ -216,9 +319,12 @@ def _project_config(p):
     from research_options import bounded_profile
     from providers import ServiceError
     if p.get('route')=='平台限额体验':
-        if not p.get('hosted_consent'): raise ServiceError('请先确认平台模型与搜索的资料处理授权。')
         from hosted import get_hosted_runtime
         c=get_hosted_runtime().config
+        if not _hosted_authorized(p,c):
+            message='平台接收方尚未获得本项目授权，或已发生变化。请在企业研究页确认当前平台服务。'
+            _pause_hosted_authorization(p,message)
+            raise ServiceError(message)
     else:
         from settings_ui import connection_readiness
         ready=connection_readiness(); c=deepcopy(config())
@@ -230,14 +336,17 @@ def _project_config(p):
 def _research_services(p, run, purpose='research'):
     from providers import make_model, TavilySearch, ServiceError
     c=p['run_config']
+    if p.get('route')=='平台限额体验' and p.get('hosted_restart_required'):
+        raise ServiceError('授权已变化，请按当前平台设置重新启动研究；旧待处理动作不会自动继续。')
     if run['config'].get('context_authorized') and not _context_authorized(p,c):
         raise ServiceError('数据摘要授权已撤销或接收方已改变，已暂停后续调用。')
     if p.get('route')=='平台限额体验':
-        if not p.get('hosted_consent'): raise ServiceError('本项目外发授权已撤销，已暂停后续调用。')
         from hosted import get_hosted_runtime, guarded_model, guarded_search
         runtime=get_hosted_runtime()
-        if any(runtime.config.get(k)!=c.get(k) for k in ('provider','model','endpoint')):
-            raise ServiceError('平台模型配置已更新，请确认新服务后更新研究；已有证据保留。')
+        if not _hosted_authorized(p,runtime.config) or _hosted_recipient(runtime.config)!=_hosted_recipient(c):
+            message='平台接收方已更新或本项目授权已撤销。请确认当前平台服务后按当前设置继续；已有证据保留。'
+            _pause_hosted_authorization(p,message)
+            raise ServiceError(message)
         visitor=_session_visitor(); prefix=f"{run['id']}:{purpose}:{run.get('revision',0)}"
         model=guarded_model(runtime,visitor,prefix+':model:'+str(run['metrics']['model_calls']))
         model.max_tokens=min(model.max_tokens,c['max_tokens'])
@@ -279,8 +388,11 @@ def launch(p, question=None, refresh=False):
     previous=current if current else None
     if previous: p.setdefault('run_history',[]).append(deepcopy(previous))
     p['run']=create_run(p['company'],p['identity'],question or p['question'],c,previous=previous)
+    if not c['context_authorized']:
+        p['run']['facts']=[f for f in p['run']['facts'] if not f.get('sensitive')]
     # Persist only non-secret options; runtime/credentials are rebuilt server-side per request.
     p['run_config']={k:v for k,v in c.items() if k not in ('context','conversation')}
+    if p.get('route')=='平台限额体验': p['hosted_restart_required']=False
     if p.get('route')!='平台限额体验':
         from settings_ui import credential_fingerprint
         p['model_credential_fingerprint']=credential_fingerprint(st.session_state['credentials']['model'])
@@ -330,7 +442,8 @@ def running_research(p):
                 p['company']=r['company']; p['identity']=r['identity']
         except Exception as error:
             from settings_ui import safe_error
-            r['status']='failed'; r['error']=safe_error(error)
+            r['status']='paused' if p.get('route')=='平台限额体验' and p.get('hosted_restart_required') else 'failed'
+            r['error']=safe_error(error)
         finally: st.session_state['research_busy']=False
         if r.get('status') not in ('running','pending','planning','executing'):
             p['status']['企业研究']='已有研究成果' if r.get('report') else '研究中断，保留证据'
@@ -358,19 +471,22 @@ def research_page(p):
     st.button('模型与连接',on_click=connection_dialog,key='research_settings')
     if p.get('start_error'): st.error(p['start_error'])
     c=p.get('run_config') or config()
+    hosted_ready=True
     if p.get('route')=='平台限额体验':
         st.caption('使用平台限额体验；本次研究及追问共用全局额度。')
-        st.button('撤销本项目外发授权',on_click=_revoke_hosted,args=(p,))
+        current,hosted_ready=_render_hosted_authorization(p,'research')
+        if current: c=current
     st.caption(f"所选模型：{c['provider']} / {c['model']} · {'联网已授权' if c['online'] else '联网关闭，无法新增实时证据'} · 最多 {c['max_tools']} 次工具调用 / {c['max_rounds']} 轮补查 · 预算 ${c['max_cost_usd']:.2f}（按预留额控制）")
     a,b,c1=st.columns(3)
-    if a.button('更新研究' if p.get('run') else '开始自动研究',type='primary'):
+    start_label='按当前平台设置继续研究' if p.get('route')=='平台限额体验' and p.get('hosted_restart_required') else ('更新研究' if p.get('run') else '开始自动研究')
+    if a.button(start_label,type='primary',disabled=not hosted_ready):
         launch(p); st.rerun()
-    if b.button('刷新来源'):
+    if b.button('刷新来源',disabled=not hosted_ready):
         launch(p,refresh=True); st.rerun()
     run=p.get('run') or {}
     if run and run.get('status')!='running': research_progress(run)
-    if run.get('status') in ('failed','cancelled','paused','budget_exhausted'):
-        if c1.button('从失败节点继续'):
+    if run.get('status') in ('failed','cancelled','paused','budget_exhausted') and not p.get('hosted_restart_required'):
+        if c1.button('从失败节点继续',disabled=not hosted_ready):
             from engine import resume_run
             if resume_run(run): st.rerun()
             else: st.warning(run.get('error') or '预算已用尽，请调整调用限制后点击更新研究。')
@@ -669,11 +785,15 @@ def assistant_panel(p):
     st.caption('当前：'+p['company']+' · '+st.session_state['page']+' · '+('虚构案例，本地计算' if p['mode']=='demo' else '仅使用当前项目证据'))
     if p['mode']=='live':
         c=(p.get('run_config') or {}) if p.get('route')=='平台限额体验' else config()
+        summary_authorization_available=True
+        if p.get('route')=='平台限额体验':
+            current,summary_authorization_available=_render_hosted_authorization(p,'assistant')
+            if current: c=current
         binding=_consent_binding(p,c); consent_key='consent_'+p['id']
         if not _context_authorized(p,c):
             p['consent']=False; st.session_state[consent_key]=False
         if consent_key not in st.session_state: st.session_state[consent_key]=p.get('consent',False)
-        st.checkbox(f"允许向 {c.get('provider','平台服务')} / {c.get('model','已验证模型')} 发送当前财务指标与模拟参数摘要，用于解释结果",key=consent_key,on_change=_change_context_consent,args=(p,binding,consent_key))
+        st.checkbox(f"允许向 {c.get('provider','平台服务')} / {c.get('model','已验证模型')} 发送当前财务指标与模拟参数摘要，用于解释结果",key=consent_key,on_change=_change_context_consent,args=(p,binding,consent_key),disabled=not summary_authorization_available)
         st.caption('默认不发送上传文件、明细行或原始文件。取消授权后仍可继续本地计算；企业问题和公开证据按模型连接授权处理。')
     recommendations={'工作台':['未来三年的增长机会是什么？'],'企业研究':['未来三年的增长机会是什么？','如果保持基期营业收入不变，净利率提高1个百分点，需要新增多少净利润？'],'财务分析':['收入增长但利润下降的原因是什么？'],'战略推演':['降价10%后需增加多少销量？','成本上涨10%的影响是什么？'],'决策报告':['应优先实施哪个方案？']}
     for i,q in enumerate(recommendations[st.session_state['page']]):

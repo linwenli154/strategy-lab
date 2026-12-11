@@ -435,6 +435,7 @@ def hosted_status(config=None, *, backend=None):
         return {'available': available, 'status': '已连接' if available else '体验额度已用完',
                 'reason': '平台模型与搜索已实测；每次请求受全局额度保护。' if available else _BUDGET_ERRORS.get(remaining['reason_code'], _BUDGET_ERRORS['backend']),
                 'provider': c['provider'], 'model': c['model'], 'search_connected': True,
+                'endpoint': runtime.config.get('endpoint',''), 'region': runtime.config.get('region',''),
                 'verified_at': datetime.fromtimestamp(record['issued'],ZoneInfo('Asia/Shanghai')).isoformat(),
                 'verification_expires_at': datetime.fromtimestamp(record['expires'],ZoneInfo('Asia/Shanghai')).isoformat(),
                 'remaining': remaining,

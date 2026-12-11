@@ -23,6 +23,7 @@ def init_config():
     st.session_state.setdefault('search_connection_tests', {})
     st.session_state.setdefault('source_connection_test', {})
     st.session_state.setdefault('available_models', {})
+    st.session_state.setdefault('connection_step', 1)
 
 
 def config():
@@ -154,13 +155,21 @@ def connection_readiness():
 def close_dialog(): st.session_state['active_dialog'] = None
 
 
-def connection_dialog(): st.session_state['active_dialog'] = 'connection'
+def connection_dialog(start_step=None):
+    init_config()
+    if start_step is not None:
+        st.session_state['connection_step'] = max(1, min(4, int(start_step)))
+    st.session_state['connection_step_picker'] = st.session_state['connection_step']
+    _restore_step_widgets(st.session_state['connection_step'])
+    st.session_state['active_dialog'] = 'connection'
 
 
 def _revoke_model_authorization():
     config()['authorized'] = False
     st.session_state['model_authorized'] = False
     for project in st.session_state.get('projects', {}).values():
+        if project.get('route') == '平台限额体验':
+            continue  # Personal credentials do not change the hosted recipient.
         project['consent'] = False
         project.pop('consent_binding', None)
         # A pinned assistant may already have rendered this widget. Its own
@@ -182,6 +191,7 @@ def _search_authorization_changed():
 
 
 def _search_key_changed():
+    st.session_state['credentials']['search'] = st.session_state.get('search_secret_editor','').strip()
     config()['online'] = False
     st.session_state['search_authorized'] = False
     st.session_state['source_connection_test'] = {}
@@ -198,153 +208,286 @@ def _clear_credentials():
     for key in ['model_secret_editor','search_secret_editor','model_authorized','search_authorized']:
         st.session_state.pop(key, None)
     _revoke_model_authorization()
+    st.session_state['connection_step'] = 2
+    st.session_state['connection_step_picker'] = 2
 
 
 def _widget(key, value):
     if key not in st.session_state: st.session_state[key] = value
 
 
-def render_connection_content():
+STEPS = {1:'1 选择服务', 2:'2 填写 API Key', 3:'3 选择模型', 4:'4 测试连接'}
+
+
+def _restore_step_widgets(step):
+    """Restore from durable session data, not retired widget values."""
+    c=config(); credentials=st.session_state['credentials']
+    if step==1: st.session_state['provider_editor']=c['provider']
+    elif step==2:
+        st.session_state['model_secret_editor']=credentials['model']
+        if c['provider']=='通义千问':
+            st.session_state['qwen_region']='国际（新加坡）' if c.get('region')=='ap-southeast-1' else '中国内地（北京）'
+            st.session_state['qwen_address_mode']=c.get('qwen_address_mode','工作区 API Host（推荐）')
+            st.session_state['qwen_api_host']=c.get('endpoint','')
+    elif step==3:
+        rows=st.session_state['available_models'].get(model_list_signature(c,credentials['model']),[]) or recommended_models(c['provider'])
+        st.session_state['model_choice_editor']=c['model'] if not c.get('custom_model') and c['model'] in {m['id'] for m in rows} else '__custom__'
+        st.session_state['model_id_editor']=c['model']
+        st.session_state['endpoint_editor']=c.get('endpoint','')
+    elif step==4:
+        st.session_state['model_authorized']=c['authorized']
+        st.session_state['search_authorized']=c['online']
+        st.session_state['search_secret_editor']=credentials['search']
+        for name in ('max_tools','max_rounds','timeout','max_cost_usd','estimated_request_usd'):
+            st.session_state['connection_limit_'+name]=c[name]
+
+
+def _save_current_step():
+    """Store widget edits before navigation; hidden widgets are cleaned by Streamlit."""
     init_config()
-    c = config(); secrets = st.session_state['credentials']
-    old_signature = model_signature(c)
-    st.caption('一次连接，后续研究复用。模型和搜索分别测试、分别授权；API 费用与聊天会员分开结算。')
-    steps = st.tabs(['1 选择服务', '2 连接账号', '3 选择模型', '4 测试完成'])
-    with steps[0]:
-        _widget('provider_editor', c['provider'])
-        provider = st.selectbox('AI 服务商', list(PROVIDERS), index=None,
-            format_func=lambda value: PROVIDERS[value]['label'], key='provider_editor', on_change=_revoke_model_authorization) or c['provider']
-        if provider != c['provider']:
-            c['provider'] = provider; secrets['model'] = ''; c['endpoint'] = ''
-            presets = recommended_models(provider)
-            c['model'] = presets[0]['id'] if presets else ''
-            for key in ['model_secret_editor','model_choice_editor','model_id_editor','endpoint_editor','qwen_api_host','qwen_region','qwen_address_mode']:
-                st.session_state.pop(key, None)
-            _revoke_model_authorization()
-        info = provider_info(provider)
-        st.write(info['scene']); st.caption(info['fee'])
-        links = [(label, info[key]) for label, key in [('官方申请密钥','key_url'),('查看官方文档','docs_url'),('查看账户与额度','quota_url')] if info.get(key)]
-        for label, url in links: st.link_button(label, url, use_container_width=True)
-        st.info('试用额度可能有期限、地区和模型限制。剩余额度请在服务商控制台查看。')
-    with steps[1]:
+    c=config(); credentials=st.session_state['credentials']; step=st.session_state['connection_step']
+    before=model_signature(c); old_key=credentials['model']
+    if step==1:
+        provider=st.session_state.get('provider_editor',c['provider'])
+        if provider!=c['provider']:
+            c['provider']=provider; c['endpoint']=''; c.pop('region',None)
+            c.pop('qwen_address_mode',None); c.pop('custom_model',None)
+            presets=recommended_models(provider); c['model']=presets[0]['id'] if presets else ''
+            credentials['model']=''
+            for key in ('model_secret_editor','model_choice_editor','model_id_editor','endpoint_editor','qwen_api_host','qwen_region','qwen_address_mode'):
+                st.session_state.pop(key,None)
+    elif step==2:
+        credentials['model']=st.session_state.get('model_secret_editor',old_key).strip()
+        if c['provider']=='通义千问':
+            _save_qwen_fields(c)
+    elif step==3:
+        choice=st.session_state.get('model_choice_editor')
+        if choice:
+            c['custom_model']=choice=='__custom__'
+            c['model']=st.session_state.get('model_id_editor',c['model']).strip() if c['custom_model'] else choice
+        if c['provider']=='兼容 API':
+            c['endpoint']=st.session_state.get('endpoint_editor',c.get('endpoint','')).strip()
+    if before!=model_signature(c) or old_key!=credentials['model']:
+        _revoke_model_authorization()
+
+
+def _save_qwen_fields(c):
+    import urllib.parse
+    regions={'中国内地（北京）':('cn-beijing','https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'),
+             '国际（新加坡）':('ap-southeast-1','https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions')}
+    label=st.session_state.get('qwen_region','中国内地（北京）')
+    c['region']=regions[label][0]
+    mode=st.session_state.get('qwen_address_mode',c.get('qwen_address_mode','工作区 API Host（推荐）'))
+    c['qwen_address_mode']=mode
+    if mode=='旧版兼容地址': c['endpoint']=regions[label][1]
+    else:
+        host=st.session_state.get('qwen_api_host',c.get('endpoint','')).strip().rstrip('/')
+        path=urllib.parse.urlsplit(host).path
+        c['endpoint']=host+('/compatible-mode/v1/chat/completions' if not path else '/chat/completions' if path.endswith('/compatible-mode/v1') else '') if host else ''
+
+
+def _navigate_step(target):
+    _save_current_step()
+    c=config(); key=st.session_state['credentials']['model']
+    if target>2 and not key:
+        target=2; st.session_state['connection_notice']='请先在这里填写模型 API Key，再继续选择与测试。'
+    elif target>2 and c['provider']=='通义千问' and not c.get('endpoint'):
+        target=2; st.session_state['connection_notice']='请同时填写百炼控制台提供的 API Host。'
+    elif target==4 and (not c['model'] or (c['provider']=='兼容 API' and not c.get('endpoint'))):
+        target=3; st.session_state['connection_notice']='请先选择模型，并补齐当前服务需要的接口地址。'
+    st.session_state['connection_step']=target
+    st.session_state['connection_step_picker']=target
+    _restore_step_widgets(target)
+
+
+def _step_picker_changed():
+    _navigate_step(st.session_state['connection_step_picker'])
+
+
+def _close_connection():
+    _save_current_step(); close_dialog()
+
+
+def _finish_connection():
+    ready=connection_readiness()
+    if not ready['model_ready'] or (config()['online'] and not ready['search_ready']): return
+    st.session_state['research_route']='个人模型'
+    st.session_state['home_hosted_consent']=False
+    st.session_state['next_page']='工作台'
+    _close_connection()
+
+
+def _budget_changed(name, key):
+    config()[name]=st.session_state[key]
+
+
+def _render_service_step(c):
+    _widget('provider_editor',c['provider'])
+    st.selectbox('AI 服务商',list(PROVIDERS),index=None,key='provider_editor',
+        format_func=lambda value:PROVIDERS[value]['label'],on_change=_save_current_step)
+    info=provider_info(c['provider'])
+    st.write(info['scene']); st.caption(info['fee'])
+    st.info('这是可选的个人 API 连接。平台免密钥体验是否开放，以工作台的真实状态为准；无需个人密钥也能使用本地体验与计算。注册平台账号不会自动提供模型额度。')
+    for label,key in [('官方申请密钥','key_url'),('查看官方文档','docs_url'),('查看账户与额度','quota_url')]:
+        if info.get(key): st.link_button(label,info[key],use_container_width=True)
+    st.caption('选好服务后，点击下方「下一步：填写 API Key」。API 费用与聊天会员分开结算。')
+
+
+def _render_account_step(c, credentials):
+    st.write('在这里粘贴你自己申请的模型密钥。不要发送到聊天窗口；密钥仅保留在当前会话。')
+    _widget('model_secret_editor',credentials['model'])
+    st.text_input('模型 API Key',type='password',key='model_secret_editor',on_change=_save_current_step,
+        placeholder='在这里粘贴模型服务商提供的 API Key')
+    if c['provider']=='通义千问': _qwen_connection_fields(c)
+    st.button('清除密钥',on_click=_clear_credentials,use_container_width=True)
+    st.caption('清除仅影响你在此填写的个人模型与搜索密钥，不会修改平台托管配置。')
+    info=provider_info(c['provider'])
+    with st.expander('还没有 API Key？查看官方申请步骤',expanded=not bool(credentials['model'])):
         st.write(info['steps'])
-        if provider == '通义千问': _qwen_connection_fields(c)
-        st.caption('只在当前网站填写密钥，不需要发到聊天窗口。密钥仅保留在当前会话。')
-        old_key = secrets['model']
-        _widget('model_secret_editor', old_key)
-        secrets['model'] = st.text_input('模型 API Key', type='password', key='model_secret_editor', on_change=_revoke_model_authorization).strip()
-        if secrets['model'] != old_key:
-            _revoke_model_authorization()
-        if st.button('清除密钥', on_click=_clear_credentials, use_container_width=True): st.rerun()
-    with steps[2]:
-        cached = st.session_state['available_models'].get(model_list_signature(c, secrets['model']), [])
-        presets = cached or recommended_models(provider)
-        if provider == 'OpenRouter' and cached:
-            scope = st.selectbox('模型筛选', ['全部可见型号','有原生工具能力标注','输入输出标记为免费'], key='model_filter_editor')
-            if scope == '有原生工具能力标注': presets = [m for m in presets if m.get('native_tools')]
-            elif scope == '输入输出标记为免费': presets = [m for m in presets if m.get('is_free')]
-            if not presets: st.info('当前列表没有符合筛选的型号；可以调整筛选或使用高级设置。')
-        by_id = {m['id']: m for m in presets}
-        options = list(by_id) + ['__custom__']
-        if st.session_state.get('model_choice_editor') not in options:
-            st.session_state['model_choice_editor'] = c['model'] if c['model'] in by_id else '__custom__'
-        choice = st.selectbox('选择模型', options, index=None, key='model_choice_editor',
-            format_func=lambda value: by_id[value]['name'] if value in by_id else '高级：填写模型或接入点', on_change=_revoke_model_authorization) or '__custom__'
-        if choice != '__custom__':
-            c['model'] = choice
-            st.write(by_id[choice]['scene'])
-            if by_id[choice].get('is_free'): st.caption('模型输入/输出标记为免费；仍有可用性、限流与搜索费用限制。')
-            st.caption(by_id[choice].get('source','官方推荐预设；当前账户权限和效果尚需测试。'))
-        if info.get('model_list_url') and (provider != '通义千问' or '.maas.aliyuncs.com/' in c.get('endpoint','')):
-            st.caption('模型列表不代表你的账户已获调用权限；选择后仍需测试。')
-            if st.button('刷新服务商模型列表', disabled=not secrets['model'], use_container_width=True):
-                try:
-                    models = fetch_models(provider, secrets['model'], endpoint=c.get('endpoint',''), timeout=c['timeout'])
-                    st.session_state['available_models'][model_list_signature(c, secrets['model'])] = models
-                    st.success(f'已获取 {len(models)} 个型号；请重新选择并测试。')
-                    st.rerun()
-                except Exception as error: st.error(safe_error(error, secrets['model']))
-        with st.expander('高级：模型 ID 与自定义接口', expanded=choice == '__custom__'):
-            if choice == '__custom__':
-                _widget('model_id_editor', c['model'])
-                c['model'] = st.text_input('模型 ID / 接入点', key='model_id_editor', on_change=_revoke_model_authorization).strip()
-            else: st.code(c['model'], language=None)
-            if provider == '兼容 API':
-                _widget('endpoint_editor', c.get('endpoint',''))
-                c['endpoint'] = st.text_input('Chat Completions 接口地址', key='endpoint_editor',
-                    placeholder='https://你的服务/v1/chat/completions', on_change=_revoke_model_authorization).strip()
-                st.caption('密钥只发送到你明确填写的 HTTPS 服务；本机、内网、元数据地址及不安全跳转均被拦截。')
-        metadata = by_id.get(c['model']) or model_metadata(provider, c['model'])
-        record = st.session_state['connection_tests'].get(verification_signature(c, secrets['model']), {})
-        c['native_tools'] = bool(record.get('native_tools')) if record else bool(metadata.get('native_tools'))
-        st.caption('研究调度：' + record.get('capability', metadata['capability']) + '。由系统识别，无需手动判断。')
-    if model_signature(c) != old_signature: _revoke_model_authorization()
-    with steps[3]:
-        _widget('model_authorized', c.get('authorized',False))
-        c['authorized'] = st.checkbox('允许将研究问题与公开证据发给所选模型，并承担本次调用费用', key='model_authorized', on_change=_model_authorization_changed)
-        st.caption('连接测试最多发送 2 个小请求：文字响应与安全调度检查，可能消耗额度；不执行企业研究或联网搜索。')
-        if provider == 'Kimi': st.caption('Kimi 使用低强度思考，每次测试输出上限 2048 tokens；思考也可能计费，不代表实际一定用满。')
-        if st.button('测试模型连接', disabled=not (secrets['model'] and c['model'] and c['authorized'] and (provider not in ('通义千问','兼容 API') or c.get('endpoint'))), type='primary', use_container_width=True):
-            result = verify_model_connection(c, secrets['model'])
-            st.session_state['connection_tests'][verification_signature(c, secrets['model'])] = result
-            c['native_tools'] = bool(result.get('native_tools'))
-        record = st.session_state['connection_tests'].get(verification_signature(c, secrets['model']), {})
-        st.write('模型连接：**'+record.get('status','未配置' if not secrets['model'] else '未测试')+'**')
-        if record.get('reason'):
-            (st.success if record['status']=='已验证' else st.warning)(record['reason'])
-        if record.get('time'): st.caption('上次实际测试：' + record['time'])
-        if record.get('tools_ready'): st.caption('实际响应模型：' + (record.get('actual_model') or '服务商未报告实际型号；不能用所选路由名称替代。'))
-        st.caption('模型通过仅表示模型可用，不能代替搜索和原文读取验证。')
-    _render_search(c, secrets)
+        if info.get('key_url'): st.link_button('打开官方密钥申请页面',info['key_url'],use_container_width=True)
+        st.caption('试用额度可能有期限、地区和模型限制。剩余额度、充值或停用设置请在服务商账户查看。')
+
+
+def _render_model_step(c, credentials):
+    provider=c['provider']; info=provider_info(provider)
+    cached=st.session_state['available_models'].get(model_list_signature(c,credentials['model']),[])
+    presets=cached or recommended_models(provider)
+    if provider=='OpenRouter' and cached:
+        scope=st.selectbox('模型筛选',['全部可见型号','有原生工具能力标注','输入输出标记为免费'],key='model_filter_editor')
+        if scope=='有原生工具能力标注': presets=[m for m in presets if m.get('native_tools')]
+        elif scope=='输入输出标记为免费': presets=[m for m in presets if m.get('is_free')]
+        if not presets: st.info('当前列表没有符合筛选的型号；可以调整筛选或使用高级设置。')
+    by_id={m['id']:m for m in presets}; options=list(by_id)+['__custom__']
+    if st.session_state.get('model_choice_editor') not in options:
+        st.session_state['model_choice_editor']=c['model'] if c['model'] in by_id and not c.get('custom_model') else '__custom__'
+    choice=st.selectbox('选择模型',options,index=None,key='model_choice_editor',on_change=_save_current_step,
+        format_func=lambda value:by_id[value]['name'] if value in by_id else '高级：填写模型或接入点') or '__custom__'
+    if choice!='__custom__':
+        st.write(by_id[choice]['scene'])
+        if by_id[choice].get('is_free'): st.caption('模型输入/输出标记为免费；仍有可用性、限流与搜索费用限制。')
+        st.caption(by_id[choice].get('source','官方推荐预设；当前账户权限和效果尚需测试。'))
+    if info.get('model_list_url') and (provider!='通义千问' or '.maas.aliyuncs.com/' in c.get('endpoint','')):
+        st.caption('刷新列表只获取型号，不测试模型，也不代表你的账户已获调用权限。')
+        if st.button('刷新服务商模型列表',disabled=not credentials['model'],use_container_width=True):
+            try:
+                models=fetch_models(provider,credentials['model'],endpoint=c.get('endpoint',''),timeout=c['timeout'])
+                st.session_state['available_models'][model_list_signature(c,credentials['model'])]=models
+                st.rerun()
+            except Exception as error: st.error(safe_error(error,credentials['model']))
+    with st.expander('高级：模型 ID 与自定义接口',expanded=choice=='__custom__'):
+        if choice=='__custom__':
+            _widget('model_id_editor',c['model'])
+            st.text_input('模型 ID / 接入点',key='model_id_editor',on_change=_save_current_step)
+        else: st.code(c['model'],language=None)
+        if provider=='兼容 API':
+            _widget('endpoint_editor',c.get('endpoint',''))
+            st.text_input('Chat Completions 接口地址',key='endpoint_editor',on_change=_save_current_step,
+                placeholder='https://你的服务/v1/chat/completions')
+            st.caption('密钥只发送到你明确填写的 HTTPS 服务；本机、内网、元数据地址及不安全跳转均被拦截。')
+    metadata=by_id.get(c['model']) or model_metadata(provider,c['model'])
+    record=st.session_state['connection_tests'].get(verification_signature(c,credentials['model']),{})
+    c['native_tools']=bool(record.get('native_tools')) if record else bool(metadata.get('native_tools'))
+    st.caption('研究调度：'+record.get('capability',metadata['capability'])+'。由系统识别，无需手动判断。')
+
+
+def _render_test_step(c, credentials):
+    st.write('所选服务：'+c['provider']+' / '+c['model'])
+    _widget('model_authorized',c.get('authorized',False))
+    st.checkbox('允许将研究问题与公开证据发给所选模型，并承担本次调用费用',key='model_authorized',on_change=_model_authorization_changed)
+    st.caption('点击测试才会发送最多 2 个小请求：文字响应与安全调度检查，可能消耗额度；不执行企业研究或联网搜索。')
+    if c['provider']=='Kimi': st.caption('Kimi 使用低强度思考，每次测试输出上限 2048 tokens；思考也可能计费，不代表实际一定用满。')
+    if st.button('测试模型连接',disabled=not (credentials['model'] and c['model'] and c['authorized']),type='primary',use_container_width=True):
+        result=verify_model_connection(c,credentials['model'])
+        st.session_state['connection_tests'][verification_signature(c,credentials['model'])]=result
+        c['native_tools']=bool(result.get('native_tools'))
+    record=st.session_state['connection_tests'].get(verification_signature(c,credentials['model']),{})
+    st.write('模型连接：**'+record.get('status','未测试')+'**')
+    if record.get('reason'): (st.success if record['status']=='已验证' else st.warning)(record['reason'])
+    if record.get('time'): st.caption('上次实际测试：'+record['time'])
+    if record.get('tools_ready'): st.caption('实际响应模型：'+(record.get('actual_model') or '服务商未报告实际型号；不能用所选路由名称替代。'))
+    st.info('联网搜索是额外的独立服务。只连接模型可以分析已有资料；要研究最新公开信息，还需在下方连接并测试搜索。原文能否读取也单独核验。')
+    _render_search(c,credentials)
     with st.expander('高级：调用限制与费用预算'):
-        c['max_tools'] = st.number_input('最多工具调用次数', min_value=1, max_value=60, value=int(c['max_tools']))
-        c['max_rounds'] = st.number_input('最多补查轮数', min_value=0, max_value=8, value=int(c['max_rounds']))
-        c['timeout'] = st.number_input('单次请求超时（秒）', min_value=5, max_value=120, value=int(c['timeout']))
-        c['max_cost_usd'] = st.number_input('本次费用预算（美元）', min_value=0.0, max_value=100.0, value=float(c['max_cost_usd']), step=0.1)
-        c['estimated_request_usd'] = st.number_input('每次请求预留预算（美元）', min_value=0.001, max_value=10.0, value=float(c['estimated_request_usd']), step=0.01, format='%.3f')
+        fields=[('max_tools','最多工具调用次数',1,60,1),('max_rounds','最多补查轮数',0,8,1),('timeout','单次请求超时（秒）',5,120,1),
+                ('max_cost_usd','本次费用预算（美元）',0.0,100.0,0.1),('estimated_request_usd','每次请求预留预算（美元）',0.001,10.0,0.01)]
+        for name,label,low,high,step in fields:
+            key='connection_limit_'+name; _widget(key,int(c[name]) if isinstance(low,int) else float(c[name]))
+            st.number_input(label,min_value=low,max_value=high,step=step,key=key,on_change=_budget_changed,args=(name,key))
         st.caption('按预留额控制请求次数；实际收费以服务商为准。未知价格无法保证账单硬上限，请在服务商账户设置额度。')
-    ready = connection_readiness()
-    st.info(ready['status'])
-    if st.button('完成设置', type='primary', use_container_width=True): close_dialog(); st.rerun()
+    ready=connection_readiness(); st.info(ready['status'])
+    complete=ready['model_ready'] and (not c['online'] or ready['search_ready'])
+    if not complete: st.caption('尚未满足完成条件：模型需实际测试通过；选择联网时，搜索也须独立通过。可以关闭并稍后继续。')
+    if st.button('完成连接，使用个人 API',key='connection_finish',type='primary',disabled=not complete,on_click=_finish_connection,use_container_width=True):
+        st.rerun(scope='app')
+
+
+def render_connection_content():
+    init_config(); c=config(); credentials=st.session_state['credentials']
+    step=st.session_state['connection_step']
+    # A cleared key cannot leave the user on a later step with an invalid button.
+    if step>2 and not credentials['model']:
+        step=2; st.session_state['connection_step']=step
+        st.session_state['connection_step_picker']=step
+        _restore_step_widgets(step)
+    _widget('connection_step_picker',step)
+    st.caption('个人 API 连接（可选） · 每次只完成一步；前后切换不会丢失已填写的内容。')
+    st.radio('连接步骤',list(STEPS),key='connection_step_picker',horizontal=True,
+        format_func=lambda value:STEPS[value],on_change=_step_picker_changed,label_visibility='collapsed')
+    st.subheader(STEPS[step])
+    if st.session_state.get('connection_notice'): st.info(st.session_state.pop('connection_notice'))
+    if step==1: _render_service_step(c)
+    elif step==2: _render_account_step(c,credentials)
+    elif step==3: _render_model_step(c,credentials)
+    else: _render_test_step(c,credentials)
+    st.divider()
+    if step>1: st.button('上一步',key='connection_back',on_click=_navigate_step,args=(step-1,),use_container_width=True)
+    if step<4:
+        missing=[]
+        if step==2:
+            if not credentials['model']: missing.append('模型 API Key')
+            if c['provider']=='通义千问' and not c.get('endpoint'): missing.append('百炼 API Host')
+        if step==3:
+            if not c['model']: missing.append('模型 ID / 接入点')
+            if c['provider']=='兼容 API' and not c.get('endpoint'): missing.append('自定义接口地址')
+        if missing: st.caption('还需填写：'+'、'.join(missing)+'。填写后即可继续。')
+        valid=not missing
+        labels={1:'下一步：填写 API Key',2:'下一步：选择模型',3:'下一步：测试连接'}
+        st.button(labels[step],key='connection_next',type='primary',disabled=not valid,on_click=_navigate_step,args=(step+1,),use_container_width=True)
+    if st.button('关闭，稍后继续',key='connection_close',on_click=_close_connection,use_container_width=True):
+        st.rerun(scope='app')
 
 
 def _qwen_connection_fields(c):
-    import urllib.parse
-    regions = {'中国内地（北京）': ('cn-beijing', 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'),
-               '国际（新加坡）': ('ap-southeast-1', 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions')}
-    current_region = next((name for name, value in regions.items() if value[0] == c.get('region')), '中国内地（北京）')
-    _widget('qwen_region', current_region)
-    region = st.selectbox('百炼账户地域', list(regions), index=None, key='qwen_region', on_change=_revoke_model_authorization) or current_region
-    c['region'] = regions[region][0]
-    _widget('qwen_address_mode', '工作区 API Host（推荐）')
-    mode = st.selectbox('百炼接入地址', ['工作区 API Host（推荐）','旧版兼容地址'], index=None, key='qwen_address_mode', on_change=_revoke_model_authorization)
-    if mode == '旧版兼容地址':
-        c['endpoint'] = regions[region][1]
+    regions={'中国内地（北京）':'cn-beijing','国际（新加坡）':'ap-southeast-1'}
+    current=next((name for name,value in regions.items() if value==c.get('region')),'中国内地（北京）')
+    _widget('qwen_region',current)
+    st.selectbox('百炼账户地域',list(regions),index=None,key='qwen_region',on_change=_save_current_step)
+    mode=c.get('qwen_address_mode','工作区 API Host（推荐）')
+    _widget('qwen_address_mode',mode)
+    st.selectbox('百炼接入地址',['工作区 API Host（推荐）','旧版兼容地址'],index=None,key='qwen_address_mode',on_change=_save_current_step)
+    if mode=='旧版兼容地址':
         st.caption('旧地址仍兼容已有功能，新功能可能仅支持工作区地址；此模式使用官方模型预设，账户权限仍需测试。')
     else:
-        _widget('qwen_api_host', '')
-        api_host = st.text_input('粘贴百炼控制台提供的 API Host', key='qwen_api_host',
-            placeholder='https://工作区.cn-beijing.maas.aliyuncs.com', on_change=_revoke_model_authorization).strip().rstrip('/')
-        if api_host:
-            path = urllib.parse.urlsplit(api_host).path
-            c['endpoint'] = api_host + ('/compatible-mode/v1/chat/completions' if not path else '/chat/completions' if path.endswith('/compatible-mode/v1') else '')
-        else: c['endpoint'] = ''
+        _widget('qwen_api_host',c.get('endpoint',''))
+        st.text_input('粘贴百炼控制台提供的 API Host',key='qwen_api_host',on_change=_save_current_step,
+            placeholder='https://工作区.cn-beijing.maas.aliyuncs.com')
     st.caption('API Host 与密钥必须属于同一工作区和地域；从创建密钥弹窗直接复制，不要自行猜地址。')
 
 
 def _render_search(c, secrets):
     status_slot = st.empty()
-    with st.expander('高级：联网搜索设置', expanded=False):
+    with st.expander('连接联网搜索（获取最新资料，可选）', expanded=not bool(secrets['search'])):
         st.write('Tavily 帮助寻找公开资料，和模型服务独立。搜索摘要只用于找线索，读取原文后才能核验。')
-        st.link_button('申请搜索密钥（Tavily 官方）', 'https://app.tavily.com/', use_container_width=True)
-        st.link_button('官方密钥与额度说明', 'https://help.tavily.com/articles/9170796666-how-can-i-create-an-api-key', use_container_width=True)
-        st.caption('登录 Tavily 控制台 → 创建 API Key → 复制至下方。试用额度、到期日及超额计费请查看账户，不承诺永久免费。')
         previous_key = secrets['search']
         _widget('search_secret_editor', previous_key)
         secrets['search'] = st.text_input('Tavily 搜索 API Key', type='password', key='search_secret_editor', on_change=_search_key_changed).strip()
         if secrets['search'] != previous_key:
             c['online'] = False; st.session_state['search_authorized'] = False
             st.session_state['source_connection_test'] = {}
+        with st.popover('还没有搜索密钥？查看申请步骤'):
+            st.link_button('申请搜索密钥（Tavily 官方）', 'https://app.tavily.com/', use_container_width=True)
+            st.link_button('官方密钥与额度说明', 'https://help.tavily.com/articles/9170796666-how-can-i-create-an-api-key', use_container_width=True)
+            st.caption('登录 Tavily 控制台 → 创建 API Key → 复制至当前输入框。试用额度、到期日及超额计费请查看账户，不承诺永久免费。')
         _widget('search_authorized', c.get('online',False))
         c['online'] = st.checkbox('允许联网检索与读取公开原文，并承担搜索服务费用', key='search_authorized', on_change=_search_authorization_changed)
         st.caption('测试会发起 1 次公开资料搜索，可能消耗搜索额度；不调用模型。关闭后不会新增搜索或原文请求。')
