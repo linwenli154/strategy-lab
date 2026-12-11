@@ -25,6 +25,33 @@ def config(**kw):
  return dict(authorized=True,online=True,search_authorized=True,max_tools=30,max_cost_usd=5,estimated_request_usd=.01,provider='mock-test-only',model='scripted-fixture',**kw)
 
 
+def test_truncated_response_keeps_safe_provenance_without_executing_tools():
+ error=ServiceError('输出长度达到限制',code='output_truncated')
+ error.diagnostics={'actual_model':'test/free-model','request_id':'gen-test-fixture',
+                    'usage':{'total_tokens':3000,'cost':0}}
+ model=Mock(); model.decide.side_effect=error
+ run=create_run(COMPANY,'1','问题',config())
+ step_run(run,model)
+ assert run['status']=='failed' and run['error_code']=='output_truncated'
+ assert run['actual_models']==['test/free-model']
+ assert run['last_model_response']['request_id']=='gen-test-fixture'
+ assert run['metrics']['model_calls']==1 and run['metrics']['model_responses']==1
+ assert run['metrics']['tokens']==3000 and run['metrics']['cost_reported_responses']==1
+ assert run['metrics']['tool_calls']==0 and not run['report']
+
+
+def test_missing_cost_is_unknown_and_transport_error_is_not_a_model_response():
+ from engine import record_model_response,record_service_error
+ run=create_run(COMPANY,'1','问题',config())
+ record_model_response(run,{'actual_model':'test/free-model','usage':{'total_tokens':15}})
+ assert run['metrics']['cost_unknown_responses']==1
+ assert 'cost' not in run['last_model_response']['usage']
+ assert not run['metrics'].get('cost_reported_responses')
+ record_service_error(run,ServiceError('拒绝访问',code='access_denied',http_status=403))
+ assert run['error_http_status']==403 and run['error_code']=='access_denied'
+ assert run['metrics']['model_responses']==1
+
+
 class AdaptiveMock:
  """Decision path changes when *actual mock search result* is empty."""
  def __init__(self): self.i=0; self.states=[]

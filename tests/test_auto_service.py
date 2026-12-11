@@ -79,6 +79,8 @@ def test_success_retains_actual_upstream_model_without_fake_online(monkeypatch):
     assert payload['provider']['allow_fallbacks'] is False
     assert payload['provider']['data_collection'] == 'deny'
     assert payload['plugins'] == []
+    assert payload['reasoning'] == {'effort': 'low', 'exclude': True}
+    assert 'response_format' not in payload  # Local reports remain plain text.
 
 
 def test_injection_cannot_enable_paid_fallback_web_plugin_or_native_claim(monkeypatch):
@@ -315,3 +317,59 @@ def test_invalid_or_unconfirmed_scenario_is_not_invented_for_ai():
         context = json.loads(messages[1]['content'].split('\n', 1)[1])
         assert 'scenario' not in context
         assert any('经营' in w for w in context['warnings'])
+
+
+def test_public_planning_uses_fixed_strict_contract_and_low_reasoning(monkeypatch):
+    """Simulated response verifies request policy, not live model capability."""
+    from providers import research_response_format
+    configured(monkeypatch, search_api_key=SEARCH_SECRET, search_no_overage_confirmed=True)
+    runtime = service.get_service_runtime('public')
+    adapter, _ = service.make_research_services(runtime, 'visitor', 'request', 'public')
+    arguments = {'tasks': [{'id': 't1', 'question': '读取实际来源'}]}
+    service.post_json.side_effect = None
+    service.post_json.return_value = response(json.dumps({
+        'action': 'plan', 'arguments_json': json.dumps(arguments, ensure_ascii=False)}, ensure_ascii=False))
+    service.post_json.return_value['id'] = 'gen-unit-only'
+    result = adapter.decide([{'role': 'user', 'content': '测试规划'}], [])
+    sent = service.post_json.call_args.args[1]
+    assert result['action'] == 'plan' and result['arguments'] == arguments
+    assert result['request_id'] == 'gen-unit-only'
+    assert result['tool_mode'] == 'structured' and 'tools' not in sent
+    assert sent['response_format'] == research_response_format()
+    schema = sent['response_format']['json_schema']
+    assert schema['strict'] is True and schema['schema']['additionalProperties'] is False
+    assert set(schema['schema']['required']) == set(schema['schema']['properties'])
+    assert sent['reasoning'] == {'effort': 'low', 'exclude': True}
+    assert sent['max_tokens'] == 3000
+    assert sent['provider'] == {'allow_fallbacks': False, 'require_parameters': True,
+        'data_collection': 'deny', 'max_price': {'prompt': 0, 'completion': 0, 'request': 0, 'image': 0}}
+    assert sent['plugins'] == [] and service.post_json.call_count == 1
+
+
+def test_transport_reconstructs_reasoning_and_rejects_arbitrary_schema(monkeypatch):
+    adapter = model(monkeypatch)
+    service.post_json.side_effect = None
+    service.post_json.return_value = response()
+    payload = {'model': service.MODEL, 'messages': [{'role': 'user', 'content': 'fixture'}],
+               'reasoning': {'effort': 'high', 'max_tokens': 90000}, 'max_tokens': 90000}
+    adapter.transport(service.ENDPOINT, payload, SECRET, 120)
+    assert service.post_json.call_args.args[1]['reasoning'] == {'effort': 'low', 'exclude': True}
+    payload['response_format'] = {'type': 'json_schema', 'json_schema': {'schema': {'type': 'string'}}}
+    with pytest.raises(ServiceError) as error:
+        adapter.transport(service.ENDPOINT, payload, SECRET, 120)
+    assert error.value.code == 'request_invalid' and service.post_json.call_count == 1
+
+
+def test_cost_fuse_preserves_safe_actual_response_diagnostics(monkeypatch):
+    adapter = model(monkeypatch)
+    service.post_json.side_effect = None
+    data = response(cost=.0001)
+    data['id'] = 'gen-fuse-unit'
+    service.post_json.return_value = data
+    with pytest.raises(ServiceError) as error:
+        adapter.chat([{'role': 'user', 'content': 'fixture'}])
+    assert error.value.code == 'free_cost_anomaly'
+    assert error.value.diagnostics['actual_model'] == data['model']
+    assert error.value.diagnostics['request_id'] == data['id']
+    assert error.value.diagnostics['usage']['cost'] == .0001
+    assert service.post_json.call_count == 1 and service._GUARD.is_blocked()

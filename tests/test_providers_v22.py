@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from providers import (ModelAdapter, SafeRedirect, ServiceError, TavilySearch,
-                       make_model, resolve_model_endpoint, safe_request)
+                       make_model, parse_action, resolve_model_endpoint, safe_request)
 
 
 SECRET = "unit-only-secret-never-live"
@@ -174,6 +174,9 @@ def test_truncated_reasoning_never_claims_connection_or_retries():
     assert error.value.code == "output_truncated"
     assert transport.call_args.args[1]["max_completion_tokens"] == 128
     assert transport.call_count == 1
+    assert error.value.diagnostics['actual_model'] == 'actual/model'
+    assert error.value.diagnostics['usage']['total_tokens'] == 9
+    assert 'cost' not in error.value.diagnostics['usage']
 
 
 @pytest.mark.parametrize("data", [None, {}, {"choices": []}, {"choices": [{"message": []}]}])
@@ -246,4 +249,58 @@ def test_live_script_has_new_providers_and_requires_explicit_authorization():
     result = subprocess.run([sys.executable, str(script), "--provider", "Kimi", "--model", "kimi-k3.1-pro"],
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 2 and "未发出请求" in result.stderr
+
+
+@pytest.mark.parametrize('arguments', ['[]', 'null', 'true', 'not json', 1])
+def test_strict_envelope_rejects_non_object_tool_arguments(arguments):
+    with pytest.raises(ServiceError):
+        parse_action(json.dumps({'action': 'search', 'arguments_json': arguments}))
+
+
+def test_strict_envelope_preserves_numbers_and_rejects_extra_fields():
+    arguments = {'record_ids': ['F1', 'F2'], 'percentage_points': 1.25, 'quote': '实际资料原文'}
+    envelope = {'action': 'calculate', 'arguments_json': json.dumps(arguments, ensure_ascii=False)}
+    assert parse_action(json.dumps(envelope, ensure_ascii=False)) == {'action': 'calculate', 'arguments': arguments}
+    with pytest.raises(ServiceError):
+        parse_action(json.dumps(dict(envelope, unexpected='not allowed')))
+
+
+def test_invalid_action_keeps_real_response_metadata_but_no_content_or_reasoning():
+    data = response('not valid JSON; ' + SECRET)
+    data['id'] = 'gen-response-unit'
+    transport = Mock(return_value=data)
+    adapter = ModelAdapter('OpenRouter', 'openrouter/free', SECRET, native_tools=False,
+                           structured_research=True, transport=transport)
+    with pytest.raises(ServiceError) as error:
+        adapter.decide([{'role': 'user', 'content': 'test'}], [])
+    assert error.value.diagnostics == {'actual_model': 'actual/model',
+        'request_id': 'gen-response-unit', 'usage': data['usage']}
+    assert SECRET not in str(error.value) + json.dumps(error.value.diagnostics)
+    assert 'PRIVATE_PROVIDER_REASONING' not in json.dumps(error.value.diagnostics)
+    assert 'cost' not in error.value.diagnostics['usage']
+    assert transport.call_count == 1
+
+
+def test_truncated_response_cannot_echo_key_through_metadata():
+    data = response('', model=SECRET)
+    data['id'] = SECRET
+    data['choices'][0]['finish_reason'] = 'length'
+    data['usage']['cost'] = float('nan')
+    with pytest.raises(ServiceError) as error:
+        ModelAdapter('OpenRouter', 'openrouter/free', SECRET,
+            transport=Mock(return_value=data)).chat([])
+    assert error.value.code == 'output_truncated'
+    assert error.value.diagnostics['actual_model'] is None
+    assert error.value.diagnostics['request_id'] is None
+    assert 'cost' not in error.value.diagnostics['usage']
+    assert SECRET not in json.dumps(error.value.diagnostics)
+
+
+def test_http_error_diagnostics_do_not_invent_response_or_zero_cost():
+    failure = ServiceError('无效密钥', code='authentication_failed', http_status=401)
+    with pytest.raises(ServiceError) as error:
+        ModelAdapter('OpenRouter', 'openrouter/free', SECRET,
+                     transport=Mock(side_effect=failure)).chat([])
+    assert error.value.code == 'authentication_failed' and error.value.http_status == 401
+    assert error.value.diagnostics == {'actual_model': None, 'request_id': None, 'usage': {}}
 
