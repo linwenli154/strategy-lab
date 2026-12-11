@@ -33,6 +33,8 @@ def catalog():
 def key_info():
     return {'data': {'limit': 1.8, 'usage': 0, 'limit_remaining': 1.8,
                      'include_byok_in_limit': True, 'limit_reset': None,
+                     'byok_usage': 0, 'byok_usage_daily': 0,
+                     'byok_usage_weekly': 0, 'byok_usage_monthly': 0,
                      'expires_at': '2026-12-12T15:59:59Z'}}
 
 
@@ -413,3 +415,165 @@ def test_safe_wire_bytes_include_default_json_spacing_and_schema(monkeypatch):
     with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
     assert error.value.code == 'input_limit'
     assert send.call_count == 1
+
+
+def test_existing_future_supplier_key_can_outlive_ledger_bound_event(monkeypatch):
+    model, _, _, _ = adapter(monkeypatch)
+    info = key_info(); info['data']['expires_at'] = '2027-03-11T00:00:00Z'
+    monkeypatch.setattr(service, '_get_json', lambda url, timeout, key='':
+                        info if url == service.KEY_URL else catalog())
+    send = Mock(return_value=response()); monkeypatch.setattr(service, 'post_json', send)
+    result = model.chat([{'role': 'user', 'content': 'test'}])
+    assert result['content'].startswith('测试报告')
+    assert send.call_count == 1
+    assert service.get_showcase_runtime('local').config['expires_at'] == '2026-12-12T15:59:59+00:00'
+    assert ledger().snapshot()['reserved_usd'] == .05
+
+
+@pytest.mark.parametrize('expires', ['invalid', '2027-03-11', '2027-03-11T00:00:00',
+                                    '2026-12-11T12:00:00Z', '2026-12-10T00:00:00Z', 123, True])
+def test_supplier_invalid_or_expired_timestamp_stops_before_model(monkeypatch, expires):
+    model, _, _, _ = adapter(monkeypatch)
+    info = key_info(); info['data']['expires_at'] = expires
+    monkeypatch.setattr(service, '_get_json', lambda url, timeout, key='':
+                        info if url == service.KEY_URL else catalog())
+    with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'showcase_key_unverified'
+    assert ledger().snapshot()['requests'] == 0
+    service.post_json.assert_not_called()
+
+
+def test_future_supplier_key_does_not_extend_application_event_deadline(monkeypatch):
+    model, _, values, _ = adapter(monkeypatch)
+    class AfterEvent(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 12, 16, tzinfo=timezone.utc)
+    monkeypatch.setattr(service, 'datetime', AfterEvent)
+    with pytest.raises(ServiceError): model.chat([{'role': 'user', 'content': 'test'}])
+    service.post_json.assert_not_called()
+    assert not service.get_showcase_runtime('local').available
+    values['expires_at'] = '2027-03-11T00:00:00Z'
+    assert not service.get_showcase_runtime('local').available
+
+
+def test_nullable_supplier_expiry_does_not_disable_application_deadline(monkeypatch):
+    model, _, _, _ = adapter(monkeypatch)
+    info = key_info(); info['data']['expires_at'] = None
+    monkeypatch.setattr(service, '_get_json', lambda url, timeout, key='':
+                        info if url == service.KEY_URL else catalog())
+    send = Mock(return_value=response()); monkeypatch.setattr(service, 'post_json', send)
+    model.chat([{'role': 'user', 'content': 'test'}])
+    assert send.call_count == 1
+    assert service.get_showcase_runtime('local').config['expires_at'] == '2026-12-12T15:59:59+00:00'
+
+
+def platform_only_adapter(monkeypatch):
+    model, _, values, _ = adapter(monkeypatch)
+    values['platform_only_billing_confirmed'] = True
+    info = key_info()
+    info['data'].update(include_byok_in_limit=False, expires_at='2027-03-11T00:00:00Z')
+    monkeypatch.setattr(service, '_get_json', lambda url, timeout, key='':
+                        info if url == service.KEY_URL else catalog())
+    return model, values, info
+
+
+def test_confirmed_platform_only_accepts_existing_key_without_byok_budget_inclusion(monkeypatch):
+    model, _, _ = platform_only_adapter(monkeypatch)
+    value = response(); value['usage']['is_byok'] = False
+    send = Mock(return_value=value); monkeypatch.setattr(service, 'post_json', send)
+    assert model.chat([{'role': 'user', 'content': 'test'}])['content'].startswith('测试报告')
+    assert send.call_count == 1
+    assert ledger().snapshot()['reserved_usd'] == .05
+    assert not ledger().snapshot()['blocked']
+    sent = send.call_args.args[1]
+    assert sent['provider']['only'] == ['alibaba']
+    assert sent['provider']['allow_fallbacks'] is False
+    assert sent['provider']['data_collection'] == 'deny'
+    assert sent['max_tokens'] == 2000 and sent['plugins'] == []
+
+
+@pytest.mark.parametrize('confirmed', [None, False, 'true', 1])
+def test_platform_only_requires_explicit_boolean_confirmation(monkeypatch, confirmed):
+    model, values, _ = platform_only_adapter(monkeypatch)
+    values['platform_only_billing_confirmed'] = confirmed
+    with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'showcase_key_limit'
+    service.post_json.assert_not_called()
+    assert ledger().snapshot()['requests'] == 0
+
+
+@pytest.mark.parametrize('field', ['byok_usage', 'byok_usage_daily', 'byok_usage_weekly', 'byok_usage_monthly'])
+@pytest.mark.parametrize('value', [None, .000001, -1, float('nan'), False, 'invalid'])
+def test_platform_only_rejects_missing_invalid_or_nonzero_byok_usage(monkeypatch, field, value):
+    model, _, info = platform_only_adapter(monkeypatch)
+    if value is None: info['data'].pop(field)
+    else: info['data'][field] = value
+    with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'showcase_billing_unverified'
+    assert error.value.diagnostics['routing']['attempts'] == []
+    service.post_json.assert_not_called()
+    assert ledger().snapshot()['requests'] == 0
+
+
+@pytest.mark.parametrize('included', [None, 'true', 1, 0])
+def test_platform_confirmation_does_not_accept_unknown_key_inclusion_flag(monkeypatch, included):
+    model, _, info = platform_only_adapter(monkeypatch)
+    info['data']['include_byok_in_limit'] = included
+    with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'showcase_key_limit'
+    service.post_json.assert_not_called()
+
+
+@pytest.mark.parametrize('evidence', [None, True, 'false', 0])
+def test_platform_only_uncertain_or_byok_response_persistently_stops_service(monkeypatch, evidence):
+    model, _, _ = platform_only_adapter(monkeypatch)
+    value = response()
+    if evidence is not None: value['usage']['is_byok'] = evidence
+    send = Mock(return_value=value); monkeypatch.setattr(service, 'post_json', send)
+    with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'showcase_billing_unverified'
+    assert error.value.diagnostics['actual_model'] == service.MODELS[0][0]
+    assert send.call_count == 1  # Unknown billing must not trigger the backup.
+    assert ledger().snapshot()['blocked'] and ledger().snapshot()['reserved_usd'] == .05
+    assert not service.get_showcase_runtime('local').available
+
+
+def test_platform_only_contradictory_response_billing_evidence_stops(monkeypatch):
+    model, _, _ = platform_only_adapter(monkeypatch)
+    value = response(); value['usage']['is_byok'] = False
+    value['openrouter_metadata'] = {'is_byok': True}
+    monkeypatch.setattr(service, 'post_json', Mock(return_value=value))
+    with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'showcase_billing_unverified'
+    assert ledger().snapshot()['blocked']
+
+
+def test_platform_only_accepts_explicit_router_metadata_without_inventing_usage_flag(monkeypatch):
+    model, _, _ = platform_only_adapter(monkeypatch)
+    value = response(); value['openrouter_metadata'] = {'is_byok': False}
+    monkeypatch.setattr(service, 'post_json', Mock(return_value=value))
+    assert model.chat([{'role': 'user', 'content': 'test'}])['content'].startswith('测试报告')
+    assert not ledger().snapshot()['blocked']
+
+
+def test_platform_only_backup_rechecks_new_byok_usage_before_dispatch(monkeypatch):
+    model, _, info = platform_only_adapter(monkeypatch)
+    def first(*args):
+        info['data']['byok_usage'] = .01
+        raise ServiceError('synthetic limited', code='rate_limited', http_status=429)
+    send = Mock(side_effect=first); monkeypatch.setattr(service, 'post_json', send)
+    with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'showcase_billing_unverified'
+    assert send.call_count == 1
+    assert ledger().snapshot()['reserved_usd'] == .05
+    assert len(error.value.diagnostics['routing']['attempts']) == 1
+
+
+def test_platform_only_still_rejects_cost_above_reservation(monkeypatch):
+    model, _, _ = platform_only_adapter(monkeypatch)
+    value = response(cost=.051); value['usage']['is_byok'] = False
+    monkeypatch.setattr(service, 'post_json', Mock(return_value=value))
+    with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'showcase_cost_anomaly'
+    assert ledger().snapshot()['blocked']
