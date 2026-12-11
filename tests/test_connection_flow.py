@@ -2,6 +2,7 @@
 
 Connection success/failure below is explicitly simulated, never live verification.
 """
+# The retired five-module shell remains an internal compatibility harness only.
 from unittest.mock import patch
 
 import pytest
@@ -186,7 +187,7 @@ def test_successful_completion_selects_personal_home_without_changing_projects(n
 
 
 def test_real_app_dialog_close_unmounts_and_reopening_restores_input(no_external):
-    at=AppTest.from_file('app.py').run(timeout=30)
+    at=AppTest.from_file('internal_legacy_app.py').run(timeout=30)
     at.button(key='home_connect').click().run(timeout=30)
     enter_key(at)
     at.button(key='connection_close').click().run(timeout=30)
@@ -197,7 +198,7 @@ def test_real_app_dialog_close_unmounts_and_reopening_restores_input(no_external
 
 
 def test_real_app_dialog_completion_unmounts_and_uses_personal_route(no_external):
-    at=AppTest.from_file('app.py').run(timeout=30)
+    at=AppTest.from_file('internal_legacy_app.py').run(timeout=30)
     at.button(key='home_advanced').click().run(timeout=30)
     enter_key(at); step(at,4)
     at.checkbox(key='model_authorized').check().run(timeout=30)

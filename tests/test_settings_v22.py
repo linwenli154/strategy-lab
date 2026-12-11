@@ -1,4 +1,5 @@
 """Connection guide unit/AppTest coverage; provider responses below are simulated."""
+# The retired five-module shell remains an internal compatibility harness only.
 from copy import deepcopy
 from unittest.mock import Mock, patch
 import json
@@ -212,7 +213,7 @@ def _running_app(hosted=False, pinned=False):
     from state import new_project
     from engine import create_run
     from ui import _consent_binding
-    at=AppTest.from_file('app.py').run(timeout=30)
+    at=AppTest.from_file('internal_legacy_app.py').run(timeout=30)
     p=new_project('测试企业甲','公开主体','公开问题')
     p.update(route='平台限额体验' if hosted else '个人模型',hosted_consent=hosted,consent=True)
     c=conf(online=False,context_authorized=True)

@@ -1,4 +1,5 @@
 """User-level acceptance with Streamlit AppTest. All external calls forbidden."""
+# The retired five-module shell remains an internal compatibility harness only.
 from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 from state import new_project
@@ -7,7 +8,7 @@ from state import new_project
 def button(at,label):
     aliases={'快速体验':'免配置快速体验','配置模型与检索':'连接个人 API（可选）'}
     return next(x for x in at.button if x.label==aliases.get(label,label))
-def start(): return AppTest.from_file('app.py').run(timeout=30)
+def start(): return AppTest.from_file('internal_legacy_app.py').run(timeout=30)
 
 
 def test_first_visit_demo_and_all_modules_without_network():

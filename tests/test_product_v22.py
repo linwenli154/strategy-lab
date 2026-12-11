@@ -1,4 +1,5 @@
 """Product acceptance with real UI execution and mocked external requests only."""
+# The retired five-module shell remains an internal compatibility harness only.
 import json
 from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
@@ -27,7 +28,7 @@ def test_direction_is_a_hint_and_can_be_overridden():
 
 def test_example_fill_never_calls_model_or_search():
     with patch('providers.post_json',side_effect=AssertionError('no external calls')):
-        at=AppTest.from_file('app.py').run()
+        at=AppTest.from_file('internal_legacy_app.py').run()
         next(b for b in at.button if b.key=='example_企业经营').click().run()
         assert '四川长虹' in at.text_area(key='home_question').value
         assert next(b for b in at.button if b.key=='home_start').disabled
@@ -41,7 +42,7 @@ def test_unsupported_history_is_not_presented_as_real(tmp_path):
 
 
 def test_no_key_home_has_no_fake_automatic_model():
-    at=AppTest.from_file('app.py').run()
+    at=AppTest.from_file('internal_legacy_app.py').run()
     assert '今天，你想研究什么？' in [t.value for t in at.title]
     assert not any('模型 ID'==x.label for x in at.text_input)
     assert not any('原生工具' in x.label for x in at.checkbox)
@@ -51,7 +52,7 @@ def test_no_key_home_has_no_fake_automatic_model():
 
 def test_new_visitor_sees_platform_status_and_optional_personal_connection():
     with patch('hosted.hosted_status',return_value={'available':False,'reason':'维护者尚未配置'}),patch('providers.post_json',side_effect=AssertionError('no external calls')) as request:
-        at=AppTest.from_file('app.py').run()
+        at=AppTest.from_file('internal_legacy_app.py').run()
         assert at.radio(key='research_route').value=='平台限额体验'
         options=next(e for e in at.expander if e.label=='研究选项')
         assert not any(r.key=='research_route' for r in options.radio)
@@ -70,7 +71,7 @@ def test_new_visitor_sees_platform_status_and_optional_personal_connection():
 def test_available_platform_needs_consent_but_never_personal_credentials():
     status={'available':True,'provider':'已验证平台服务','model':'verified-model'}
     with patch('hosted.hosted_status',return_value=status),patch('providers.post_json',side_effect=AssertionError('no external calls')) as request:
-        at=AppTest.from_file('app.py').run()
+        at=AppTest.from_file('internal_legacy_app.py').run()
         at.text_area(key='home_question').input('研究公开公司的经营情况').run()
         assert at.radio(key='research_route').value=='平台限额体验'
         assert at.session_state['credentials']=={'model':'','search':''}
@@ -89,7 +90,7 @@ def test_available_platform_needs_consent_but_never_personal_credentials():
 def test_changed_platform_recipient_requires_new_home_consent():
     status={'available':True,'provider':'已验证平台服务','model':'verified-model','endpoint':'https://first.example/v1','region':'region-a'}
     with patch('hosted.hosted_status',return_value=status),patch('providers.post_json',side_effect=AssertionError('no external calls')) as request:
-        at=AppTest.from_file('app.py').run()
+        at=AppTest.from_file('internal_legacy_app.py').run()
         at.text_area(key='home_question').input('研究公开公司的经营情况').run()
         at.checkbox(key='home_hosted_consent').check().run()
         assert not at.button(key='home_start').disabled
@@ -164,7 +165,7 @@ def test_model_router_not_recorded_as_actual_without_response_metadata():
 
 def test_exhausted_hosted_allowance_does_not_switch_to_personal_account():
     with patch('hosted.hosted_status',return_value={'available':False,'reason':'今日体验额度已用完'}),patch('providers.post_json',side_effect=AssertionError('no external calls')):
-        at=AppTest.from_file('app.py').run()
+        at=AppTest.from_file('internal_legacy_app.py').run()
         at.radio(key='research_route').set_value('平台限额体验').run()
         at.text_area(key='home_question').input('研究公开公司').run()
         assert at.radio(key='research_route').value=='平台限额体验'

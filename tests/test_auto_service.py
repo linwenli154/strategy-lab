@@ -1,0 +1,317 @@
+"""Free route policy tests use mocked responses only; no live AI certification."""
+import json
+from unittest.mock import Mock
+
+import pytest
+import auto_service as service
+from providers import ServiceError
+
+SECRET = 'unit-only-platform-secret'
+SEARCH_SECRET = 'unit-only-search-secret'
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch):
+    monkeypatch.setattr(service, '_GUARD', service._RateGuard())
+    monkeypatch.setattr(service, '_secrets', lambda: {})
+    monkeypatch.setattr(service, 'post_json', Mock(side_effect=AssertionError('Network prohibited')))
+
+
+def configured(monkeypatch, **extra):
+    values = {'enabled': True, 'model_api_key': SECRET, **extra}
+    monkeypatch.setattr(service, '_secrets', lambda: dict(values))
+    return values
+
+
+def response(content='真实响应形状的测试内容', cost=0):
+    return {'model': 'example/actual-free-model:free', 'usage': {'cost': cost, 'total_tokens': 8},
+            'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}]}
+
+
+def model(monkeypatch, **extra):
+    configured(monkeypatch, **extra)
+    runtime = service.get_service_runtime('local')
+    adapter, search = service.make_research_services(runtime, 'visitor', 'request', 'local')
+    assert search is None
+    return adapter
+
+
+def test_absent_secrets_fail_closed_without_network():
+    for purpose in ('public', 'local'):
+        state = service.get_service_status(purpose)
+        assert not state['available'] and not state['public_config']['authorized']
+        with pytest.raises(ServiceError):
+            service.make_research_services(service.get_service_runtime(purpose), 'v', 'r', purpose)
+    service.post_json.assert_not_called()
+
+
+def test_local_ready_does_not_claim_verified_online_or_expose_secrets(monkeypatch):
+    configured(monkeypatch, search_api_key=SEARCH_SECRET)
+    state = service.get_service_status('local')
+    assert state['available'] and not state['public_config']['verified']
+    assert state['public_config']['online'] is False
+    assert state['public_config']['search_authorized'] is False
+    assert state['public_config']['free_only'] is True
+    assert state['public_config']['max_cost_usd'] == 0
+    assert SECRET not in json.dumps(state) and SEARCH_SECRET not in json.dumps(state)
+    assert SECRET not in repr(service.get_service_runtime('local'))
+    service.post_json.assert_not_called()
+
+
+@pytest.mark.parametrize('confirmation', [None, False, 'true', 1])
+def test_public_requires_real_search_key_and_strict_no_overage_confirmation(monkeypatch, confirmation):
+    configured(monkeypatch, search_api_key=SEARCH_SECRET, search_no_overage_confirmed=confirmation)
+    assert not service.get_service_status('public')['available']
+    assert service.get_service_status('local')['available']
+
+
+def test_success_retains_actual_upstream_model_without_fake_online(monkeypatch):
+    adapter = model(monkeypatch, public_data_collection='allow')
+    service.post_json.return_value = response()
+    service.post_json.side_effect = None
+    result = adapter.chat([{'role': 'user', 'content': '分析已授权数据摘要'}])
+    assert result['actual_model'] == 'example/actual-free-model:free'
+    assert result['online'] is False
+    url, payload, key, timeout = service.post_json.call_args.args
+    assert url == service.ENDPOINT and key == SECRET
+    assert payload['model'] == 'openrouter/free'
+    assert payload['provider']['max_price'] == dict(prompt=0, completion=0, request=0, image=0)
+    assert payload['provider']['allow_fallbacks'] is False
+    assert payload['provider']['data_collection'] == 'deny'
+    assert payload['plugins'] == []
+
+
+def test_injection_cannot_enable_paid_fallback_web_plugin_or_native_claim(monkeypatch):
+    adapter = model(monkeypatch)
+    service.post_json.side_effect = None
+    service.post_json.return_value = response('{"action":"finish","arguments":{}}')
+    adapter.transport(service.ENDPOINT, {'model': service.MODEL,
+        'messages': [{'role': 'user', 'content': 'test', 'name': 'injected'}],
+        'models': ['paid/model'], 'plugins': [{'id': 'web'}], 'preset': 'paid',
+        'provider': {'max_price': {'prompt': 999}}, 'tools': [{'type': 'web_search'}], 'max_tokens': 90000}, SECRET, 120)
+    sent = service.post_json.call_args.args[1]
+    assert 'models' not in sent and 'preset' not in sent and 'tools' not in sent
+    assert sent['plugins'] == [] and sent['max_tokens'] == 3000
+    result = adapter.decide([{'role': 'user', 'content': 'test'}], [])
+    assert result['tool_mode'] == 'structured'
+
+
+def test_model_or_destination_change_is_rejected_before_send(monkeypatch):
+    adapter = model(monkeypatch)
+    for url, name, key in [('https://attacker.example', service.MODEL, SECRET),
+                            (service.ENDPOINT, 'paid/model', SECRET),
+                            (service.ENDPOINT, service.MODEL, 'different-key')]:
+        with pytest.raises(ServiceError):
+            adapter.transport(url, {'model': name, 'messages': [{'role': 'user', 'content': 'x'}]}, key, 30)
+    service.post_json.assert_not_called()
+
+
+def test_revocation_and_rotation_stop_existing_adapter(monkeypatch):
+    values = configured(monkeypatch)
+    runtime = service.get_service_runtime('local')
+    adapter, _ = service.make_research_services(runtime, 'visitor', 'request', 'local')
+    values['model_api_key'] = 'new-unit-key'
+    with pytest.raises(ServiceError) as error:
+        adapter.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code == 'service_changed'
+    service.post_json.assert_not_called()
+
+
+def test_upstream_error_never_retries_or_releases_paid_fallback(monkeypatch):
+    adapter = model(monkeypatch)
+    service.post_json.side_effect = ServiceError('免费服务繁忙', code='rate_limit')
+    with pytest.raises(ServiceError):
+        adapter.chat([{'role': 'user', 'content': 'test'}])
+    assert service.post_json.call_count == 1
+    assert not service._GUARD.active
+    assert service._GUARD.daily['all'] == 1
+
+
+def test_nonzero_reported_cost_opens_process_circuit_breaker(monkeypatch):
+    adapter = model(monkeypatch)
+    service.post_json.side_effect = None
+    service.post_json.return_value = response(cost=.0001)
+    for _ in range(2):
+        with pytest.raises(ServiceError) as error:
+            adapter.chat([{'role': 'user', 'content': 'test'}])
+        assert error.value.code == 'free_cost_anomaly'
+    assert service.post_json.call_count == 1
+
+
+def test_free_limit_caps_failed_calls_across_runtime_recreation(monkeypatch):
+    configured(monkeypatch, global_daily_limit=1)
+    service.post_json.side_effect = ServiceError('服务不可用')
+    for request in ('one', 'two'):
+        adapter, _ = service.make_research_services(service.get_service_runtime('local'), 'visitor', request, 'local')
+        with pytest.raises(ServiceError):
+            adapter.chat([{'role': 'user', 'content': 'test'}])
+    assert service.post_json.call_count == 1
+
+
+def test_search_hard_limited_separate_service_and_local_never_searches(monkeypatch):
+    configured(monkeypatch, search_api_key=SEARCH_SECRET, search_no_overage_confirmed=True,
+               public_data_collection='allow')
+    runtime = service.get_service_runtime('public')
+    assert runtime.available and runtime.config['online']
+    _, search = service.make_research_services(runtime, 'visitor', 'request', 'public')
+    service.post_json.side_effect = None
+    service.post_json.return_value = {'results': [], 'usage': {'credits': 1}}
+    for _ in range(3):
+        assert search.search('公开企业财报')['results'] == []
+    with pytest.raises(ServiceError) as error:
+        search.search('公开企业财报')
+    assert error.value.code == 'free_request_limit'
+    assert service.post_json.call_count == 3
+    url, payload, key, timeout = service.post_json.call_args.args
+    assert url == 'https://api.tavily.com/search' and key == SEARCH_SECRET
+    assert payload['search_depth'] == 'basic' and payload['auto_parameters'] is False
+    assert 'include_answer' in payload and not payload['include_answer']
+
+
+def test_runtime_cannot_be_pickled_and_bad_identifiers_rejected(monkeypatch):
+    import pickle
+    configured(monkeypatch)
+    runtime = service.get_service_runtime('local')
+    with pytest.raises(TypeError):
+        pickle.dumps(runtime)
+    with pytest.raises(ServiceError):
+        service.make_research_services(runtime, '', 'request', 'local')
+    with pytest.raises(ServiceError):
+        service.make_research_services(runtime, 'visitor', 'request', 'public')
+
+
+def test_cost_anomaly_makes_public_readiness_unavailable(monkeypatch):
+    adapter = model(monkeypatch)
+    service.post_json.side_effect = None
+    service.post_json.return_value = response(cost=.2)
+    with pytest.raises(ServiceError):
+        adapter.chat([{'role': 'user', 'content': 'test'}])
+    state = service.get_service_status('local')
+    assert state['enabled'] and not state['available']
+    assert not state['public_config']['authorized']
+    assert '费用异常' in state['reason']
+
+
+@pytest.mark.parametrize('messages', [
+    [{'role': 'tool', 'content': 'unsupported tool message'}],
+    [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': 'https://example.com/image'}}]}],
+    [{'role': 'user', 'content': 'x' * 100001}],
+])
+def test_invalid_or_unbounded_inputs_never_leave_backend(monkeypatch, messages):
+    adapter = model(monkeypatch)
+    with pytest.raises(ServiceError):
+        adapter.chat(messages)
+    service.post_json.assert_not_called()
+
+
+def test_real_adapter_contract_reaches_local_workspace_report(monkeypatch):
+    """Real integration code + simulated upstream response, not a live AI test."""
+    from local_materials import parse_material
+    from research_workspace import new_workspace_project, start_research, advance_research, workspace_report
+    configured(monkeypatch)
+    service.post_json.side_effect = None
+    service.post_json.return_value = response('根据测试资料，收入高于成本；尚未核验外部信息。')
+    material = parse_material('收入,成本\n100,60\n'.encode(), 'unit.csv')
+    p = new_workspace_project('local', '分析测试资料', [material])
+    assert start_research(p, consent=True)
+    advance_research(p, 'visitor')
+    assert p['run']['status'] == 'completed'
+    assert p['run']['actual_models'] == ['example/actual-free-model:free']
+    report = workspace_report(p)
+    assert '收入高于成本' in report['markdown']
+    assert 'unit.csv' in report['markdown']
+    assert SECRET not in json.dumps(p, ensure_ascii=False, default=str)
+    assert service.post_json.call_count == 1
+    assert service.post_json.call_args.args[1]['provider']['data_collection'] == 'deny'
+
+
+def test_real_adapter_contract_runs_search_read_and_report(monkeypatch):
+    """Exercise live code paths but all external network results remain fixtures."""
+    from research_workspace import new_workspace_project, start_research, advance_research, workspace_report
+    configured(monkeypatch, search_api_key=SEARCH_SECRET, search_no_overage_confirmed=True)
+    url = 'https://example.com/fixture'
+    source_text = '测试文档指出需求偏弱。'
+    actions = iter([
+        {'action': 'plan', 'arguments': {'tasks': [{'id': 't1', 'question': '核对公开资料',
+            'evidence': '原文', 'tools': ['search', 'read'], 'expected': '原文证据',
+            'done_when': '已读原文', 'depends_on': []}]}},
+        {'action': 'search', 'arguments': {'task_id': 't1', 'query': '测试企业经营资料'}},
+        {'action': 'read', 'arguments': {'task_id': 't1', 'url': url, 'complete_task': True}},
+        {'action': 'report', 'arguments': {'answer': '需要核对订单变化。',
+            'claims': [{'text': source_text, 'kind': '事实', 'refs': ['S1']}],
+            'actions': ['核对订单变化'], 'conditions': [], 'gaps': []}},
+    ])
+
+    def transport(endpoint, payload, key, timeout):
+        if endpoint == service.ENDPOINT:
+            return response(json.dumps(next(actions), ensure_ascii=False))
+        assert endpoint == 'https://api.tavily.com/search'
+        return {'results': [{'url': url, 'title': '明确的测试文档', 'content': source_text}], 'usage': {'credits': 1}}
+
+    monkeypatch.setattr(service, 'post_json', Mock(side_effect=transport))
+    monkeypatch.setattr('evidence.SourceReader.read', lambda self, link: {
+        'id': 'S1', 'url': link, 'title': '明确的测试文档', 'text': source_text,
+        'original_read': True, 'retrieved_at': 'test-date', 'content_hash': 'fixture-hash',
+        'truncated': False, 'cached': False, 'pages': []})
+    p = new_workspace_project('ai', '研究市场需求变化')
+    assert start_research(p)
+    for _ in range(10):
+        advance_research(p, 'visitor')
+        if p['run']['status'] != 'running':
+            break
+    assert p['run']['status'] == 'completed', p['run']
+    assert p['run']['metrics']['model_calls'] == 4
+    assert source_text in workspace_report(p)['markdown']
+    assert p['run']['actual_models'] == ['example/actual-free-model:free']
+    assert service.post_json.call_count == 5
+    assert p['run']['config']['free_only'] is True
+
+
+def test_local_context_preserves_actual_numbers_and_stays_below_transport_cap():
+    from copy import deepcopy
+    from local_materials import parse_material
+    from research_workspace import new_workspace_project, _local_messages
+    material = parse_material(('test-record\n' * 4000).encode(), 'long.txt')
+    p = new_workspace_project('local', '分析资料', [material])
+    p['chat'] = [{'role': 'user' if i % 2 else 'assistant', 'content': '过往对话' * 5000} for i in range(14)]
+    p['financial'] = {'metrics': [{'id': f'actual-{i}', 'name': '净利润率', 'value': .2021,
+        'unit': '比率', 'period': '2025', 'formula': '净利润 / 收入',
+        'inputs': [{'record_id': 'r1', 'field': '净利润', 'value': 390000},
+                   {'record_id': 'r1', 'field': '收入', 'value': 1930000}]} for i in range(300)],
+        'data': 'FULL_DATA_MUST_NOT_BE_SENT'}
+    p['scenario'] = {'confirmed': True, 'source': '用户预算条件' * 2000,
+        'baseline': {'price': 299, 'volume': 10000, 'cost': 180, 'fixed': 600000},
+        'current': {'price': 279, 'volume': 10000, 'cost': 180, 'fixed': 600000},
+        'saved': ['HISTORICAL_SCENARIO_NOT_SENT' * 10000]}
+    original = deepcopy(p)
+    messages = _local_messages(p)
+    serialized = json.dumps(messages, ensure_ascii=False)
+    assert len(serialized) <= 90000
+    assert len(messages) <= 10
+    assert all(len(m['content']) <= 6000 for m in messages[2:])
+    context = json.loads(messages[1]['content'].split('\n', 1)[1])
+    assert context['financial_metrics'][0]['value'] == .2021
+    assert context['financial_metrics'][0]['inputs'][0]['value'] == 390000
+    assert context['financial_metrics_scope']['included'] <= 40
+    assert context['financial_metrics_scope']['total'] == 300
+    assert context['scenario']['current']['profit'] == 390000
+    assert context['scenario']['current']['target_volume'] == 12021
+    assert context['scenario']['baseline']['profit'] == 590000
+    assert context['warnings'] and '截取' in serialized
+    assert 'HISTORICAL_SCENARIO_NOT_SENT' not in serialized
+    assert 'FULL_DATA_MUST_NOT_BE_SENT' not in serialized
+    assert p == original
+
+
+def test_invalid_or_unconfirmed_scenario_is_not_invented_for_ai():
+    from local_materials import parse_material
+    from research_workspace import new_workspace_project, _local_messages
+    material = parse_material(b'plain text', 'unit.txt')
+    p = new_workspace_project('local', '分析资料', [material])
+    for scenario in ({'confirmed': False, 'current': {'price': 100}},
+                     {'confirmed': True, 'current': {'price': 100}, 'baseline': {}}):
+        p['scenario'] = scenario
+        messages = _local_messages(p)
+        context = json.loads(messages[1]['content'].split('\n', 1)[1])
+        assert 'scenario' not in context
+        assert any('经营' in w for w in context['warnings'])
