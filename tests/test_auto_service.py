@@ -28,6 +28,10 @@ def response(content='真实响应形状的测试内容', cost=0):
             'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}]}
 
 
+def report_response(content='明确标记的测试报告', cost=0):
+    return response(json.dumps({'report': content}, ensure_ascii=False), cost)
+
+
 def model(monkeypatch, **extra):
     configured(monkeypatch, **extra)
     runtime = service.get_service_runtime('local')
@@ -67,7 +71,7 @@ def test_public_requires_real_search_key_and_strict_no_overage_confirmation(monk
 
 def test_success_retains_actual_upstream_model_without_fake_online(monkeypatch):
     adapter = model(monkeypatch, public_data_collection='allow')
-    service.post_json.return_value = response()
+    service.post_json.return_value = report_response()
     service.post_json.side_effect = None
     result = adapter.chat([{'role': 'user', 'content': '分析已授权数据摘要'}])
     assert result['actual_model'] == 'example/actual-free-model:free'
@@ -80,7 +84,8 @@ def test_success_retains_actual_upstream_model_without_fake_online(monkeypatch):
     assert payload['provider']['data_collection'] == 'deny'
     assert payload['plugins'] == []
     assert payload['reasoning'] == {'effort': 'low', 'exclude': True}
-    assert 'response_format' not in payload  # Local reports remain plain text.
+    assert payload['response_format']['json_schema']['name'] == 'material_report'
+    assert result['content'] == '明确标记的测试报告'  # Envelope never leaks into the user report.
 
 
 def test_injection_cannot_enable_paid_fallback_web_plugin_or_native_claim(monkeypatch):
@@ -212,7 +217,7 @@ def test_real_adapter_contract_reaches_local_workspace_report(monkeypatch):
     from research_workspace import new_workspace_project, start_research, advance_research, workspace_report
     configured(monkeypatch)
     service.post_json.side_effect = None
-    service.post_json.return_value = response('根据测试资料，收入高于成本；尚未核验外部信息。')
+    service.post_json.return_value = report_response('根据测试资料，收入高于成本；尚未核验外部信息。')
     material = parse_material('收入,成本\n100,60\n'.encode(), 'unit.csv')
     p = new_workspace_project('local', '分析测试资料', [material])
     assert start_research(p, consent=True)
@@ -373,3 +378,68 @@ def test_cost_fuse_preserves_safe_actual_response_diagnostics(monkeypatch):
     assert error.value.diagnostics['request_id'] == data['id']
     assert error.value.diagnostics['usage']['cost'] == .0001
     assert service.post_json.call_count == 1 and service._GUARD.is_blocked()
+
+
+def test_local_report_uses_compatible_strict_schema_without_weakening_policy(monkeypatch):
+    from providers import report_response_format
+    adapter = model(monkeypatch, public_data_collection='allow')
+    service.post_json.side_effect = None
+    expected = '## 数据结论\n收入合计 300，成本合计 160。\n仅依据 unit.csv，未联网核验。'
+    service.post_json.return_value = report_response(expected)
+    result = adapter.chat([{'role': 'user', 'content': '分析已授权测试CSV'}])
+    sent = service.post_json.call_args.args[1]
+    assert result['content'] == expected and result['online'] is False
+    assert sent['response_format'] == report_response_format()
+    schema = sent['response_format']['json_schema']
+    assert schema['strict'] is True and schema['schema']['additionalProperties'] is False
+    assert schema['schema']['required'] == ['report']
+    assert sent['max_tokens'] == 3000 and sent['reasoning'] == {'effort': 'low', 'exclude': True}
+    assert sent['provider'] == {'allow_fallbacks': False, 'require_parameters': True,
+        'data_collection': 'deny', 'max_price': {'prompt': 0, 'completion': 0, 'request': 0, 'image': 0}}
+    assert sent['plugins'] == [] and 'tools' not in sent and 'models' not in sent
+    assert service.post_json.call_count == 1
+
+
+def test_local_truncated_model_response_never_becomes_a_report_or_retries(monkeypatch):
+    """Reproduces the observed length finish with fixture metadata, never live AI."""
+    from local_materials import parse_material
+    from research_workspace import new_workspace_project, start_research, advance_research
+    configured(monkeypatch)
+    data = report_response('此测试正文即使结构完整，也不能忽略 length 截断状态。')
+    data['model'] = 'example/mandatory-thinking-model:free'
+    data['id'] = 'gen-unit-local-truncated'
+    data['choices'][0]['finish_reason'] = 'length'
+    data['usage'].pop('cost')
+    service.post_json.side_effect = None
+    service.post_json.return_value = data
+    p = new_workspace_project('local', '分析测试资料', [parse_material(b'income,cost\n120,70\n180,90\n', 'unit.csv')])
+    assert start_research(p, consent=True)
+    advance_research(p, 'visitor')
+    assert p['run']['status'] == 'failed' and not p['run']['report']
+    assert p['run']['error_code'] == 'output_truncated'
+    assert p['run']['actual_models'] == ['example/mandatory-thinking-model:free']
+    assert service.post_json.call_count == 1
+    assert not any(m['role'] == 'assistant' for m in p['chat'])
+
+
+def test_local_rate_limit_is_failure_without_fabricated_report(monkeypatch):
+    adapter = model(monkeypatch)
+    service.post_json.side_effect = ServiceError('服务请求频率受限', code='rate_limited', http_status=429)
+    with pytest.raises(ServiceError) as error:
+        adapter.chat([{'role': 'user', 'content': '分析已授权资料'}])
+    assert error.value.code == 'rate_limited' and error.value.http_status == 429
+    assert error.value.diagnostics == {'actual_model': None, 'request_id': None, 'usage': {}}
+    assert service.post_json.call_count == 1
+
+
+def test_public_transport_cannot_switch_to_local_report_schema(monkeypatch):
+    from providers import report_response_format
+    configured(monkeypatch, search_api_key=SEARCH_SECRET, search_no_overage_confirmed=True)
+    runtime = service.get_service_runtime('public')
+    adapter, _ = service.make_research_services(runtime, 'v', 'r', 'public')
+    with pytest.raises(ServiceError) as error:
+        adapter.transport(service.ENDPOINT, {'model': service.MODEL,
+            'messages': [{'role': 'user', 'content': 'fixture'}],
+            'response_format': report_response_format()}, SECRET, 30)
+    assert error.value.code == 'request_invalid'
+    service.post_json.assert_not_called()

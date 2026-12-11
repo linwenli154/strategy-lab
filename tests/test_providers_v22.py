@@ -304,3 +304,30 @@ def test_http_error_diagnostics_do_not_invent_response_or_zero_cost():
     assert error.value.code == 'authentication_failed' and error.value.http_status == 401
     assert error.value.diagnostics == {'actual_model': None, 'request_id': None, 'usage': {}}
 
+
+@pytest.mark.parametrize('content', ['plain unstructured report', '[]', '{}',
+    '{"report":17}', '{"report":"", "extra":"unexpected"}', '{"report":""}'])
+def test_structured_local_report_rejects_bad_envelope_without_fallback(content):
+    data = response(content)
+    data['id'] = 'gen-unit-bad-report'
+    transport = Mock(return_value=data)
+    adapter = ModelAdapter('OpenRouter', 'openrouter/free', SECRET,
+                           structured_report=True, transport=transport)
+    with pytest.raises(ServiceError) as error:
+        adapter.chat([{'role': 'user', 'content': 'test'}])
+    assert error.value.code in {'report_invalid', 'empty_response'}
+    assert error.value.diagnostics['request_id'] == 'gen-unit-bad-report'
+    assert error.value.diagnostics['actual_model'] == 'actual/model'
+    assert 'cost' not in error.value.diagnostics['usage']
+    assert transport.call_count == 1
+
+
+def test_legacy_chat_keeps_plain_text_and_original_request_contract():
+    transport = Mock(return_value=response('原有普通文字回答'))
+    adapter = ModelAdapter('OpenRouter', 'openrouter/free', SECRET, transport=transport)
+    messages = [{'role': 'user', 'content': 'test'}]
+    answer = adapter.chat(messages)
+    assert answer['content'] == '原有普通文字回答'
+    payload = transport.call_args.args[1]
+    assert payload['messages'] == messages and 'response_format' not in payload
+

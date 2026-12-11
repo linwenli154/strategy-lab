@@ -39,6 +39,18 @@ def public_text(at):
     return '\n'.join(values)
 
 
+def finish_ui_step(at):
+    """An AppTest run does not drive the browser's periodic fragment timer."""
+    from research_tasks import TASKS
+    visitor=at.session_state['workspace_visitor']
+    with TASKS._lock:
+        tasks=[task for key,task in TASKS._tasks.items() if key[0]==visitor]
+    assert len(tasks)==1
+    assert tasks[0].done.wait(3)
+    at.run(timeout=30)
+    assert not at.exception
+
+
 def test_public_home_has_only_two_modes_and_no_connection_setup():
     at=app()
     assert module_selector(at).value=='AI 研究'
@@ -321,6 +333,7 @@ def test_followup_submits_from_the_report_page_and_keeps_module_state_separate()
     model.chat.return_value={'content':'【模拟追问，仅测试】这些数据的成本 160。','actual_model':'test/ui-fixture','usage':{'cost':0}}
     with patch('auto_service.get_service_runtime',return_value=runtime('local')),patch('auto_service.make_research_services',return_value=(model,None)):
         at.chat_input[0].set_value('成本是多少？').run(timeout=30)
+        finish_ui_step(at)
     assert not at.exception
     assert model.chat.call_count==2
     assert model.chat.call_args.args[0][-1]['content']=='成本是多少？'
@@ -352,6 +365,7 @@ def test_confirming_company_in_ui_syncs_project_and_keeps_sources_for_followup()
         'actions':[],'conditions':[],'gaps':[]},'actual_model':'test/clarification-fixture'}
     with patch('auto_service.get_service_runtime',return_value=runtime('public')),patch('auto_service.make_research_services',return_value=(model,Mock())):
         next(x for x in at.button if x.label=='确认研究对象').click().run(timeout=30)
+        finish_ui_step(at)
         assert not at.exception
         current=at.session_state['workspace_projects'][p['id']]
         assert current['company']==current['run']['company']=='测试公司乙'
@@ -360,10 +374,12 @@ def test_confirming_company_in_ui_syncs_project_and_keeps_sources_for_followup()
                                    'title':'离线确认主体测试原文','text':'测试公司乙的离线测试原文',
                                    'original_read':True,'retrieved_at':'test-fixture-date'}]
         at.run(timeout=30)
+        finish_ui_step(at)
         assert not at.exception
         assert at.session_state['workspace_projects'][p['id']]['run']['status']=='completed'
         assert '测试公司乙的离线测试原文' in public_text(at)
         at.chat_input[0].set_value('这家企业还需要关注哪些风险？').run(timeout=30)
+        finish_ui_step(at)
     assert not at.exception
     followup=at.session_state['workspace_projects'][p['id']]['run']
     assert followup['company']=='测试公司乙'
