@@ -54,7 +54,7 @@ def _remember_successful_report(p):
 def current_or_retained_report(p):
     """Return report provenance; a failed follow-up never impersonates success."""
     run=p.get('run') or {}
-    if run.get('report'):
+    if run.get('report') and (run.get('status') in ('completed','complete') or run.get('report_supported') is True):
         return {'run':run,'question':p.get('submitted_question',p['question']),
                 'retained':False,'materials':[m['name'] for m in p.get('materials',[])],
                 'data_version':p.get('data_version',0)}
@@ -324,7 +324,7 @@ def advance_research(p, visitor_id):
             step_run(run,model,search=search,reader=SourceReader(timeout=run['config']['timeout']),expected_revision=run.get('revision',0))
             if run.get('entity_resolution') or run.get('company')=='主题研究':
                 p['company']=run['company']; p['identity']=run['identity']
-        if run.get('status') not in ACTIVE and run.get('report') and not run.get('workspace_recorded'):
+        if (run.get('status') in ('completed','complete') or run.get('report_supported') is True) and run.get('report') and not run.get('workspace_recorded'):
             run['workspace_recorded']=True
             p['chat'].append({'role':'assistant','content':str(run['report']),'sensitive':local})
             p['data_version']+=1

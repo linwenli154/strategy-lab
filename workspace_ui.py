@@ -195,8 +195,8 @@ def result_view(p):
         if selected['retained']:
             st.info('以下保留此前成功报告，本次追问尚未生成新报告。')
             st.caption('此前研究问题：'+selected['question'])
-        elif run.get('status') not in ('completed','complete'):
-            st.caption('以下为已取得的阶段性结果。')
+        if shown.get('status') not in ('completed','complete'):
+            st.warning('以下为有来源支持的部分结果，尚未完成全部研究；缺口已列在报告中。')
         if shown.get('data_stale'): st.warning('数据或经营假设已变化，下面的 AI 判断基于之前的数据；请继续追问以更新分析。')
         st.markdown(shown['report'])
         downloads(p)
@@ -212,7 +212,7 @@ def result_view(p):
             if run.get('error_http_status'): st.caption('服务响应状态：'+str(run['error_http_status']))
             request_id=(run.get('last_model_response') or {}).get('request_id')
             if request_id: st.caption('服务请求编号：'+request_id)
-    if not running and not run.get('report'):
+    if not running and run.get('status') not in ('completed','complete','needs_clarification'):
         if st.button('重试研究',key='retry_'+p['id']):
             if start_research(p,p.get('submitted_question'),consent=p.get('material_consent',False)): st.rerun()
     with st.expander('资料来源与研究记录'):
@@ -231,6 +231,10 @@ def result_view(p):
         progress=run.get('request_progress') or {}
         calls=max(run.get('metrics',{}).get('model_calls',0),progress.get('model_calls',0))
         st.caption('模型请求：'+str(calls)+' 次')
+        if run.get('status') not in ('completed','complete') and run.get('gaps'):
+            st.caption('未完成的原因（研究诊断，不是分析报告）：')
+            for gap in run['gaps'][-8:]:
+                st.caption(str(gap))
         if run.get('metrics',{}).get('model_responses'):
             st.caption('已收到模型响应：'+str(run['metrics']['model_responses'])+' 次；响应成功不代表研究动作已完成。')
         if run.get('routing_events'):
