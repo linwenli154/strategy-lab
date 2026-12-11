@@ -5,7 +5,7 @@ from state import new_project
 
 
 def button(at,label):
-    aliases={'快速体验':'免配置快速体验','配置模型与检索':'连接 AI，开始自主研究'}
+    aliases={'快速体验':'免配置快速体验','配置模型与检索':'连接个人 API（可选）'}
     return next(x for x in at.button if x.label==aliases.get(label,label))
 def start(): return AppTest.from_file('app.py').run(timeout=30)
 
@@ -95,8 +95,11 @@ def test_model_switch_clears_credentials_and_consent_but_keeps_project():
     at.session_state['projects'][pid]['consent']=True
     at.radio(key='page').set_value('工作台').run()
     button(at,'配置模型与检索').click().run()
+    at.radio(key='connection_step_picker').set_value(2).run()
     at.text_input(key='model_secret_editor').set_value('mock-only').run()
+    at.radio(key='connection_step_picker').set_value(4).run()
     at.checkbox(key='model_authorized').check().run()
+    at.radio(key='connection_step_picker').set_value(1).run()
     at.selectbox(key='provider_editor').set_value('DeepSeek').run()
     assert at.session_state['credentials']['model']==''
     assert at.session_state['connection']['authorized'] is False

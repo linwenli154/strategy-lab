@@ -104,18 +104,26 @@ render_connection_content()
 ''').run(timeout=30)
 
 
+def show_step(at, number):
+    at.radio(key='connection_step_picker').set_value(number).run(timeout=30)
+    assert not at.exception
+
+
 def test_wizard_discovery_authorization_and_provider_isolation():
     with patch('providers.post_json',side_effect=AssertionError('no implicit request')):
         at=wizard()
         assert not at.exception
-        assert [x.label for x in at.tabs]==['1 选择服务','2 连接账号','3 选择模型','4 测试完成']
-        assert not at.checkbox(key='model_authorized').value
-        assert not at.checkbox(key='search_authorized').value
+        assert not at.tabs
+        assert not at.session_state['connection']['authorized']
+        assert not at.session_state['connection']['online']
         assert not any('此模型支持' in x.label for x in at.checkbox)
+        show_step(at,2)
         at.text_input(key='model_secret_editor').set_value('unit-secret').run()
+        show_step(at,4)
         at.checkbox(key='model_authorized').check().run()
         at.text_input(key='search_secret_editor').set_value('search-secret').run()
         at.checkbox(key='search_authorized').check().run()
+        show_step(at,1)
         at.selectbox(key='provider_editor').set_value('DeepSeek').run()
         assert not at.exception
         assert at.session_state['credentials']['model']==''
@@ -159,23 +167,31 @@ def test_domestic_provider_guides_and_clear_all_never_make_requests():
     with patch('providers.post_json',side_effect=AssertionError('no implicit request')):
         at=wizard()
         for provider in ['通义千问','豆包','Kimi','兼容 API']:
+            show_step(at,1)
             at.selectbox(key='provider_editor').set_value(provider).run()
             assert not at.exception
-            assert not at.checkbox(key='model_authorized').value
+            assert not at.session_state['connection']['authorized']
             if provider=='通义千问':
                 assert at.session_state['connection']['endpoint']==''
+                show_step(at,2)
                 at.text_input(key='qwen_api_host').set_value('https://workspace.cn-beijing.maas.aliyuncs.com').run()
                 assert at.session_state['connection']['endpoint']=='https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions'
                 at.selectbox(key='qwen_address_mode').set_value('旧版兼容地址').run()
                 at.selectbox(key='qwen_region').set_value('国际（新加坡）').run()
                 assert at.session_state['connection']['endpoint'].startswith('https://dashscope-intl.aliyuncs.com/')
+        show_step(at,2)
         at.text_input(key='model_secret_editor').set_value('unit-secret').run()
+        show_step(at,3)
+        at.text_input(key='model_id_editor').set_value('unit-model').run()
+        at.text_input(key='endpoint_editor').set_value('https://example.com/v1/chat/completions').run()
+        show_step(at,4)
         at.text_input(key='search_secret_editor').set_value('search-secret').run()
+        show_step(at,2)
         next(x for x in at.button if x.label=='清除密钥').click().run()
         assert not at.exception
         assert at.session_state['credentials']=={'model':'','search':''}
-        assert not at.checkbox(key='model_authorized').value
-        assert not at.checkbox(key='search_authorized').value
+        assert not at.session_state['connection']['authorized']
+        assert not at.session_state['connection']['online']
 
 
 def test_missing_actual_model_is_unknown_and_empty_search_never_ready():
@@ -203,6 +219,7 @@ def _running_app(hosted=False, pinned=False):
     p['run_config']=c; p['run']=create_run(p['company'],p['identity'],p['question'],c)
     p['consent_binding']=_consent_binding(p,c)
     at.session_state['connection']=deepcopy(c)
+    at.session_state['credentials']={'model':'unit-model-key','search':''}
     at.session_state['projects']={p['id']:p}
     at.session_state['active_project']=p['id']
     at.session_state['page']='企业研究'
@@ -241,6 +258,7 @@ def test_open_connection_pauses_dispatch_and_revocation_clears_binding():
         next(x for x in at.button if x.key=='research_settings').click().run(timeout=30)
         assert not at.exception
         step.assert_not_called()
+        show_step(at,4)
         at.checkbox(key='model_authorized').uncheck().run(timeout=30)
         assert not at.exception
         assert not at.session_state['connection']['authorized']
@@ -270,7 +288,9 @@ def test_pinned_assistant_and_connection_edits_keep_widgets_and_evidence():
         at.run(timeout=30)
         step.reset_mock()
         next(x for x in at.button if x.key=='research_settings').click().run(timeout=30)
+        show_step(at,2)
         at.text_input(key='model_secret_editor').set_value('unit-secret').run(timeout=30)
+        show_step(at,1)
         at.selectbox(key='provider_editor').set_value('DeepSeek').run(timeout=30)
         assert not at.exception
         assert not at.session_state['projects'][pid]['consent']

@@ -49,6 +49,59 @@ def test_no_key_home_has_no_fake_automatic_model():
     assert not at.exception
 
 
+def test_new_visitor_sees_platform_status_and_optional_personal_connection():
+    with patch('hosted.hosted_status',return_value={'available':False,'reason':'维护者尚未配置'}),patch('providers.post_json',side_effect=AssertionError('no external calls')) as request:
+        at=AppTest.from_file('app.py').run()
+        assert at.radio(key='research_route').value=='平台限额体验'
+        options=next(e for e in at.expander if e.label=='研究选项')
+        assert not any(r.key=='research_route' for r in options.radio)
+        assert any('普通用户无需申请 API Key' in i.value for i in at.info)
+        assert at.button(key='home_start').disabled
+        assert at.button(key='home_connect').label=='连接个人 API（可选）'
+        assert not any(c.key=='home_hosted_consent' for c in at.checkbox)
+        at.button(key='home_connect').click().run()
+        assert at.session_state['research_route']=='个人模型'
+        assert at.session_state['active_dialog']=='connection'
+        assert not at.session_state['home_hosted_consent']
+        assert not at.session_state['projects'] and not at.exception
+        request.assert_not_called()
+
+
+def test_available_platform_needs_consent_but_never_personal_credentials():
+    status={'available':True,'provider':'已验证平台服务','model':'verified-model'}
+    with patch('hosted.hosted_status',return_value=status),patch('providers.post_json',side_effect=AssertionError('no external calls')) as request:
+        at=AppTest.from_file('app.py').run()
+        at.text_area(key='home_question').input('研究公开公司的经营情况').run()
+        assert at.radio(key='research_route').value=='平台限额体验'
+        assert at.session_state['credentials']=={'model':'','search':''}
+        assert at.button(key='home_start').disabled
+        at.checkbox(key='home_hosted_consent').check().run()
+        assert not at.button(key='home_start').disabled
+        at.radio(key='research_route').set_value('个人模型').run()
+        assert at.button(key='home_start').disabled
+        at.radio(key='research_route').set_value('平台限额体验').run()
+        assert not at.checkbox(key='home_hosted_consent').value
+        assert at.button(key='home_start').disabled
+        assert not at.session_state['projects'] and not at.exception
+        request.assert_not_called()
+
+
+def test_changed_platform_recipient_requires_new_home_consent():
+    status={'available':True,'provider':'已验证平台服务','model':'verified-model','endpoint':'https://first.example/v1','region':'region-a'}
+    with patch('hosted.hosted_status',return_value=status),patch('providers.post_json',side_effect=AssertionError('no external calls')) as request:
+        at=AppTest.from_file('app.py').run()
+        at.text_area(key='home_question').input('研究公开公司的经营情况').run()
+        at.checkbox(key='home_hosted_consent').check().run()
+        assert not at.button(key='home_start').disabled
+        status.update(endpoint='https://second.example/v1',region='region-b')
+        at.run()
+        assert not at.checkbox(key='home_hosted_consent').value
+        assert at.button(key='home_start').disabled
+        assert any('https://second.example/v1' in x.value and 'region-b' in x.value for x in at.caption)
+        assert not at.exception
+        request.assert_not_called()
+
+
 def test_same_inflight_submission_is_reused_but_different_scope_is_not():
     from ui import active_submission
     p={'question':'研究问题','route':'个人模型','depth':'标准研究','direction':'综合研究','run':{'status':'running'}}
@@ -85,7 +138,7 @@ def test_hosted_run_uses_guarded_services_without_personal_keys():
     from providers import ServiceError
     import pytest
     cfg={**DEFAULT_CONFIG,'provider':'DeepSeek','model':'verified-model','authorized':True,'online':True,'max_tokens':8000}
-    p=new_project('测试','主体','问题'); p.update(route='平台限额体验',hosted_consent=True,depth='快速分析')
+    p=new_project('测试','主体','问题'); p.update(route='平台限额体验',hosted_consent=True,hosted_consent_binding=ui._hosted_recipient(cfg),depth='快速分析')
     session={'credentials':{'model':'','search':''}}
     model=Mock(); model.max_tokens=8000
     with patch.object(ui.st,'session_state',session),patch('hosted.get_hosted_runtime',return_value=SimpleNamespace(config=cfg)),patch('hosted.guarded_model',return_value=model) as guarded,patch('hosted.guarded_search'):
