@@ -91,7 +91,7 @@ def test_bad_original_returns_to_planner_then_real_parser_reads_another_fixture(
     assert run['status']=='completed' and run['plan'][0]['status']=='completed'
     assert run['sources'][0]['url']==GOOD and run['sources'][0]['original_read']
     assert run['sources'][0]['text'].find('离线测试企业提供软件服务')>=0
-    assert len(run['sources'])==1 and run['metrics']['tool_calls']==5
+    assert len(run['sources'])==1 and run['metrics']['tool_calls']==3  # search + failed read + good read; controls are not tools.
     assert sum(run['attempts'].values())==1
     assert calls==([BAD,GOOD] if error else [GOOD])
     assert 'https://example.com/offline-insecure-source' not in calls
@@ -173,8 +173,12 @@ def test_recoverable_read_still_consumes_budget_and_never_promotes_search_snippe
     select_read(run); step_run(run,Mock(),reader=reader)
     assert run['status']=='running' and run['metrics']['tool_calls']==1
     assert 'PRIVATE-UPSTREAM-BODY' not in repr(run)
-    model=Mock(); step_run(run,model,reader=reader)
-    model.decide.assert_not_called()
-    assert run['status']=='budget_exhausted'
+    model=Mock(); model.decide.return_value={'action':'report','arguments':{
+        'answer':'明确离线替身：资料不足，不能判断实际表现。','claims':[],
+        'gaps':['未取得可读原文，无法核验财务字段。']}}
+    step_run(run,model,reader=reader); step_run(run,model,reader=reader)
+    model.decide.assert_called_once()
+    assert run['status']=='partial' and not run['report_supported']
+    assert run['metrics']['tool_calls']==1 and reader.read.call_count==1
     assert not run['sources'] and not run['facts']
-    assert '未取得足够依据' in run['report']
+    assert '现有证据不足' in run['report']

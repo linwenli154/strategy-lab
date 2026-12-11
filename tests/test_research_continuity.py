@@ -47,6 +47,28 @@ def public_project():
     return p
 
 
+def test_internal_partial_error_report_is_never_delivered_or_exported():
+    p=new_workspace_project('ai','分析完整公司名的真实经营问题')
+    p['run']=create_run(p['company'],p['identity'],p['question'],config())
+    from engine import stop_partial
+    stop_partial(p['run'],'budget_exhausted','离线注入：任务编号无效或重复。')
+    assert p['run']['report']  # Historical engine diagnostics remain inspectable.
+    assert current_or_retained_report(p) is None
+    with pytest.raises(ValueError,match='尚无研究报告'):
+        workspace_report(p)
+
+
+def test_partial_error_preserves_successful_prior_report_with_its_provenance():
+    p=public_project(); original=deepcopy(p['run'])
+    with patch('auto_service.get_service_runtime',return_value=runtime()):
+        assert start_research(p,'失败的离线追问')
+    from engine import stop_partial
+    stop_partial(p['run'],'budget_exhausted','离线注入内部错误')
+    selected=current_or_retained_report(p)
+    assert selected['retained'] and selected['run']['id']==original['id']
+    assert '离线注入内部错误' not in workspace_report(p)['markdown']
+
+
 def test_public_report_and_evidence_survive_repeated_failed_followups_and_model_change():
     p=public_project(); original=deepcopy(p['run'])
     model=Mock(); model.decide.side_effect=ServiceError('离线注入429',code='rate_limited',http_status=429)
