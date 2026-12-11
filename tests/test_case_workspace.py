@@ -68,6 +68,45 @@ def packet(messages):
     return json.loads(content.split('\n', 1)[1].split('\n当前已计算情景（假设）：\n', 1)[0])
 
 
+def test_case_prompt_keeps_entity_accounting_and_chronological_boundaries(case):
+    """Offline prompt/data regression; this does not certify model semantics."""
+    from research_workspace import _case_messages
+    p = project(case)
+    p.update(run={}, submitted_question='比较三年利润率并说明原因')
+    messages = _case_messages(p)
+    data = packet(messages)
+    assert data['entity'] == case['entity']
+    assert data['scope'] == case['scope']
+    series = data['chronological_metrics']['net_profit_margin']
+    assert [(r['period'], r['value']) for r in series] == [
+        ('2023', '1.0681'), ('2024', '1.3929'), ('2025', '1.1466')]
+    assert all(r['id'] in p['run']['case_allowed_refs'] for r in series)
+    system = messages[0]['content']
+    for boundary in ('集团合并数字不能归属于任何上市子公司', '不得省略中间年',
+                     '不等于分红', '不能单凭它断言盈利质量高', '待核验假设',
+                     '当前已计算情景H_', '不能自行拼接、缩写或改写编号'):
+        assert boundary in system
+    assert '长虹' not in system and '1.0681' not in system
+
+
+def test_chronological_series_uses_updated_values_not_archived_conclusion(case):
+    """Explicit fictional input, held in memory; no AI request or archive write."""
+    from company_case import build_ai_context
+    from decimal import Decimal
+    modified = deepcopy(case)
+    target = next(f for f in modified['facts'] if f['id'] == 'F_net_profit_2025')
+    target['value'] = str(Decimal(target['value']) * 2)
+    data = json.loads(build_ai_context(modified, max_chars=12000))
+    rows = data['chronological_metrics']['net_profit_margin']
+    assert [r['period'] for r in rows] == ['2023', '2024', '2025']
+    assert rows[-1]['value'] == '2.2932'
+    calculations = {r['id']: r for r in data['calculations']}
+    facts = {f['id'] for f in data['facts']}
+    for row in rows:
+        assert calculations[row['id']]['value'] == row['value']
+        assert set(calculations[row['id']]['input_ids']) <= facts
+
+
 def app():
     at = AppTest.from_file('app.py').run(timeout=30)
     assert not at.exception
@@ -189,17 +228,122 @@ def test_case_start_and_followup_use_local_service_without_public_tools(case, ru
 @pytest.mark.parametrize('bad_answer', ['这是没有任何引用的离线测试回答。',
                                       '已存在引用[F_revenue_2025]也不能掩盖伪造引用[F_not_in_archive]。'])
 def test_invalid_case_answer_is_failed_and_never_saved_as_report(case, runtime, bad_answer):
-    p = project(case); model = fixture_model(bad_answer); search = no_search()
+    p = project(case); model = fixture_model(bad_answer, bad_answer); search = no_search()
     with patch('auto_service.get_service_runtime', return_value=runtime), \
          patch('auto_service.make_research_services', return_value=(model, search)):
         assert start_research(p, '离线故障注入：检查无效引用')
         advance_research(p, 'offline-invalid-citation')
+        advance_research(p, 'offline-invalid-citation')
     assert p['run']['status'] == 'failed' and p['run']['error_code'] == 'case_citation_invalid'
     assert not p['run'].get('report')
     assert not any(m['role'] == 'assistant' for m in p['chat'])
-    assert p['run']['metrics']['model_calls'] == 1
+    assert p['run']['metrics']['model_calls'] == model.chat.call_count == 2
+    assert len(p['run']['case_citation_checks']) == 2
+    assert p['run']['case_citation_check']['valid'] is False
+    assert bad_answer not in json.dumps(p['run']['case_citation_checks'],ensure_ascii=False)
     assert p['research_case']['facts'] == case['facts']
     search.search.assert_not_called()
+
+
+def test_case_citation_correction_accepts_existing_hypothesis_and_counts_both_responses(case, runtime):
+    p=project(case)
+    rejected='【明确离线故障注入】情景结果[H_invented]。'
+    accepted='【明确离线修正替身】本情景是假设[H_profit_uplift_2025]。'
+    model=fixture_model(rejected,accepted)
+    with patch('auto_service.get_service_runtime',return_value=runtime), \
+         patch('auto_service.make_research_services',return_value=(model,no_search())) as factory:
+        assert start_research(p,'假设2025年净利率提高1个百分点')
+        advance_research(p,'offline-repair')
+        advance_research(p,'offline-repair')
+    run=p['run']
+    assert run['status']=='completed' and accepted in run['report']
+    assert run['metrics']['model_calls']==run['metrics']['model_responses']==2
+    assert model.chat.call_count==2 and factory.call_count==1
+    assert run['case_citation_repair_requested']
+    assert [r['valid'] for r in run['case_citation_checks']]==[False,True]
+    assert run['case_citation_checks'][0]['invalid_ref_count']==1
+    assert 'H_invented' not in json.dumps(run['case_citation_checks'])
+    sent=model.chat.call_args.args[0]
+    assert sent[-2]['role']=='assistant' and rejected in sent[-2]['content']
+    assert 'H_profit_uplift_2025' in sent[-1]['content']
+    assert packet(sent)['version']==case['version']
+    assert len(json.dumps(sent,ensure_ascii=False).encode())<=48000
+    assert not any(rejected in m['content'] for m in p['chat'])
+
+
+@pytest.mark.parametrize('code',['authentication_failed','rate_limited','showcase_budget_exhausted','empty_response'])
+def test_non_citation_service_failure_never_requests_correction(case,runtime,code):
+    from providers import ServiceError
+    p=project(case); model=fixture_model()
+    model.chat.side_effect=ServiceError('明确离线服务故障',code=code)
+    with patch('auto_service.get_service_runtime',return_value=runtime), \
+         patch('auto_service.make_research_services',return_value=(model,no_search())):
+        assert start_research(p,'离线非引用故障')
+        advance_research(p,'offline-no-repair')
+    assert model.chat.call_count==1 and p['run']['error_code']==code
+    assert not p['run'].get('case_citation_repair_requested')
+
+
+def test_citation_correction_keeps_transport_budget_rejection_and_exact_count(case,runtime):
+    from providers import ServiceError
+    p=project(case); model=fixture_model('明确离线无引用答复')
+    response=next(model.chat.side_effect)
+    model.chat.side_effect=[response,ServiceError('明确离线预算耗尽',code='showcase_budget_exhausted',
+        diagnostics={'routing':{'attempts':[],'switches':0}})]
+    with patch('auto_service.get_service_runtime',return_value=runtime), \
+         patch('auto_service.make_research_services',return_value=(model,no_search())):
+        assert start_research(p,'离线预算保护')
+        advance_research(p,'offline-budget')
+    assert model.chat.call_count==2
+    assert p['run']['metrics']['model_calls']==1  # Second call was blocked before transmission.
+    assert p['run']['error_code']=='showcase_budget_exhausted'
+    assert not p['run']['report'] and not any(m['role']=='assistant' for m in p['chat'])
+
+
+@pytest.mark.parametrize('boundary',['cancel','deadline','count','disabled','consent','stop'])
+def test_citation_correction_respects_stop_deadline_count_service_and_consent(case,runtime,boundary):
+    from threading import Event
+    from research_tasks import _REQUEST_CONTROL
+    from research_workspace import stop_research
+    p=project(case); event=Event(); clock=[0.0]
+    if boundary=='consent':
+        row=deepcopy(case['facts'][0]);row['quote']+='（明确离线测试更新）'
+        p['research_case']=apply_update(case,{'facts':[row]})
+    model=fixture_model()
+    def first(messages):
+        if boundary=='cancel': event.set()
+        if boundary=='deadline': clock[0]=10.0
+        if boundary=='consent': p['material_consent']=False
+        if boundary=='stop': stop_research(p)
+        return {'content':'明确离线无引用答复','actual_model':'test/offline-model','usage':{'total_tokens':1}}
+    model.chat.side_effect=first
+    unavailable=SimpleNamespace(available=False,config=runtime.config)
+    runtimes=[runtime,runtime,unavailable] if boundary=='disabled' else None
+    token=_REQUEST_CONTROL.set((event,10.0,lambda:clock[0]))
+    try:
+        with patch('auto_service.get_service_runtime',side_effect=runtimes,return_value=runtime), \
+             patch('auto_service.make_research_services',return_value=(model,no_search())):
+            assert start_research(p,'离线修正边界测试',consent=True)
+            if boundary=='count':p['run']['config']['max_model_calls']=1
+            advance_research(p,'offline-boundary')
+        assert model.chat.call_count==1
+        assert not p['run']['report'] and not any(m['role']=='assistant' for m in p['chat'])
+        assert p['run']['metrics']['model_calls']==1
+        assert p['run']['status']=='paused' if boundary=='consent' else p['run']['status']!='completed'
+    finally:
+        _REQUEST_CONTROL.reset(token)
+
+
+def test_citation_correction_refuses_oversized_input_without_sending_or_storing_rejected_body(case,runtime):
+    p=project(case); rejected='明确离线超长无引用答复。'*6000
+    model=fixture_model(rejected)
+    with patch('auto_service.get_service_runtime',return_value=runtime), \
+         patch('auto_service.make_research_services',return_value=(model,no_search())):
+        assert start_research(p,'离线修正长度上限')
+        advance_research(p,'offline-input-limit')
+    assert model.chat.call_count==1 and p['run']['error_code']=='input_limit'
+    assert p['run']['case_citation_check']['valid'] is False
+    assert not p['run']['report'] and rejected not in json.dumps(p,ensure_ascii=False)
 
 
 def test_user_updated_case_requires_new_consent_and_sends_new_version_values(case, runtime):

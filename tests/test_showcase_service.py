@@ -224,16 +224,18 @@ def test_real_adapter_returns_parsed_test_report_and_records_actual_response(mon
     send = Mock(return_value=response()); monkeypatch.setattr(service, 'post_json', send)
     result = model.chat([{'role': 'user', 'content': '测试数据分析'}])
     assert result['content'].startswith('测试报告')
-    assert result['actual_model'] == service.MODELS[0][0]
+    assert result['actual_model'] == 'openai/gpt-4.1-mini'
     assert result['routing']['switches'] == 0
     assert ledger().snapshot()['reserved_usd'] == .05
     sent = send.call_args.args[1]
     assert sent['response_format'] == report_response_format()
-    assert sent['provider']['only'] == ['alibaba']
+    assert sent['model'] == 'openai/gpt-4.1-mini'
+    assert sent['provider']['only'] == ['openai']
+    assert sent['provider']['max_price'] == {'prompt': .40, 'completion': 1.60, 'request': 0, 'image': 0}
     assert sent['provider']['data_collection'] == 'deny'
     assert sent['provider']['require_parameters'] is True
     assert sent['provider']['allow_fallbacks'] is False
-    assert sent['reasoning'] == {'enabled': False, 'exclude': True}
+    assert 'reasoning' not in sent
     assert sent['max_tokens'] == 2000 and sent['plugins'] == []
 
 
@@ -245,11 +247,17 @@ def test_one_fallback_keeps_context_and_reserves_both_physical_requests(monkeypa
     result = model.chat([{'role': 'system', 'content': 'keep'}, {'role': 'user', 'content': 'same evidence'}])
     assert result['routing']['switches'] == 1
     assert len(result['routing']['attempts']) == 2
+    assert result['actual_model'] == 'qwen/qwen3.5-flash-02-23'
     assert ledger().snapshot()['requests'] == 2
+    assert ledger().snapshot()['reserved_usd'] == .10
     first, second = [call.args[1] for call in send.call_args_list]
     assert first['messages'] == second['messages']
     assert first['response_format'] == second['response_format']
-    assert second['provider']['only'] == ['openai'] and 'reasoning' not in second
+    assert first['model'] == 'openai/gpt-4.1-mini' and 'reasoning' not in first
+    assert second['model'] == 'qwen/qwen3.5-flash-02-23'
+    assert second['provider']['only'] == ['alibaba']
+    assert second['provider']['max_price'] == {'prompt': .065, 'completion': .26, 'request': 0, 'image': 0}
+    assert second['reasoning'] == {'enabled': False, 'exclude': True}
     assert all(call.args[3] <= 25 for call in send.call_args_list)
 
 
@@ -487,7 +495,7 @@ def test_confirmed_platform_only_accepts_existing_key_without_byok_budget_inclus
     assert ledger().snapshot()['reserved_usd'] == .05
     assert not ledger().snapshot()['blocked']
     sent = send.call_args.args[1]
-    assert sent['provider']['only'] == ['alibaba']
+    assert sent['provider']['only'] == ['openai']
     assert sent['provider']['allow_fallbacks'] is False
     assert sent['provider']['data_collection'] == 'deny'
     assert sent['max_tokens'] == 2000 and sent['plugins'] == []
@@ -577,3 +585,32 @@ def test_platform_only_still_rejects_cost_above_reservation(monkeypatch):
     with pytest.raises(ServiceError) as error: model.chat([{'role': 'user', 'content': 'test'}])
     assert error.value.code == 'showcase_cost_anomaly'
     assert ledger().snapshot()['blocked']
+
+
+def test_qwen_reasoning_is_model_specific_when_only_backup_is_available(monkeypatch):
+    model, _, _, _ = adapter(monkeypatch)
+    data = catalog(); data['data'] = [row for row in data['data'] if row['id'].startswith('qwen/')]
+    monkeypatch.setattr(service, '_get_json', lambda url, timeout, key='':
+                        key_info() if url == service.KEY_URL else data)
+    send = Mock(return_value=response('qwen/qwen3.5-flash-02-23'))
+    monkeypatch.setattr(service, 'post_json', send)
+    result = model.chat([{'role': 'user', 'content': 'test'}])
+    sent = send.call_args.args[1]
+    assert sent['model'] == 'qwen/qwen3.5-flash-02-23'
+    assert sent['reasoning'] == {'enabled': False, 'exclude': True}
+    assert result['actual_model'] == sent['model']
+    assert send.call_count == 1 and ledger().snapshot()['reserved_usd'] == .05
+
+
+def test_new_primary_does_not_reset_previous_qwen_reservation(monkeypatch):
+    model, _, _, _ = adapter(monkeypatch)
+    previous = ledger()
+    token = previous.reserve('old-visitor', 'old-run', 'qwen/qwen3.5-flash-02-23')
+    previous.release(token)
+    monkeypatch.setattr(service, 'post_json', Mock(return_value=response('openai/gpt-4.1-mini')))
+    result = model.chat([{'role': 'user', 'content': 'test'}])
+    assert result['actual_model'] == 'openai/gpt-4.1-mini'
+    assert ledger().snapshot()['requests'] == 2 and ledger().snapshot()['reserved_usd'] == .10
+    with sqlite3.connect(ledger().path) as db:
+        assert db.execute('SELECT model FROM reservations ORDER BY seq').fetchall() == [
+            ('qwen/qwen3.5-flash-02-23',), ('openai/gpt-4.1-mini',)]
