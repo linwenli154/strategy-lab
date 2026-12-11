@@ -22,10 +22,13 @@ from datetime import datetime, timezone
 class ServiceError(ValueError):
     """Safe user-facing error; upstream response bodies must never be shown."""
 
-    def __init__(self, message, *, code="service_error", http_status=None):
+    def __init__(self, message, *, code="service_error", http_status=None, diagnostics=None):
         super().__init__(message)
         self.code = code
         self.http_status = http_status
+        # A response can be real even when its action is truncated or invalid.
+        # Keep only safe identifiers and numeric usage, never response content.
+        self.diagnostics = _safe_diagnostics(diagnostics)
 
 
 ENDPOINTS = {
@@ -107,6 +110,47 @@ def now():
 def _safe_usage_number(value):
     # Avoid bools, NaN, infinity, negatives and overflowing huge JSON integers.
     return type(value) in (int, float) and 0 <= value <= 10**18 and math.isfinite(value)
+
+
+def _safe_diagnostics(value, secret=""):
+    value = value if isinstance(value, dict) else {}
+    result = {"actual_model": None, "request_id": None, "usage": {}}
+    for field in ("actual_model", "request_id"):
+        item = value.get(field)
+        if (isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,250}", item)
+                and not (secret and secret in item)):
+            result[field] = item
+    usage = value.get("usage")
+    if isinstance(usage, dict):
+        result["usage"] = {k: v for k, v in usage.items() if k in {
+            "prompt_tokens", "completion_tokens", "total_tokens", "cost"} and _safe_usage_number(v)}
+    return result
+
+
+def response_diagnostics(data, secret=""):
+    """Safe metadata from a real response, including unsuccessful completions."""
+    data = data if isinstance(data, dict) else {}
+    return _safe_diagnostics({"actual_model": data.get("model"),
+                              "request_id": data.get("id"), "usage": data.get("usage")}, secret)
+
+
+RESEARCH_ACTION_NAMES = ("plan", "clarify", "search", "read", "extract", "calculate",
+                         "simulate", "compare", "complete_task", "replan", "report")
+
+
+def research_response_format():
+    """Strict envelope; arguments retain the engine's full per-tool validation.
+
+    Tool arguments are variable objects. Encoding them in a JSON string avoids
+    open-ended schemas that strict structured-output providers cannot support.
+    This function returns a fresh object so callers cannot mutate the policy.
+    """
+    return {"type": "json_schema", "json_schema": {
+        "name": "research_action", "strict": True,
+        "schema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": list(RESEARCH_ACTION_NAMES)},
+            "arguments_json": {"type": "string", "description": "完整、有效的 JSON 对象字符串，包含此动作所需的参数。"}},
+            "required": ["action", "arguments_json"], "additionalProperties": False}}}
 
 
 def public_url(url, *, resolve=True):
@@ -225,23 +269,33 @@ def post_json(url, payload, key, timeout):
 
 def parse_action(content):
     if not isinstance(content, str):
-        raise ServiceError("模型未返回结构化动作。")
+        raise ServiceError("模型未返回结构化动作。", code="action_invalid")
     text = content.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I)
     try:
         item = json.loads(text)
     except (ValueError, TypeError):
-        raise ServiceError("模型未返回可校验的结构化动作；可改用普通问答，当前研究未被示例替代。") from None
+        raise ServiceError("模型未返回可校验的结构化动作；可改用普通问答，当前研究未被示例替代。",
+                           code="action_invalid") from None
+    if isinstance(item, dict) and "arguments_json" in item:
+        if set(item) != {"action", "arguments_json"} or not isinstance(item["arguments_json"], str):
+            raise ServiceError("动作格式不合法，未执行任何模型指令。", code="action_invalid")
+        try:
+            arguments = json.loads(item["arguments_json"])
+        except (ValueError, TypeError):
+            raise ServiceError("模型工具参数不是有效 JSON，未执行。", code="action_invalid") from None
+        item = {"action": item.get("action"), "arguments": arguments}
     if not isinstance(item, dict) or not isinstance(item.get("action"), str) or not isinstance(item.get("arguments", {}), dict):
-        raise ServiceError("动作格式不合法，未执行任何模型指令。")
+        raise ServiceError("动作格式不合法，未执行任何模型指令。", code="action_invalid")
     return {"action": item["action"], "arguments": item.get("arguments", {})}
 
 
 class ModelAdapter:
     """Actual model ID and endpoint are used for every request, including connection tests."""
     def __init__(self, provider, model, key, endpoint="", native_tools=True, timeout=45,
-                 max_tokens=5000, transport=None, region="", reasoning_effort="low"):
+                 max_tokens=5000, transport=None, region="", reasoning_effort="low",
+                 structured_research=False):
         if not isinstance(key, str) or not key.strip() or not isinstance(model, str) or not model.strip():
             raise ServiceError("缺少模型 ID 或 API 密钥。")
         self.provider, self.model, self.key = provider, model.strip(), key.strip()
@@ -254,10 +308,14 @@ class ModelAdapter:
         self.reasoning_effort = reasoning_effort
         self.transport = transport or post_json
         self.last_actual_model = None
+        self.last_diagnostics = _safe_diagnostics(None)
+        self.structured_research = bool(structured_research)
 
-    def _call(self, messages, tools=None, max_tokens=None):
+    def _call(self, messages, tools=None, max_tokens=None, response_format=None):
         payload = {"model": self.model, "messages": messages,
                    "max_tokens": max_tokens or self.max_tokens, "stream": False}
+        if response_format is not None:
+            payload["response_format"] = response_format
         if tools:
             payload.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
         # Stateless turns carry an evidence snapshot, not internal model reasoning.
@@ -276,33 +334,42 @@ class ModelAdapter:
             # model. decide() still rejects multiple proposed actions.
             payload.pop("parallel_tool_calls", None)
         self.last_actual_model = None
+        self.last_diagnostics = _safe_diagnostics(None)
         data = self.transport(self.endpoint, payload, self.key, self.timeout)
+        self.last_diagnostics = response_diagnostics(data, self.key)
+        self.last_actual_model = self.last_diagnostics["actual_model"]
         try:
             message = data["choices"][0]["message"]
             finish = data["choices"][0].get("finish_reason")
             if not isinstance(message, dict):
                 raise TypeError()
         except (KeyError, IndexError, TypeError):
-            raise ServiceError("模型返回为空或不符合兼容接口规范。") from None
+            raise ServiceError("模型返回为空或不符合兼容接口规范。",
+                               code="response_invalid", diagnostics=self.last_diagnostics) from None
         if finish == "length":
             raise ServiceError("模型输出达到长度限制，动作未执行。请缩小问题或提高输出上限；思考模型的思考也占用额度。",
-                               code="output_truncated")
+                               code="output_truncated", diagnostics=self.last_diagnostics)
         if finish == "content_filter" or message.get("refusal"):
-            raise ServiceError("服务商未提供可用回答，当前请求被限制；请调整问题后再试。", code="response_rejected")
-        actual_model = data.get("model")
-        if isinstance(actual_model, str) and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,250}", actual_model) and self.key not in actual_model:
-            self.last_actual_model = actual_model
-        usage = data.get("usage") or {}
-        safe_usage = {k: v for k, v in usage.items() if k in {
-            "prompt_tokens", "completion_tokens", "total_tokens", "cost"} and _safe_usage_number(v)} if isinstance(usage, dict) else {}
-        return message, safe_usage
+            raise ServiceError("服务商未提供可用回答，当前请求被限制；请调整问题后再试。",
+                               code="response_rejected", diagnostics=self.last_diagnostics)
+        return message, dict(self.last_diagnostics["usage"])
 
     def decide(self, messages, tools):
-        message, usage = self._call(messages, tools if self.native_tools else None)
+        response_format = None
+        if self.structured_research:
+            response_format = research_response_format()
+            messages = [*messages, {"role": "system", "content":
+                '本轮仅输出一个短小的登记动作，不输出思考或解释。严格使用响应结构：'
+                '{"action":"动作名","arguments_json":"完整JSON对象字符串"}。'
+                'arguments_json 解码后的对象就是先前说明中的 arguments；保持原有参数、证据及预算要求。'
+                '计划只安排完成当前问题必需的少量任务，描述简短；报告只写证据支持的必要结论。'}]
+        message, usage = self._call(messages, tools if self.native_tools else None,
+                                    response_format=response_format)
         calls = message.get("tool_calls") or []
         if calls:
             if not isinstance(calls, list) or len(calls) != 1:
-                raise ServiceError("模型一次提出多个动作；为控制费用和依赖，本轮未执行。")
+                raise ServiceError("模型一次提出多个动作；为控制费用和依赖，本轮未执行。",
+                                   code="action_invalid", diagnostics=self.last_diagnostics)
             try:
                 fn = calls[0]["function"]
                 arguments = json.loads(fn["arguments"])
@@ -312,20 +379,28 @@ class ModelAdapter:
                     raise ValueError()
                 action = {"action": fn["name"], "arguments": arguments}
             except (KeyError, ValueError, TypeError):
-                raise ServiceError("模型工具参数无效，未执行。") from None
+                raise ServiceError("模型工具参数无效，未执行。", code="action_invalid",
+                                   diagnostics=self.last_diagnostics) from None
         else:
-            action = parse_action(message.get("content"))
+            try:
+                action = parse_action(message.get("content"))
+            except ServiceError as exc:
+                raise ServiceError(str(exc), code=exc.code, http_status=exc.http_status,
+                                   diagnostics=self.last_diagnostics) from None
         action.update(usage=usage, provider=self.provider, model=self.model,
-                      actual_model=self.last_actual_model, tool_mode="native" if calls else "structured")
+                      actual_model=self.last_actual_model, request_id=self.last_diagnostics["request_id"],
+                      tool_mode="native" if calls else "structured")
         return action
 
     def chat(self, messages):
         message, usage = self._call(messages)
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
-            raise ServiceError("模型没有返回有效回答。")
+            raise ServiceError("模型没有返回有效回答。", code="empty_response",
+                               diagnostics=self.last_diagnostics)
         return {"content": content, "usage": usage, "provider": self.provider,
-                "model": self.model, "actual_model": self.last_actual_model, "time": now(), "online": False}
+                "model": self.model, "actual_model": self.last_actual_model,
+                "request_id": self.last_diagnostics["request_id"], "time": now(), "online": False}
 
     complete = chat
 
@@ -334,9 +409,11 @@ class ModelAdapter:
         message, usage = self._call([{"role": "user", "content": "仅回复 OK。"}], max_tokens=limit)
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
-            raise ServiceError("模型未返回有效回答，连接尚未验证；请检查模型权限或输出额度。", code="empty_response")
+            raise ServiceError("模型未返回有效回答，连接尚未验证；请检查模型权限或输出额度。",
+                               code="empty_response", diagnostics=self.last_diagnostics)
         return {"status": "已验证", "provider": self.provider, "model": self.model,
                 "actual_model": self.last_actual_model,
+                "request_id": self.last_diagnostics["request_id"],
                 "endpoint": self.endpoint, "time": now(), "usage": usage,
                 "note": "只验证本次连接；不代表所有工具能力均可用。"}
 

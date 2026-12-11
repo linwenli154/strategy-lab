@@ -71,6 +71,47 @@ def log(run,action,result='',**extra):
     run['log'].append({'time':now(),'action':action,'result':redact(str(result))[:1200], 'provider':run['config']['provider'],'model':run['config']['model'],'elapsed_seconds':run['elapsed'],**extra})
 
 
+def record_model_response(run, result):
+    """Keep response provenance even when an upstream answer cannot be executed.
+
+    A request attempt, a received response, and an executed action are distinct.
+    Missing cost remains unknown; the accumulated cost includes reported values only.
+    """
+    import math
+    from reporting import redact
+    if not isinstance(result, dict): return
+    actual=redact(str(result.get('actual_model') or ''))[:200]
+    request_id=redact(str(result.get('request_id') or ''))[:200]
+    usage=result.get('usage')
+    safe_usage={}
+    if isinstance(usage, dict):
+        for key in ('prompt_tokens','completion_tokens','total_tokens','cost'):
+            value=usage.get(key)
+            if type(value) in (int,float) and 0<=value<=10**18 and math.isfinite(value):
+                safe_usage[key]=value
+    if not actual and not request_id and not safe_usage: return
+    metrics=run['metrics']
+    metrics['model_responses']=metrics.get('model_responses',0)+1
+    metrics['tokens']+=safe_usage.get('total_tokens',0)
+    if 'cost' in safe_usage:
+        metrics['actual_reported_usd']+=safe_usage['cost']
+        metrics['cost_reported_responses']=metrics.get('cost_reported_responses',0)+1
+    else:
+        metrics['cost_unknown_responses']=metrics.get('cost_unknown_responses',0)+1
+    if actual:
+        run.setdefault('actual_models',[])
+        if actual not in run['actual_models']: run['actual_models'].append(actual)
+    run['last_model_response']={'actual_model':actual,'request_id':request_id,'usage':safe_usage}
+
+
+def record_service_error(run, error):
+    record_model_response(run,getattr(error,'diagnostics',{}))
+    code=getattr(error,'code','')
+    if isinstance(code,str) and re.fullmatch(r'[a-z_]{1,60}',code): run['error_code']=code
+    status=getattr(error,'http_status',None)
+    if type(status) is int and 100<=status<=599: run['error_http_status']=status
+
+
 def stop_partial(run,status,reason):
     run['status']=status; run['gaps']=list(dict.fromkeys(run['gaps']+[reason])); run['completed_at']=now()
     run['report']='## 当前结论与缺口\n尚未取得足够依据完成本次研究。\n\n'+ '\n'.join('- '+g for g in run['gaps'])+f"\n\n已保留 {len(run['sources'])} 份原文、{sum(f['status']=='verified' for f in run['facts'])} 条核验字段与 {len(run['calculations'])} 项计算。请在研究记录中复核。"
@@ -341,13 +382,13 @@ def step_run(run,model,search=None,reader=None,expected_revision=None):
             try:
                 result=model.decide(messages(run),TOOLS)
             except ServiceError as e:
+                record_service_error(run,e)
                 node='model:'+str(run.get('model_node',0))
                 run['attempts'][node]=run['attempts'].get(node,0)+1
                 run['status']='failed'; run['error']=str(e); run['ordinary_chat_available']=True; log(run,'模型失败',str(e)); return run
             if run['status']!='running': return run
             run['model_node']=run.get('model_node',0)+1
-            usage=result.get('usage',{}); run['metrics']['tokens']+=usage.get('total_tokens',0)
-            run['metrics']['actual_reported_usd']+=usage.get('cost',0) or 0
+            usage=result.get('usage',{}); record_model_response(run,result)
             if run['metrics']['actual_reported_usd']>run['config']['max_cost_usd']:
                 stop_partial(run,'budget_exhausted','服务返回费用已达到预算，停止后续请求。'); return run
             action=result.get('action'); args=result.get('arguments',{})
@@ -375,6 +416,7 @@ def step_run(run,model,search=None,reader=None,expected_revision=None):
                 task['output_refs']=list(dict.fromkeys(task['output_refs']+output_refs))
                 if args.get('complete_task'): _complete_task(task)
         except ServiceError as e:
+            record_service_error(run,e)
             run['attempts'][signature]=run['attempts'].get(signature,0)+1
             run['status']='failed'; run['error']=str(e); log(run,'工具连接失败',str(e),tool=action); return run
         except (ValueError,TypeError,KeyError) as e:

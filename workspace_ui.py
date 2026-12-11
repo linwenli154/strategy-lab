@@ -184,7 +184,12 @@ def result_view(p):
         st.warning('本次研究尚未生成报告。资料与问题已保留。')
     if p.get('workspace_error'): st.error(p['workspace_error'])
     if run.get('error'):
-        with st.expander('查看本次研究状态'): st.write(run['error'])
+        with st.expander('查看本次研究状态'):
+            st.write(run['error'])
+            if run.get('error_code'): st.caption('错误类型：'+run['error_code'])
+            if run.get('error_http_status'): st.caption('服务响应状态：'+str(run['error_http_status']))
+            request_id=(run.get('last_model_response') or {}).get('request_id')
+            if request_id: st.caption('服务请求编号：'+request_id)
     if not running and not run.get('report'):
         if st.button('重试研究',key='retry_'+p['id']):
             if start_research(p,p.get('submitted_question'),consent=p.get('material_consent',False)): st.rerun()
@@ -200,6 +205,8 @@ def result_view(p):
                 if url: st.link_button(source.get('title') or url,url)
         st.caption('实际响应模型：'+('、'.join(run.get('actual_models',[])) or '尚无模型响应'))
         st.caption('模型请求：'+str(run.get('metrics',{}).get('model_calls',0))+' 次')
+        if run.get('metrics',{}).get('model_responses'):
+            st.caption('已收到模型响应：'+str(run['metrics']['model_responses'])+' 次；响应成功不代表研究动作已完成。')
         if run.get('plan'): st.json(run['plan'])
         if run.get('calculations'): st.json(run['calculations'])
     if local and not p.get('material_consent'):

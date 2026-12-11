@@ -13,7 +13,8 @@ import math
 import threading
 import time
 
-from providers import ModelAdapter, ServiceError, TavilySearch, post_json
+from providers import (ModelAdapter, ServiceError, TavilySearch, post_json,
+                       research_response_format, response_diagnostics)
 
 NAMESPACE = 'STRATEGY_FREE_AI'
 ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
@@ -206,10 +207,19 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
             raise ServiceError('免费分析仅接受文本摘要。', code='input_invalid')
         safe = {'model': MODEL, 'messages': [dict(role=m.get('role', 'user'), content=m['content']) for m in messages],
                 'stream': False, 'max_tokens': min(_limit(payload, 'max_tokens', 3000, 3000), cfg['max_tokens']),
+                # Dynamic free routes can include mandatory-reasoning models.
+                # Request low effort instead of disabling it; exclude only
+                # prevents returning reasoning, it does not lower token use.
+                'reasoning': {'effort': 'low', 'exclude': True},
                 'provider': {'allow_fallbacks': False, 'require_parameters': True,
                              'data_collection': cfg['data_collection'],
                              'max_price': {'prompt': 0, 'completion': 0, 'request': 0, 'image': 0}},
                 'plugins': []}
+        if payload.get('response_format') is not None:
+            if purpose != 'public' or payload['response_format'] != research_response_format():
+                raise ServiceError('规划输出结构无效，未发送请求。', code='request_invalid')
+            # Reconstruct the fixed strict contract, never relay arbitrary schemas.
+            safe['response_format'] = research_response_format()
         _GUARD.reserve(visitor, request, 'model', cfg)
         try:
             result = post_json(ENDPOINT, safe, current._model_key, min(float(timeout), cfg['timeout']))
@@ -217,7 +227,8 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
             cost = usage.get('cost') if isinstance(usage, dict) else None
             if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost != 0):
                 _GUARD.circuit_break()
-                raise ServiceError('免费服务返回费用异常，已暂停后续请求，请联系管理员。', code='free_cost_anomaly')
+                raise ServiceError('免费服务返回费用异常，已暂停后续请求，请联系管理员。',
+                                   code='free_cost_anomaly', diagnostics=response_diagnostics(result, current._model_key))
             return result
         finally:
             _GUARD.release(visitor)
@@ -239,6 +250,7 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
 
     cfg = runtime.config
     model = ModelAdapter('OpenRouter', MODEL, runtime._model_key, endpoint=ENDPOINT,
-                         native_tools=False, timeout=cfg['timeout'], max_tokens=cfg['max_tokens'], transport=model_transport)
+                         native_tools=False, timeout=cfg['timeout'], max_tokens=cfg['max_tokens'],
+                         transport=model_transport, structured_research=purpose == 'public')
     search = TavilySearch(runtime._search_key, transport=search_transport) if purpose == 'public' else None
     return model, search

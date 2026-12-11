@@ -155,14 +155,11 @@ def advance_research(p, visitor_id):
             if not run.pop('local_call_pending',False): return
             run['metrics']['model_calls']+=1
             result=model.chat(_local_messages(p))
+            from engine import record_model_response
+            record_model_response(run,result)
             answer=str(result.get('content') or '').strip()
             if not answer: raise ServiceError('AI 未返回有效分析内容，请稍后重试。')
             run.update(report=answer,status='completed',stage='分析完成',completed_at=now())
-            actual=str(result.get('actual_model') or '')[:200]
-            run['actual_models']=[actual] if actual else []
-            usage=result.get('usage',{})
-            run['metrics']['tokens']=usage.get('total_tokens',0)
-            run['metrics']['actual_reported_usd']=usage.get('cost',0) or 0
         else:
             from engine import step_run
             from evidence import SourceReader
@@ -179,6 +176,8 @@ def advance_research(p, visitor_id):
     except Exception as error:
         # Never put raw upstream errors or secrets on the visitor page.
         from settings_ui import safe_error
+        from engine import record_service_error
+        record_service_error(run,error)
         run.update(status='failed',error=safe_error(error))
         p['workspace_error']='本次研究未完成。已有资料与输入已保留，可稍后重试。'
 
