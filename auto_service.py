@@ -17,7 +17,8 @@ import time
 from providers import (ModelAdapter, ServiceError, TavilySearch, post_json,
                        research_response_format, report_response_format, response_diagnostics)
 from free_model_router import (FreeModelRouter, fetch_catalog, can_switch,
-                               CATALOG_TIMEOUT, CALL_SECONDS)
+                               CATALOG_TIMEOUT, CATALOG_TTL, CALL_SECONDS, ATTEMPT_SECONDS)
+from research_tasks import publish_request_progress
 
 NAMESPACE = 'STRATEGY_FREE_AI'
 ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
@@ -234,6 +235,12 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
         if any(not isinstance(m, dict) or not isinstance(m.get('content'), str)
                or m.get('role') not in {'system', 'user', 'assistant'} for m in messages):
             raise ServiceError('免费分析仅接受文本摘要。', code='input_invalid')
+        # Some compatible models accept one initial system turn. These are all
+        # server-authored instructions; user/material messages keep their roles.
+        systems = [m['content'] for m in messages if m['role'] == 'system']
+        if len(systems) > 1:
+            messages = [{'role': 'system', 'content': '\n\n'.join(systems)}] + [
+                m for m in messages if m['role'] != 'system']
         safe = {'model': MODEL, 'messages': [dict(role=m.get('role', 'user'), content=m['content']) for m in messages],
                 'stream': False, 'max_tokens': min(_limit(payload, 'max_tokens', 3000, 3000), cfg['max_tokens']),
                 # Dynamic free routes can include mandatory-reasoning models.
@@ -254,9 +261,16 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
             _current(runtime)
             _remaining(deadline)
             _GUARD.reserve(visitor, request, 'catalog', cfg)
+            progress = None
             try:
                 seconds = min(CATALOG_TIMEOUT, _remaining(deadline))
-                return fetch_catalog(seconds)
+                progress = publish_request_progress('catalog', 'started')
+                result = fetch_catalog(seconds)
+                publish_request_progress('catalog', 'completed', token=progress)
+                return result
+            except Exception:
+                publish_request_progress('catalog', 'failed', token=progress)
+                raise
             finally:
                 _GUARD.release(visitor)
 
@@ -278,7 +292,10 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                 _remaining(deadline)
                 _GUARD.reserve(visitor, request, 'model', cfg)
                 try:
-                    seconds = min(cfg['timeout'], _remaining(deadline))
+                    # A slow model cannot consume the whole logical-call budget.
+                    # The transport closes its local connection on this deadline;
+                    # an already accepted upstream generation may still continue.
+                    seconds = min(ATTEMPT_SECONDS, cfg['timeout'], _remaining(deadline))
                     sent = deepcopy(safe)
                     sent['model'] = selected
                     if (sent.get('response_format') is not None
@@ -288,15 +305,16 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                         # mode when this verified free candidate lacks schemas;
                         # caller-supplied formats still fail validation above.
                         sent['response_format'] = {'type': 'json_object'}
-                    if _MODEL_ROUTER.supports_reasoning(selected) is False:
-                        # Do not require a reasoning knob the selected model
-                        # explicitly does not advertise. Validated JSON, token
-                        # ceiling, privacy and zero-price rules stay unchanged.
+                    reasoning = _MODEL_ROUTER.reasoning_config(selected)
+                    if reasoning is None:
                         sent.pop('reasoning', None)
+                    else:
+                        sent['reasoning'] = reasoning
                     attempt = {'requested_model': selected, 'outcome': 'response'}
                     # Append only after the actual dispatch boundary, never for
                     # catalog calls, guard rejections, or cancelled backups.
                     attempts.append(attempt)
+                    progress = publish_request_progress('model', 'started', requested_model=selected)
                     try:
                         result = post_json(ENDPOINT, sent, current._model_key, seconds)
                     except ServiceError as error:
@@ -306,8 +324,12 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                         for field in ('actual_model', 'request_id'):
                             if error.diagnostics.get(field):
                                 attempt[field] = error.diagnostics[field]
+                        publish_request_progress('model', 'failed', token=progress,
+                            actual_model=error.diagnostics.get('actual_model'), http_status=error.http_status)
                         raise
                     metadata = response_diagnostics(result, current._model_key)
+                    publish_request_progress('model', 'completed', token=progress,
+                                             actual_model=metadata.get('actual_model'))
                     for field in ('actual_model', 'request_id'):
                         if metadata.get(field):
                             attempt[field] = metadata[field]
@@ -337,7 +359,10 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                     _GUARD.release(visitor)
             except ServiceError as error:
                 if can_switch(error) and selected != MODEL:
-                    _MODEL_ROUTER.failed(selected)
+                    if error.code == 'model_unavailable':
+                        _MODEL_ROUTER.failed(selected, seconds=CATALOG_TTL)
+                    else:
+                        _MODEL_ROUTER.failed(selected)
                     if selected != candidates[-1]:
                         # The next iteration rechecks cancellation, elapsed
                         # time, current Secrets and the unchanged abuse guard.
@@ -364,8 +389,16 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                 'include_answer': False, 'include_raw_content': False, 'include_usage': True,
                 'auto_parameters': False}
         _GUARD.reserve(visitor, request, 'search', current.config)
+        progress = None
         try:
-            return post_json(url, safe, current._search_key, _remaining(deadline))
+            seconds = _remaining(deadline)
+            progress = publish_request_progress('search', 'started')
+            result = post_json(url, safe, current._search_key, seconds)
+            publish_request_progress('search', 'completed', token=progress)
+            return result
+        except Exception:
+            publish_request_progress('search', 'failed', token=progress)
+            raise
         finally:
             _GUARD.release(visitor)
 

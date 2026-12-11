@@ -22,6 +22,7 @@ CATALOG_FAILURE_TTL = 30.0
 MODEL_COOLDOWN = 60.0
 MAX_ATTEMPTS = 5
 CALL_SECONDS = 55.0
+ATTEMPT_SECONDS = 18.0
 
 
 class CatalogUnavailable(ValueError):
@@ -34,7 +35,7 @@ def fetch_catalog(timeout):
         body, _, final_url = safe_request(CATALOG_URL, timeout=min(timeout, CATALOG_TIMEOUT),
                                          max_bytes=3_000_000)
     except ServiceError as error:
-        if error.code in {'network_error', 'timeout', 'upstream_unavailable', 'rate_limited',
+        if error.code in {'network_error', 'timeout', 'request_deadline_exceeded', 'upstream_unavailable', 'rate_limited',
                           'platform_rate_limited'}:
             raise CatalogUnavailable('Public catalog temporarily unavailable') from None
         raise ServiceError('无法核验免费模型目录，未发送模型请求。', code='catalog_invalid') from None
@@ -69,6 +70,32 @@ class FreeModel:
     max_completion_tokens: int | None = None
     reasoning: bool = False
     structured_outputs: bool = False
+    reasoning_policy: str = 'low'
+
+
+def _reasoning_policy(row, parameters):
+    info = row.get('reasoning')
+    if 'reasoning' not in parameters:
+        if isinstance(info, dict) and info.get('mandatory') is True:
+            return None
+        return 'omit'
+    if not isinstance(info, dict):
+        return 'low'  # Older catalogs do not declare mandatory reasoning.
+    if info.get('mandatory') is False:
+        return 'disabled'
+    efforts = info.get('supported_efforts')
+    if 'supported_efforts' in info and efforts is None:
+        return 'minimal'  # Published null means all gateway effort values.
+    if isinstance(efforts, list):
+        if 'minimal' in efforts: return 'minimal'
+        if 'low' in efforts: return 'low'
+    if info.get('supports_max_tokens') is True:
+        return 'budget'
+    # Mandatory thinking with no published control exhausted the actual output
+    # budget in live tests. It cannot be treated as a bounded interactive route.
+    if info.get('mandatory') is True:
+        return None
+    return 'low'
 
 
 def eligible_models(data):
@@ -106,8 +133,11 @@ def eligible_models(data):
         maximum = top.get('max_completion_tokens') if isinstance(top, dict) else None
         if maximum is not None and (type(maximum) is not int or maximum <= 0):
             continue
+        policy = _reasoning_policy(row, parameters)
+        if policy is None:
+            continue
         models[name] = FreeModel(name, context, maximum, 'reasoning' in parameters,
-                                 'structured_outputs' in parameters)
+                                 'structured_outputs' in parameters, policy)
     return tuple(model for name, model in models.items() if name not in duplicated)
 
 
@@ -160,9 +190,9 @@ class FreeModelRouter:
             viable.sort(key=lambda m: (-self._last_success.get(m.id, -1), -m.context_length, m.id))
             return tuple(m.id for m in viable[:MAX_ATTEMPTS])
 
-    def failed(self, name):
+    def failed(self, name, *, seconds=MODEL_COOLDOWN):
         with self._lock:
-            self._cooldown[name] = self.clock() + MODEL_COOLDOWN
+            self._cooldown[name] = self.clock() + seconds
             self._last_success.pop(name, None)
 
     def supports_reasoning(self, name):
@@ -179,6 +209,17 @@ class FreeModelRouter:
                     return model.structured_outputs
         return None
 
+    def reasoning_config(self, name):
+        with self._lock:
+            for model in self._models or ():
+                if model.id != name: continue
+                policy = model.reasoning_policy
+                if policy == 'omit': return None
+                if policy == 'disabled': return {'enabled': False, 'exclude': True}
+                if policy == 'budget': return {'max_tokens': 256, 'exclude': True}
+                return {'effort': policy, 'exclude': True}
+        return {'effort': 'low', 'exclude': True}
+
     def succeeded(self, name):
         with self._lock:
             self._last_success[name] = self.clock()
@@ -193,5 +234,6 @@ def can_switch(error):
             'openrouter_free_tier_daily', 'openrouter_in_flight_budget',
             'openrouter_key_limit', 'openrouter_credits',
             'openrouter_account', 'account', 'account_quota'}
-    return ((error.code == 'model_unavailable' and error.http_status == 404)
+    return (error.code == 'request_deadline_exceeded'
+            or (error.code == 'model_unavailable' and error.http_status == 404)
             or (error.code == 'upstream_unavailable' and error.http_status in (502, 503)))

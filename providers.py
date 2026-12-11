@@ -11,10 +11,12 @@ https://docs.tavily.com/documentation/api-reference/endpoint/search
 from __future__ import annotations
 
 import ipaddress
+import http.client
 import json
 import math
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -288,24 +290,207 @@ def _service_http_error(status, body=b""):
     return ServiceError(message, code=code, http_status=status, diagnostics=diagnostics)
 
 
-def safe_request(url, data=None, headers=None, timeout=30, max_bytes=8_000_000):
-    public_url(url)
-    request = urllib.request.Request(url, data=data, headers=headers or {})
-    try:
-        with urllib.request.build_opener(SafeRedirect()).open(request, timeout=timeout) as response:
-            body = response.read(max_bytes + 1)
-            if len(body) > max_bytes:
-                raise ServiceError("返回内容过大，请选择更小的原文或缩小问题范围。")
-            return body, dict(response.headers), response.geturl()
-    except urllib.error.HTTPError as exc:
+class _RequestDeadline:
+    """One shutdown-only timer; no extra HTTP worker or unbounded retry queue.
+
+    DNS is synchronous and cannot be forcibly interrupted by this timer. Once it
+    returns, the deadline is checked before connecting or sending. Registered
+    sockets are shut down on expiry, including during TLS/headers/body reads.
+    Closing our connection does not assert upstream generation was cancelled.
+    """
+
+    def __init__(self, timeout):
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ServiceError('请求等待时间无效，未发送请求。', code='request_invalid')
+        self.deadline = time.monotonic() + timeout
+        self.expired = threading.Event()
+        self._lock = threading.Lock()
+        self._sockets = []
+        self._closed = False
+        self._timer = threading.Timer(timeout, self._expire)
+        self._timer.daemon = True
+        self._timer.name = 'strategy-http-deadline'
+        self._timer.start()
+
+    @staticmethod
+    def _shutdown(sock):
         try:
-            body = exc.read(65_536)
+            sock.shutdown(socket.SHUT_RDWR)
         except (OSError, ValueError):
-            body = b""
-        raise _service_http_error(exc.code, body) from None
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise ServiceError("连接超时或网络不可用；已有成果保留。超时请求可能已计费，请检查后再继续。",
-                           code="network_error") from None
+            pass
+        try:
+            sock.close()
+        except (OSError, ValueError):
+            pass
+
+    def _expire(self):
+        with self._lock:
+            if self._closed:
+                return
+            self.expired.set()
+            sockets = tuple(self._sockets)
+        for sock in sockets:
+            self._shutdown(sock)
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if self.expired.is_set() or remaining <= 0:
+            self.expired.set()
+            raise ServiceError('本次请求等待时间已用尽，本地连接已停止；上游是否完成仍未知。',
+                               code='request_deadline_exceeded')
+        return remaining
+
+    def register(self, sock):
+        with self._lock:
+            expired = self._closed or self.expired.is_set() or time.monotonic() >= self.deadline
+            if not expired:
+                self._sockets.append(sock)
+        if expired:
+            self._shutdown(sock)
+            self.remaining()
+            raise ServiceError('本次请求已结束，未继续发送。', code='request_deadline_exceeded')
+        sock.settimeout(self.remaining())
+
+    def read_timeout(self):
+        remaining = self.remaining()
+        with self._lock:
+            sockets = tuple(self._sockets)
+        for sock in sockets:
+            try:
+                sock.settimeout(remaining)
+            except (OSError, ValueError):
+                # Redirected or TLS-wrapped sockets may already be detached.
+                pass
+        return remaining
+
+    def connect_socket(self, address, timeout=None, source_address=None):
+        """Register the raw socket before connect; recheck after blocking DNS."""
+        self.remaining()
+        host, port = address
+        addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        self.remaining()
+        last_error = None
+        for family, kind, proto, _, sockaddr in addresses:
+            sock = None
+            try:
+                self.remaining()
+                sock = socket.socket(family, kind, proto)
+                self.register(sock)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                self.remaining()
+                return sock
+            except OSError as error:
+                last_error = error
+                if sock is not None:
+                    sock.close()
+                self.remaining()
+            except BaseException:
+                if sock is not None:
+                    sock.close()
+                raise
+        if last_error is not None:
+            raise last_error
+        raise OSError('No connection address')
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            sockets, self._sockets = tuple(self._sockets), []
+        self._timer.cancel()
+        # All work stays in the caller's existing HTTP thread. Shutdown also
+        # disposes sockets if TLS/open failed before a response context existed.
+        for sock in sockets:
+            self._shutdown(sock)
+        if self._timer is not threading.current_thread():
+            self._timer.join(timeout=0.1)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, *, budget, **kwargs):
+        self._budget = budget
+        super().__init__(host, **kwargs)
+        self._create_connection = budget.connect_socket
+
+    def connect(self):
+        self.timeout = self._budget.remaining()
+        # HTTPConnection handles proxy tunnels and TCP options. Its raw socket
+        # is registered by connect_socket before either connect or CONNECT.
+        http.client.HTTPConnection.connect(self)
+        self._budget.remaining()
+        hostname = self._tunnel_host or self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=hostname,
+                                              do_handshake_on_connect=False)
+        self._budget.register(self.sock)
+        self.sock.do_handshake()
+        self._budget.remaining()
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, budget):
+        super().__init__()
+        self._budget = budget
+
+    def https_open(self, request):
+        def connection(host, **kwargs):
+            kwargs['timeout'] = self._budget.remaining()
+            return _DeadlineHTTPSConnection(host, budget=self._budget, **kwargs)
+        return self.do_open(connection, request, context=self._context)
+
+
+def _read_bounded(response, budget, max_bytes, *, truncate=False):
+    chunks, total = [], 0
+    reader = getattr(response, 'read1', None) or response.read
+    while total <= max_bytes:
+        budget.read_timeout()
+        try:
+            part = reader(min(65_536, max_bytes + 1 - total))
+        except (OSError, ValueError, http.client.HTTPException):
+            budget.remaining()
+            raise
+        budget.remaining()
+        if not part:
+            break
+        chunks.append(part)
+        total += len(part)
+        if total > max_bytes:
+            if truncate:
+                return b''.join(chunks)[:max_bytes]
+            raise ServiceError('返回内容过大，请选择更小的原文或缩小问题范围。')
+    return b''.join(chunks)
+
+
+def safe_request(url, data=None, headers=None, timeout=30, max_bytes=8_000_000):
+    budget = _RequestDeadline(timeout)
+    try:
+        public_url(url)
+        budget.remaining()
+        request = urllib.request.Request(url, data=data, headers=headers or {})
+        try:
+            with urllib.request.build_opener(SafeRedirect(), _DeadlineHTTPSHandler(budget)).open(
+                    request, timeout=budget.remaining()) as response:
+                body = _read_bounded(response, budget, max_bytes)
+                return body, dict(response.headers), response.geturl()
+        except urllib.error.HTTPError as exc:
+            try:
+                body = _read_bounded(exc, budget, 65_536, truncate=True)
+            except (OSError, ValueError, http.client.HTTPException):
+                budget.remaining()
+                body = b''
+            finally:
+                exc.close()
+            budget.remaining()
+            raise _service_http_error(exc.code, body) from None
+    except ServiceError:
+        budget.remaining()
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+        budget.remaining()
+        raise ServiceError('连接超时或网络不可用；已有成果保留。请求可能已到达上游，请核对后继续。',
+                           code='network_error') from None
+    finally:
+        budget.close()
 
 
 def post_json(url, payload, key, timeout):

@@ -5,14 +5,106 @@ worker keeps its slot until it exits. Cancellation prevents new fallback request
 but cannot cancel an HTTP request already sent. No queue or guard reset.
 """
 from copy import deepcopy
+from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import math
+import re
 import threading
 import time
 from uuid import uuid4
 
 _REQUEST_CONTROL = ContextVar('research_request_control', default=None)
+_REQUEST_PROGRESS = ContextVar('research_request_progress', default=None)
+
+_STAGES = {
+    ('catalog','started'):'正在核验可用模型',
+    ('catalog','completed'):'可用模型核验完成',
+    ('catalog','failed'):'可用模型核验未完成',
+    ('model','started'):'正在等待模型响应',
+    ('model','completed'):'已收到模型响应',
+    ('model','failed'):'模型请求未完成',
+    ('search','started'):'正在联网检索',
+    ('search','completed'):'联网检索完成',
+    ('search','failed'):'联网检索未完成',
+}
+
+
+def _model_name(value):
+    if (isinstance(value,str) and len(value)<=200
+            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.:+@-]*',value)
+            and not re.search(r'(?i)(sk-|tvly-|api[_-]?key|password|secret)',value)):
+        return value
+    return None
+
+
+class _Progress:
+    """Only a bounded allowlist of request metadata may cross worker boundaries."""
+    def __init__(self, run):
+        metrics=run.get('metrics',{})
+        self.baseline={key:metrics.get(key,0) if type(metrics.get(key,0)) is int
+                       and 0<=metrics.get(key,0)<=10**6 else 0
+                       for key in ('model_calls','model_switches')}
+        self.lock=threading.Lock()
+        self.events=OrderedDict()
+        self.stage=''
+
+    def publish(self, kind, event, *, token=None, requested_model=None,
+                actual_model=None, http_status=None):
+        if not isinstance(kind,str) or not isinstance(event,str) or (kind,event) not in _STAGES: return None
+        if token is not None and not isinstance(token,str): return None
+        with self.lock:
+            if event=='started':
+                if token is not None:
+                    # A repeated start using the same token is idempotent.
+                    return token if token in self.events and self.events[token]['kind']==kind else None
+                if len(self.events)>=16: return None
+                token='request-'+str(len(self.events)+1)
+                record={'kind':kind,'state':'started'}
+                self.events[token]=record
+                name=_model_name(requested_model)
+                if kind=='model' and name: record['requested_model']=name
+            else:
+                record=self.events.get(token)
+                if record is None or record['kind']!=kind: return None
+                record['state']=event
+            name=_model_name(actual_model)
+            if kind=='model' and name: record['actual_model']=name
+            if type(http_status) is int and 100<=http_status<=599:
+                record['http_status']=http_status
+            self.stage=_STAGES[(kind,event)]
+            return token
+
+    def snapshot(self):
+        with self.lock:
+            if not self.events: return None
+            events=[dict(row) for row in self.events.values()]
+            models=[row for row in events if row['kind']=='model']
+            requested=[row['requested_model'] for row in models if row.get('requested_model')]
+            switches=sum(a!=b for a,b in zip(requested,requested[1:]))
+            return {'stage':self.stage,
+                    'model_calls':self.baseline['model_calls']+len(models),
+                    'model_calls_in_step':len(models),
+                    'model_switches':self.baseline['model_switches']+switches,
+                    'catalog_calls_in_step':sum(row['kind']=='catalog' for row in events),
+                    'search_calls_in_step':sum(row['kind']=='search' for row in events),
+                    'requested_models':list(dict.fromkeys(requested)),
+                    'actual_models':list(dict.fromkeys(row['actual_model'] for row in models if row.get('actual_model'))),
+                    'in_flight':sum(row['state']=='started' for row in events),
+                    'events':events}
+
+
+def publish_request_progress(kind, event, *, token=None, requested_model=None,
+                             actual_model=None, http_status=None):
+    """Call at the outbound boundary; never pass prompts, keys, or error bodies.
+
+    started returns a task-local token; use it for completed/failed. Outside a
+    managed worker this is a no-op. Metadata does not imply a usable AI report.
+    """
+    progress=_REQUEST_PROGRESS.get()
+    if progress is None: return None
+    return progress.publish(kind,event,token=token,requested_model=requested_model,
+                            actual_model=actual_model,http_status=http_status)
 
 
 def remaining_request_seconds():
@@ -42,6 +134,7 @@ class _Task:
     abandoned: bool = False
     finished_at: float | None = None
     result: dict | None = None
+    progress: _Progress | None = None
 
 
 def _advance(project, visitor):
@@ -62,6 +155,29 @@ class ResearchTasks:
         self.max_workers = max_workers
         self._lock = threading.Lock()
         self._tasks = {}
+        self._retired_progress = OrderedDict()
+
+    @staticmethod
+    def _apply_progress(run, snapshot, *, restore_metrics=False):
+        if snapshot is None: return
+        run['request_progress']=deepcopy(snapshot)
+        if restore_metrics:
+            metrics=run.setdefault('metrics',{})
+            # Absolute counts from the dispatch baseline, never increments.
+            # Final engine/routing accounting may already contain these calls.
+            for key in ('model_calls','model_switches'):
+                metrics[key]=max(metrics.get(key,0),snapshot[key])
+            actual=run.setdefault('actual_models',[])
+            for name in snapshot['actual_models']:
+                if name not in actual: actual.append(name)
+
+    def _retire_progress(self, task):
+        snapshot=task.progress.snapshot() if task.progress else None
+        if snapshot is not None:
+            self._retired_progress[task.token]=(task.key,task.revision,snapshot)
+            self._retired_progress.move_to_end(task.token)
+            while len(self._retired_progress)>32:
+                self._retired_progress.popitem(last=False)
 
     @staticmethod
     def _key(project, visitor):
@@ -75,6 +191,7 @@ class ResearchTasks:
 
     def _work(self, task):
         token = _REQUEST_CONTROL.set((task.cancelled, task.deadline, self.clock))
+        progress_token = _REQUEST_PROGRESS.set(task.progress)
         try:
             self.advance(task.project, task.key[0])
         except BaseException:
@@ -82,6 +199,7 @@ class ResearchTasks:
             self._failure(task.project, 'background_failure',
                           '本次处理已中断，资料与问题已保留。请稍后手动重试。', unknown=True)
         finally:
+            _REQUEST_PROGRESS.reset(progress_token)
             _REQUEST_CONTROL.reset(token)
             with self._lock:
                 task.result = task.project
@@ -93,6 +211,9 @@ class ResearchTasks:
         with self._lock:
             task = self._tasks.get(self._key(project, visitor))
             if task:
+                if (project['run'].get('background_dispatch_token')==task.token
+                        and project['run'].get('revision',0)==task.revision):
+                    self._apply_progress(project['run'],task.progress.snapshot(),restore_metrics=True)
                 task.abandoned = True
                 task.cancelled.set()
                 if not task.done.is_set():
@@ -112,6 +233,7 @@ class ResearchTasks:
                     other.cancelled.set()
                 if other_key != key and other.done.is_set() and (
                         other.abandoned or now >= other.deadline):
+                    self._retire_progress(other)
                     del self._tasks[other_key]
             task = self._tasks.get(key)
             run = project['run']
@@ -131,11 +253,14 @@ class ResearchTasks:
                                   '研究状态已变化，本次旧结果不会写入。请手动重新开始。',
                                   unknown=not task.done.is_set())
                     return 'discarded'
+                progress=task.progress.snapshot()
+                self._apply_progress(run,progress)
                 # Background browser tabs can poll late. Accept a timely
                 # completed result, but never revive a previously abandoned one.
                 expired = (task.finished_at > task.deadline if task.done.is_set()
                            else now >= task.deadline)
                 if expired:
+                    self._apply_progress(run,progress,restore_metrics=True)
                     task.abandoned = True
                     task.cancelled.set()
                     if task.done.is_set(): self._tasks.pop(key, None)
@@ -149,6 +274,7 @@ class ResearchTasks:
                     if result is None:
                         self._failure(project, 'background_failure', '本次处理未返回结果，请稍后手动重试。')
                         return 'failed'
+                    self._apply_progress(result['run'],progress,restore_metrics=True)
                     result['run'].pop('background_dispatch_token', None)
                     project.clear()
                     project.update(result)
@@ -158,6 +284,10 @@ class ResearchTasks:
                 # Another visitor may have retired an expired, uncollected
                 # result, or the registry may have restarted. Never resend a
                 # step merely because its in-memory task is no longer present.
+                retired=self._retired_progress.get(run['background_dispatch_token'])
+                if retired and retired[:2]==(key,run.get('revision',0)):
+                    self._retired_progress.pop(run['background_dispatch_token'],None)
+                    self._apply_progress(run,retired[2],restore_metrics=True)
                 self._failure(project, 'background_result_expired',
                               '本次处理记录已过期，未重新发送请求。资料与问题已保留，请手动重新开始。',
                               unknown=True)
@@ -170,8 +300,10 @@ class ResearchTasks:
                 return 'busy'
             token = uuid4().hex
             run['background_dispatch_token'] = token
+            run.pop('request_progress',None)
             task = _Task(key, run.get('revision', 0), token, now + self.deadline_seconds,
                          deepcopy(project))
+            task.progress=_Progress(run)
             self._tasks[key] = task
             worker = threading.Thread(target=self._work, args=(task,),
                                       name='strategy-research-step', daemon=True)

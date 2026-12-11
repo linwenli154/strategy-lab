@@ -135,13 +135,20 @@ def render_running(p):
     def tick():
         run=p['run']
         if run.get('status')!='running': st.rerun(scope='app')
-        st.info('研究进行中 · '+str(run.get('stage') or '规划与分析'))
+        progress=run.get('request_progress') or {}
+        st.info('研究进行中 · '+str(progress.get('stage') or run.get('stage') or '规划与分析'))
         if st.button('停止研究',key='stop_'+run['id']):
             stop_research(p)
             TASKS.abandon(p,st.session_state.workspace_visitor)
             st.rerun(scope='app')
         TASKS.poll(p,st.session_state.workspace_visitor)
         if p['run'].get('status')!='running': st.rerun(scope='app')
+        progress=p['run'].get('request_progress') or {}
+        if progress:
+            st.caption('已发出模型请求：'+str(progress.get('model_calls',0))+' 次；'
+                       '正在等待的外部请求：'+str(progress.get('in_flight',0))+' 个。')
+            if progress.get('requested_models'):
+                st.caption('本步骤已尝试：'+' → '.join(progress['requested_models']))
     tick()
 
 
@@ -219,18 +226,27 @@ def result_view(p):
                 url=safe_url(source.get('url',''))
                 if url: st.link_button(source.get('title') or url,url)
         st.caption('实际响应模型：'+('、'.join(run.get('actual_models',[])) or '尚无模型响应'))
-        st.caption('模型请求：'+str(run.get('metrics',{}).get('model_calls',0))+' 次')
+        progress=run.get('request_progress') or {}
+        calls=max(run.get('metrics',{}).get('model_calls',0),progress.get('model_calls',0))
+        st.caption('模型请求：'+str(calls)+' 次')
         if run.get('metrics',{}).get('model_responses'):
             st.caption('已收到模型响应：'+str(run['metrics']['model_responses'])+' 次；响应成功不代表研究动作已完成。')
         if run.get('routing_events'):
             st.caption('自动切换模型：'+str(run.get('metrics',{}).get('model_switches',0))+' 次；切换时沿用当前问题、前文与证据。')
             outcomes={'rate_limited':'限流','response':'已收到响应','model_unavailable':'不可用',
                       'upstream_unavailable':'服务暂不可用','platform_rate_limited':'共享额度受限',
-                      'free_quota_exhausted':'免费额度用尽','timeout':'超时','network_error':'连接失败'}
+                      'free_quota_exhausted':'免费额度用尽','timeout':'超时','network_error':'连接失败',
+                      'request_deadline_exceeded':'本地等待已超时，上游结果未知'}
             for event in run['routing_events'][-12:]:
                 for attempt in event.get('attempts',[]):
                     result=outcomes.get(attempt.get('outcome'),'请求未完成')
                     st.caption(str(attempt.get('requested_model',''))+' · '+result)
+        elif progress.get('events'):
+            states={'started':'已发出，响应尚未确认','completed':'已返回响应','failed':'请求未完成'}
+            for event in progress['events']:
+                if event.get('kind')=='model':
+                    st.caption(str(event.get('requested_model') or '型号未确认')+' · '+
+                               states.get(event.get('state'),'结果未知'))
         if run.get('plan'): st.json(run['plan'])
         if run.get('calculations'): st.json(run['calculations'])
     if local and not p.get('material_consent'):
