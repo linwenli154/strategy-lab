@@ -1,4 +1,4 @@
-# Strategy Lab 2.2 sourced company dossiers and default-disabled capped showcase service; dependency pins unchanged.
+# Strategy Lab 3.0 workspace and encrypted guest projects.
 streamlit==1.51.0
 pandas==2.3.3
 plotly==6.3.0
@@ -7,3 +7,4 @@ pypdf==6.21.4
 reportlab==4.5.1
 python-docx==1.2.0
 Pillow==12.0.0
+cryptography==48.0.1

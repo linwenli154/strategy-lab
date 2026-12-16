@@ -1,6 +1,6 @@
 """Server-owned, zero-priced model routing. Never store Runtime in session state.
 
-Only STRATEGY_FREE_AI Streamlit Secrets are read. No env/visitor credential fallback.
+No env/visitor credential fallback. Local inference needs explicit server opt-in.
 Availability is configuration readiness, not a successful live connection test.
 """
 from __future__ import annotations
@@ -10,7 +10,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import json
-import math
 import threading
 import time
 
@@ -19,6 +18,7 @@ from providers import (ModelAdapter, ServiceError, TavilySearch, post_json,
 from free_model_router import (FreeModelRouter, fetch_catalog, can_switch,
                                CATALOG_TIMEOUT, CATALOG_TTL, CALL_SECONDS, ATTEMPT_SECONDS)
 from research_tasks import publish_request_progress
+from service_usage import check_model_limit, metered_request
 
 NAMESPACE = 'STRATEGY_FREE_AI'
 ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
@@ -48,6 +48,14 @@ def _limit(values, name, default, ceiling):
         return default
 
 
+def _cap(values, name, default, ceiling):
+    """Zero closes a quota. Malformed admin settings never expand it."""
+    value = values.get(name, default)
+    if type(value) is not int or value < 0:
+        return 0
+    return min(value, ceiling)
+
+
 @dataclass(repr=False)
 class ServiceRuntime:
     enabled: bool
@@ -68,6 +76,12 @@ class ServiceRuntime:
 def get_service_runtime(purpose='public'):
     if purpose not in {'public', 'local'}:
         raise ServiceError('研究类型无效。', code='purpose_invalid')
+    # A deliberately offline server never consults a cloud account, even
+    # when an operator also has an active paid profile in Streamlit Secrets.
+    from local_model import local_runtime
+    local = local_runtime(purpose)
+    if local is not None:
+        return local
     from showcase_service import get_showcase_setup_status, get_showcase_runtime
     if get_showcase_setup_status()['enabled']:
         # Explicit owner opt-in only. A paused/broken paid setup fails closed;
@@ -93,14 +107,15 @@ def get_service_runtime(purpose='public'):
         'purpose': purpose, 'provider': 'OpenRouter', 'model': MODEL, 'endpoint': ENDPOINT,
         'free_only': True, 'authorized': ready, 'online': ready and purpose == 'public',
         'search_authorized': ready and purpose == 'public', 'native_tools': False,
-        'data_collection': data_policy, 'max_model_calls': 12, 'max_tools': 8,
+        'data_collection': data_policy, 'max_model_calls': _cap(values, 'max_model_calls', 12, 12), 'max_tools': 8,
         'max_rounds': 1, 'timeout': 60, 'max_tokens': 3000,
         'estimated_request_usd': 0, 'max_cost_usd': 0,
-        'max_search_calls': 3, 'verified': False,
-        'global_daily_limit': _limit(values, 'global_daily_limit', 40, 1000),
-        'visitor_daily_limit': _limit(values, 'visitor_daily_limit', 20, 100),
-        'global_minute_limit': _limit(values, 'global_minute_limit', 12, 20),
-        'visitor_minute_limit': _limit(values, 'visitor_minute_limit', 12, 20),
+        'max_search_calls': _cap(values, 'max_search_calls', 3, 3), 'verified': False,
+        'daily_cost_usd': 0, 'max_catalog_calls': 3,
+        'global_daily_limit': _cap(values, 'global_daily_limit', 40, 1000),
+        'visitor_daily_limit': _cap(values, 'visitor_daily_limit', 20, 100),
+        'global_minute_limit': _cap(values, 'global_minute_limit', 12, 20),
+        'visitor_minute_limit': _cap(values, 'visitor_minute_limit', 12, 20),
     }
     # Purpose-independent identity binds in-flight requests to the current admin
     # setup. Hash and raw keys remain backend-only and never enter status output.
@@ -113,6 +128,10 @@ def get_service_runtime(purpose='public'):
 
 def get_service_status(purpose='public'):
     runtime = get_service_runtime(purpose)
+    if runtime.config.get('local_inference'):
+        return {'enabled': True, 'available': runtime.available, 'reason': runtime.reason,
+                'public_config': dict(runtime.config), 'actual_provider_scope': '本机推理，不联网',
+                'verification': '实际响应见本轮研究记录', 'rate_limit_scope': '单机持久账本，北京时间每日重置'}
     if runtime.config.get('showcase'):
         return {'enabled': True, 'available': runtime.available, 'reason': runtime.reason,
                 'public_config': dict(runtime.config),
@@ -122,7 +141,7 @@ def get_service_status(purpose='public'):
     return {'enabled': runtime.enabled, 'available': runtime.available,
             'reason': runtime.reason, 'public_config': dict(runtime.config),
             'actual_provider_scope': 'OpenRouter 当前可用且符合零价与数据策略的免费模型；实际型号以响应为准',
-            'verification': '尚未通过真实请求验证', 'rate_limit_scope': '当前服务进程'}
+            'verification': '尚未通过真实请求验证', 'rate_limit_scope': '单机持久账本，北京时间每日重置'}
 
 
 class _RateGuard:
@@ -138,7 +157,7 @@ class _RateGuard:
 
     def reserve(self, visitor, request, kind, cfg):
         timestamp = time.time()
-        day = int(timestamp // 86400)
+        day = int((timestamp + 8 * 3600) // 86400)
         with self.lock:
             if self.blocked:
                 raise ServiceError('免费服务已暂停，等待管理员核查上游费用异常。', code='free_cost_anomaly')
@@ -218,13 +237,16 @@ def _current(runtime):
     if _GUARD.is_blocked():
         raise ServiceError('免费服务已暂停，等待管理员核查上游费用异常。', code='free_cost_anomaly')
     current = get_service_runtime(runtime.config['purpose'])
-    if not current.available or current._fingerprint != runtime._fingerprint:
+    if not isinstance(current, ServiceRuntime) or not current.available or current._fingerprint != runtime._fingerprint:
         raise ServiceError('后台服务设置已更新或暂停，请重新开始。', code='service_changed')
     return current
 
 
 def make_research_services(runtime, visitor_id, request_id, purpose='public'):
     from showcase_service import ShowcaseRuntime, make_showcase_services
+    from local_model import LocalRuntime, LocalModel
+    if isinstance(runtime, LocalRuntime):
+        return LocalModel(runtime, _identifier(visitor_id), _identifier(request_id), purpose), None
     if isinstance(runtime, ShowcaseRuntime):
         return make_showcase_services(runtime, visitor_id, request_id, purpose)
     if not isinstance(runtime, ServiceRuntime) or purpose != runtime.config.get('purpose'):
@@ -278,8 +300,9 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
             progress = None
             try:
                 seconds = min(CATALOG_TIMEOUT, _remaining(deadline))
-                progress = publish_request_progress('catalog', 'started')
-                result = fetch_catalog(seconds)
+                with metered_request('free', visitor, request, 'catalog', cfg):
+                    progress = publish_request_progress('catalog', 'started')
+                    result = fetch_catalog(seconds)
                 publish_request_progress('catalog', 'completed', token=progress)
                 return result
             except Exception:
@@ -291,6 +314,7 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
         # A byte-count upper bound is conservative for text tokenization. A
         # declared smaller context must never be treated as suitable by guess.
         required_context = len(json.dumps(safe['messages'], ensure_ascii=False).encode()) + safe['max_tokens'] + 1024
+        check_model_limit('free', visitor, request, cfg)
         candidates = _MODEL_ROUTER.candidates(catalog_loader,
             required_context=required_context, output_tokens=safe['max_tokens'])
         if candidates == ():
@@ -303,6 +327,7 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
         for selected in candidates:
             try:
                 current = _current(runtime)
+                cfg = current.config
                 _remaining(deadline)
                 _GUARD.reserve(visitor, request, 'model', cfg)
                 try:
@@ -327,38 +352,44 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                     attempt = {'requested_model': selected, 'outcome': 'response'}
                     # Append only after the actual dispatch boundary, never for
                     # catalog calls, guard rejections, or cancelled backups.
-                    attempts.append(attempt)
-                    progress = publish_request_progress('model', 'started', requested_model=selected)
+                    progress = None
                     try:
-                        result = post_json(ENDPOINT, sent, current._model_key, seconds)
+                        with metered_request('free', visitor, request, 'model', cfg) as receipt:
+                            seconds = min(seconds, _remaining(deadline))
+                            attempts.append(attempt)
+                            progress = publish_request_progress('model', 'started', requested_model=selected)
+                            result = post_json(ENDPOINT, sent, current._model_key, seconds)
+                            metadata = response_diagnostics(result, current._model_key)
+                            usage = result.get('usage') if isinstance(result, dict) else None
+                            receipt.update(diagnostics=metadata, actual_model=metadata.get('actual_model'),
+                                           cost_usd=usage.get('cost') if isinstance(usage, dict) else None)
+                            if not isinstance(result, dict):
+                                raise ServiceError('服务未返回有效响应，请稍后再试。', code='response_invalid')
                     except ServiceError as error:
+                        if error.code == 'free_cost_anomaly':
+                            _GUARD.circuit_break()
                         attempt['outcome'] = error.code
                         if error.http_status is not None:
                             attempt['http_status'] = error.http_status
                         for field in ('actual_model', 'request_id'):
                             if error.diagnostics.get(field):
                                 attempt[field] = error.diagnostics[field]
+                        if 'cost' in error.diagnostics.get('usage', {}):
+                            attempt['cost'] = error.diagnostics['usage']['cost']
                         publish_request_progress('model', 'failed', token=progress,
                             actual_model=error.diagnostics.get('actual_model'), http_status=error.http_status)
                         raise
-                    metadata = response_diagnostics(result, current._model_key)
                     publish_request_progress('model', 'completed', token=progress,
                                              actual_model=metadata.get('actual_model'))
                     for field in ('actual_model', 'request_id'):
                         if metadata.get(field):
                             attempt[field] = metadata[field]
-                    if not isinstance(result, dict):
-                        raise ServiceError('服务未返回有效响应，请稍后再试。', code='response_invalid')
+                    if 'cost' in metadata.get('usage', {}):
+                        attempt['cost'] = metadata['usage']['cost']
                     result = dict(result)
                     # Discard any upstream/caller routing claim; only our own
                     # transport is authoritative about physical HTTP attempts.
                     result['_routing'] = _routing(attempts)
-                    usage = result.get('usage', {})
-                    cost = usage.get('cost') if isinstance(usage, dict) else None
-                    if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost != 0):
-                        _GUARD.circuit_break()
-                        raise ServiceError('免费服务返回费用异常，已暂停后续请求，请联系管理员。',
-                                           code='free_cost_anomaly', diagnostics=response_diagnostics(result, current._model_key))
                     try:
                         _remaining(deadline)
                     except ServiceError as error:
@@ -406,8 +437,10 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
         progress = None
         try:
             seconds = _remaining(deadline)
-            progress = publish_request_progress('search', 'started')
-            result = post_json(url, safe, current._search_key, seconds)
+            with metered_request('free', visitor, request, 'search', current.config):
+                seconds = min(seconds, _remaining(deadline))
+                progress = publish_request_progress('search', 'started')
+                result = post_json(url, safe, current._search_key, seconds)
             publish_request_progress('search', 'completed', token=progress)
             return result
         except Exception:

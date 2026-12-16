@@ -18,6 +18,18 @@ import re
 
 FONT_PATH = Path(__file__).parent / 'assets' / 'fonts' / 'NotoSansSC.ttf'
 SECRET_NAMES = re.compile(r'(api[_ -]?key|authorization|access[_ -]?token|password|secret|credential)', re.I)
+PRIVATE_QUERY = re.compile(r'(?:^|[-_])(?:key|token|sig|signature|auth|session|sessionid|email|phone|mobile)$', re.I)
+_LINK = re.compile(r"""https?://[^\s<>"'，。；、）\])]+""", re.I)
+_CREDENTIAL = re.compile(
+    r"""(?i)["']?(?:api[_ -]?key|(?:access|refresh)[_ -]?token|password|secret|authorization|密码|密钥|令牌)"""
+    r"""["']?\s*[:=：]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer\s+)?[^\s,;，；。}\]]+)"""
+)
+_CONTACT = re.compile(
+    r'[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,200}\.[a-zA-Z]{2,63}'
+    r'|(?<![\d.])(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d|\.\d|\s*(?:元|万|亿|件|股))'
+    r'|(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)'
+)
+_FINANCIAL_LABEL = re.compile(r'(?:营收|收入|利润|现金流|负债|资产|总额|销售额|金额|成本|市值|规模|产量|销量|股本)\s*[为=:：]?\s*$')
 
 
 def redact(value, secrets=()):
@@ -28,7 +40,7 @@ def redact(value, secrets=()):
             text = text.replace(str(secret), '[密钥已移除]')
     text = re.sub(r'\b(?:sk-(?:or-v1-)?|tvly-)[A-Za-z0-9_-]{8,}', '[密钥已移除]', text)
     text = re.sub(r'(?i)bearer\s+\S+', 'Bearer [密钥已移除]', text)
-    text = re.sub(r'(?i)((?:api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*)[^\s,;\]}]+', r'\1[已移除]', text)
+    text = re.sub(r'(?i)((?:api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*)(?:\[已移除\]|[^\s,;\]}]+)', r'\1[已移除]', text)
     return text
 
 
@@ -56,10 +68,30 @@ def safe_url(url):
         if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
             return ''
         pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-                 if not SECRET_NAMES.search(k) and k.lower() not in ('key', 'token', 'signature', 'sig')]
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(pairs), ''))
+                 if not SECRET_NAMES.search(k) and not PRIVATE_QUERY.search(k) and not _CONTACT.search(v)]
+        # Preserve numeric PDF page citations through both hyperlink exporters.
+        page = (parts.fragment if parts.path.lower().endswith('.pdf') and
+                re.fullmatch(r'page=[1-9][0-9]{0,4}', parts.fragment) else '')
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(pairs), page))
     except ValueError:
         return ''
+
+
+def public_text(value):
+    """Redact export text without changing stored source material or signed votes."""
+    def mask(match):
+        # A reported whole-yuan revenue can have exactly the shape of a mobile number.
+        if match[0].isdigit() and len(match[0]) == 11:
+            prefix = match.string[max(0, match.start() - 24):match.start()]
+            if _FINANCIAL_LABEL.search(prefix):
+                return match[0]
+        return '[个人信息已移除]'
+
+    text = str(value if value is not None else '')
+    text = _LINK.sub(lambda m: safe_url(m[0]) or '[链接已移除]', text)
+    text = _CREDENTIAL.sub('[凭据已移除]', text)
+    text = re.sub(r'(?<![a-zA-Z0-9])(?:sk-|tvly-)[A-Za-z0-9_-]{8,}', '[密钥已移除]', text)
+    return _CONTACT.sub(mask, redact(text))
 
 
 def _records(value):
@@ -382,8 +414,12 @@ def export_pdf(report):
     out = BytesIO()
     doc = SimpleDocTemplate(out, pagesize=A4, rightMargin=43, leftMargin=43, topMargin=44, bottomMargin=45,
                             title=report['title'], author='Strategy Lab', subject='可复核的企业经营决策报告')
-    flow = [Paragraph(escape(report['title']), title), Paragraph(escape(f'项目 {report["metadata"]["project_id"]}　数据版本 {report["metadata"]["data_version"]}'), body)]
+    byline=report['metadata'].get('byline') or f'项目 {report["metadata"]["project_id"]}　数据版本 {report["metadata"]["data_version"]}'
+    flow = [Paragraph(escape(report['title']), title), Paragraph(escape(byline), body)]
     for section in report['sections']:
+        if section.get('new_page'):
+            from reportlab.platypus import PageBreak
+            flow.append(PageBreak())
         flow.append(Paragraph(escape(section['title']), heading))
         for paragraph in section['text'].split('\n'):
             if paragraph.strip():
@@ -434,9 +470,11 @@ def export_docx(report):
         border.set(qn('w:val'),'nil')
     doc.core_properties.author='Strategy Lab';doc.core_properties.title=report['title']
     doc.add_paragraph(report['title'],'Title')
-    doc.add_paragraph(f'项目编号 {report["metadata"]["project_id"]}　数据版本 {report["metadata"]["data_version"]}')
+    doc.add_paragraph(report['metadata'].get('byline') or f'项目编号 {report["metadata"]["project_id"]}　数据版本 {report["metadata"]["data_version"]}')
     for section in report['sections']:
-        doc.add_heading(section['title'],1)
+        heading=doc.add_heading(section['title'],1)
+        if section.get('new_page'):
+            heading.paragraph_format.page_break_before=True
         for line in section['text'].split('\n'):
             if line.strip():
                 text=re.sub(r'\*\*(.*?)\*\*',r'\1',re.sub(r'^#{1,6}\s*','',line))

@@ -1,19 +1,38 @@
-"""The public product has exactly two research journeys."""
+"""One session project registry for public questions, uploads and archives."""
 import hashlib
+from decimal import Decimal
+from html import escape
 from uuid import uuid4
+
 import streamlit as st
-from research_workspace import (ACTIVE,new_workspace_project,start_research,
-                                stop_research,revoke_materials,workspace_report,current_or_retained_report)
+
+from research_workspace import (ACTIVE, new_workspace_project, start_research, resume_research,
+                                pause_research, confirm_research_entity,
+                                stop_research, revoke_materials, workspace_report, current_or_retained_report)
+from research_brief import LABELS, choose, pending, study_for
 from research_tasks import TASKS
+from background_jobs import JOBS, prepare_job
+from visitor_store import ConflictError, StoreError
+
+from project_library import MODES, VIEWS
+from visitor_session import check_access, checkpoint, clear_controls, deadline, prepare_session, visitor_bar
+
+LOCAL_QUESTION = '分析上传资料，给出关键发现、证据、风险与建议。'
 
 
 def init_workspace():
-    defaults={'workspace_projects':{},'workspace_active':{'ai':None,'local':None},
-              'workspace_visitor':uuid4().hex,'workspace_mode':'AI 研究',
-              'upload_generation':0,'workspace_input_error':''}
-    for k,v in defaults.items(): st.session_state.setdefault(k,v)
-    # Existing scenario buttons queue numeric + slider updates before widgets render.
-    for k,v in st.session_state.pop('set_widgets',{}).items(): st.session_state[k]=v
+    defaults = {'workspace_projects': {}, 'workspace_active': {'ai': None, 'local': None},
+                'workspace_visitor': uuid4().hex, 'workspace_mode': MODES['ai'],
+                'upload_generation': 0, 'workspace_input_error': '',
+                'question_drafts': {}, 'project_views': {}, 'project_notes': {}, 'note_drafts': {}, 'analyst_entries': {}}
+    for key, value in defaults.items():
+        st.session_state.setdefault(key, value)
+    if pid := st.session_state.pop('project_to_open', None):
+        _open_project(pid)
+    # Widget state disappears when a view unmounts. Retain drafts and navigation
+    # separately, also keeping private notes outside the worker's project snapshot.
+    for key, value in st.session_state.pop('set_widgets', {}).items():
+        st.session_state[key] = value
 
 
 def current_project(kind):
@@ -21,62 +40,168 @@ def current_project(kind):
 
 
 def save_project(p):
-    st.session_state.workspace_projects[p['id']]=p
-    st.session_state.workspace_active[p['workspace_kind']]=p['id']
+    st.session_state.workspace_projects[p['id']] = p
+    st.session_state.workspace_active[p['workspace_kind']] = p['id']
+
+
+def _switch_mode():
+    st.session_state.workspace_input_error = ''
+
+
+def _open_project(pid):
+    project = st.session_state.workspace_projects[pid]
+    st.session_state.workspace_mode = MODES[project['workspace_kind']]
+    st.session_state.workspace_active[project['workspace_kind']] = pid
+    _switch_mode()
 
 
 def new_research(kind):
-    st.session_state.workspace_active[kind]=None
-    st.session_state.workspace_input_error=''
-    if kind=='local':
-        st.session_state.upload_generation+=1
-        for key in ('local_parse_cache','local_draft','local_consent'):
-            st.session_state.pop(key,None)
+    st.session_state.workspace_active[kind] = None
+    _switch_mode()
+
+
+def _clear_upload():
+    for key in ('local_parse_cache', 'local_draft', 'local_consent'):
+        st.session_state.pop(key, None)
+    st.session_state.upload_generation += 1
+
+
+def _files_changed():
+    # An explicit removal empties the draft. A temporarily hidden uploader
+    # returning empty when the user comes back must not erase parsed files.
+    if not st.session_state.get('local_files_' + str(st.session_state.upload_generation)):
+        _clear_upload()
+    else:
+        st.session_state.local_consent = False
 
 
 def _read_materials(files):
     from local_materials import parse_material
-    if len(files)>5: raise ValueError('每次最多上传 5 份资料。')
-    entries=[(f.name,f.getvalue()) for f in files]
-    signature=tuple((name,hashlib.sha256(data).hexdigest()) for name,data in entries)
-    cached=st.session_state.get('local_parse_cache',{})
-    if cached.get('signature')!=signature:
-        materials=[parse_material(data,name) for name,data in entries]
-        cached={'signature':signature,'materials':materials}
-        st.session_state.local_parse_cache=cached
-        st.session_state.local_consent=False
-        draft=new_workspace_project('local','分析上传资料',materials)
-        for name,data in entries:
-            if name.lower().endswith(('.csv','.xlsx')):
-                draft['upload']={'name':name,'data':data}; break
-        st.session_state.local_draft=draft
-    return cached['materials']
+    if len(files) > 5:
+        raise ValueError('每次最多上传 5 份资料。')
+    entries = [(f.name, f.getvalue()) for f in files]
+    signature = tuple((name, hashlib.sha256(data).hexdigest()) for name, data in entries)
+    if signature != st.session_state.get('local_parse_cache'):
+        materials = [parse_material(data, name) for name, data in entries]
+        draft = new_workspace_project('local', LOCAL_QUESTION, materials)
+        for name, data in entries:
+            if name.lower().endswith(('.csv', '.xlsx')):
+                draft['upload'] = {'name': name, 'data': data}
+                break
+        st.session_state.local_parse_cache = signature
+        st.session_state.local_consent = False
+        st.session_state.local_draft = draft
+    return st.session_state.local_draft['materials']
 
 
-def begin(kind,question,*,p=None,consent=False):
-    p=p or new_workspace_project(kind,question)
-    p['question']=question
-    if start_research(p,question,consent=consent):
-        save_project(p); st.session_state.workspace_input_error=''; st.rerun()
-    st.session_state.workspace_input_error=p['workspace_error']
+def _remember_question(kind):
+    if kind + '_question' not in st.session_state or 'question_drafts' not in st.session_state:
+        return
+    st.session_state.question_drafts[kind] = st.session_state[kind + '_question']
+    st.session_state.workspace_input_error = ''
+
+
+def _question(kind, label, placeholder):
+    key = kind + '_question'
+    st.session_state.setdefault(key, st.session_state.question_drafts.get(kind, ''))
+    return st.text_area(label, key=key, height=126 if kind == 'ai' else 94,
+                        placeholder=placeholder, on_change=_remember_question, args=(kind,)).strip()
+
+
+def begin(kind, question, *, p=None, consent=False, submit=True):
+    """Create exactly one project even when the external service is unavailable."""
+    if not question:
+        st.session_state.workspace_input_error = '请先输入研究问题。'
+        return
+    p = p or new_workspace_project(kind, question)
+    p.update(question=question, submitted_question=question, material_consent=bool(submit and consent))
+    save_project(p)
+    st.session_state.workspace_input_error = ''
+    st.session_state.question_drafts.pop(kind, None)
+    if kind == 'local':
+        # Detach the saved project before any further file selection.
+        st.session_state.pop('local_draft', None)
+        st.session_state.pop('local_parse_cache', None)
+        st.session_state.upload_generation += 1
+    if submit:
+        start_research(p, question, consent=consent)
+    st.rerun()
+
+
+def _quick_lookup(question):
+    """Offer an explicit, bounded action only for dated national or ticker queries."""
+    import re
+    from public_library import comparison_terms, search_defaults
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    years = set(re.findall(r'(?<!\d)((?:19|20)\d{2})(?!\d)', question))
+    if len(years) != 1:
+        return None
+    p = new_workspace_project('ai', question)
+    if pending(study_for(p, question)['scope']):
+        return None
+    kind, term, year = search_defaults(p)
+    if not 1990 <= year < datetime.now(ZoneInfo('Asia/Shanghai')).year or str(year) not in years:
+        return None
+    if kind == 'stats' and re.search(r'全国|中国|国内', question) and re.fullmatch(r'[\u3400-\u9fff]{2,28}', term):
+        return (kind, (term,), year)
+    pair = comparison_terms(p)
+    if pair and all(re.fullmatch(r'[0-9]{6}', t) and t in question for t in pair):
+        return (kind, pair, year)
+    if kind == 'reports' and re.fullmatch(r'[0-9]{6}', term) and term in question and not pair:
+        return (kind, (term,), year)
+    return None
+
+
+def _research_from_originals(question, request, *, analyse):
+    from public_library import collect, collect_comparison
+    from providers import ServiceError
+    kind, terms, year = request
+    p = new_workspace_project('ai', question)
+    save_project(p)
+    checkpoint()
+    visitor = st.session_state.workspace_visitor
+    try:
+        with st.spinner('正在读取官方原文并核对指标…'):
+            events = (collect_comparison(p, visitor, year) if len(terms) == 2 else
+                      [collect(p, visitor, kind, terms[0], year)])
+        if not all(e.get('result') for e in events):
+            p['workspace_error'] = '原文未收齐。请在资料库核对检索记录并补查，尚未提交模型。'
+    except ServiceError:
+        p['workspace_error'] = '未能完成官方检索。请在资料库核对检索条件，尚未提交模型。'
+    if p.get('workspace_error'):
+        st.session_state.question_drafts.pop('ai', None)
+        checkpoint()
+        st.rerun()
+    begin('ai', question, p=p, submit=analyse)
 
 
 def public_input():
-    st.title('AI 研究')
-    st.write('提出问题，获取有依据的研究报告。')
-    question=st.text_area('你想研究什么？',key='ai_question',height=155,
-        placeholder='例如：分析一家企业的增长机会，或研究一个行业的竞争格局。')
-    if st.button('开始研究',key='ai_start',type='primary',use_container_width=True):
-        if question.strip(): begin('ai',question.strip())
-        else: st.session_state.workspace_input_error='请先输入研究问题。'
-    st.caption('后台自动分配可用模型、检索公开资料并生成报告。涉及内部资料，请使用「本地研究」。')
-    from case_ui import home_entry
-    home_entry()
+    ready, on_device = _inference_notice(public=True)
+    question = _question('ai', '你想研究什么？', '例如，2025 年全国快递行业的快递业务量和同比增速是多少？')
+    with st.container(horizontal=True, vertical_alignment='center', key='ai_actions'):
+        lookup = _quick_lookup(question)
+        if lookup:
+            kind, terms, year = lookup
+            action = ('向巨潮资讯提交证券代码和披露时间范围' if kind == 'reports'
+                      else '读取官方统计公报，在服务器匹配指标')
+            st.caption(f'{year} 年 · {"、".join(terms)}。{action}。')
+        else:
+            st.caption('想先查年报或官方统计，可选「仅创建项目」后进入资料库。')
+        if st.button('仅创建项目', key='ai_save'):
+            begin('ai', question, submit=False)
+        if lookup and st.button('查原文并开始研究' if ready else '查原文并复算', key='ai_sources',
+                                type='primary', icon=':material/search:'):
+            _research_from_originals(question, lookup, analyse=ready)
+        if (ready or not lookup) and st.button('仅用本机模型' if lookup and on_device else '开始研究', key='ai_start',
+                     disabled=not ready, type='secondary' if lookup else 'primary', icon=':material/arrow_forward:'):
+            begin('ai', question)
 
 
 def material_preview(materials):
     for m in materials:
-        st.caption(m['name'])
+        st.text(m['name'])
         with st.expander('内容与数据概况 · '+m['name']):
             summary=m['summary']
             if 'rows' in summary:
@@ -87,7 +212,7 @@ def material_preview(materials):
                 rows=[{'字段':name,'有效数值':v.get('count'),'合计':v.get('sum'),
                        '最小值':v.get('min'),'最大值':v.get('max'),'平均值':v.get('mean')}
                       for name,v in summary.get('numeric_stats',{}).items()]
-                if rows: st.dataframe(rows,hide_index=True,use_container_width=True)
+                if rows: st.dataframe(rows,hide_index=True,width='stretch')
                 st.caption('以上为程序统计，单位与业务口径以原始资料为准。')
             else:
                 st.caption('已提取 '+str(summary.get('characters',len(m['text'])))+' 个字符'+
@@ -97,9 +222,12 @@ def material_preview(materials):
 
 
 def data_tools(p):
-    with st.expander('数据工具：财务指标与经营测算'):
+    with st.expander('数据工具：财务指标与经营测算', expanded=bool(p.get('financial') or p.get('scenario'))):
         from ui import financial_page,scenario_page
-        choice=st.radio('数据工具',['财务指标','经营测算'],horizontal=True,key='tools_'+p['id'])
+        key = 'tools_' + p['id']
+        st.session_state.setdefault(key, p.get('active_tool', '财务指标'))
+        choice = st.radio('数据工具', ['财务指标','经营测算'], horizontal=True, key=key)
+        p['active_tool'] = choice
         if choice=='财务指标':
             p['show_upload']=True
             company=st.text_input('数据所属企业（用于核对表格企业字段）',value=p['company'],key='company_'+p['id'])
@@ -108,43 +236,160 @@ def data_tools(p):
         else: scenario_page(p,embedded=True)
 
 
-def local_input():
-    st.title('本地研究')
-    st.write('上传资料，让 AI 围绕你的数据进行分析。')
-    files=st.file_uploader('上传研究资料',type=['csv','xlsx','txt','md','pdf','docx'],
-        accept_multiple_files=True,key='local_files_'+str(st.session_state.upload_generation),
-        help='每次最多 5 份，每份最多 10 MB；PDF 需要可提取文字。')
-    materials=[]
+def _inference_notice(*, public=False):
+    from auto_service import get_service_runtime
+    from providers import ServiceError
     try:
-        materials=_read_materials(files or [])
+        runtime = get_service_runtime('public' if public else 'local')
+        ready = runtime.available and runtime.config.get('authorized') is not False
+        on_device = bool(runtime.config.get('local_inference'))
+    except ServiceError:
+        ready = on_device = False
+    if not ready:
+        st.caption('在线 AI 暂不可用。输入年份和全国统计指标或股票代码，仍可实时查原文、复算和下载。'
+                   if public else '在线 AI 暂不可用。上传后点「仅创建项目」，可核对表格、测算和下载。')
+    elif on_device:
+        notice = ('本机 AI · 默认不联网。可在资料库单独检索公开原文。' if public
+                  else '本机 AI · 不联网检索，资料仅在这台服务器上处理。')
+        st.caption(notice)
+    return ready, on_device
+
+
+def local_input():
+    ready, _ = _inference_notice()
+    files = st.file_uploader('上传研究资料', type=['csv','xlsx','txt','md','pdf','docx'],
+        accept_multiple_files=True, key='local_files_' + str(st.session_state.upload_generation),
+        on_change=_files_changed, help='每次最多 5 份，每份最多 10 MB。PDF 需要可提取文字。')
+    try:
+        if files:
+            _read_materials(files)
     except ValueError as exc:
-        st.error(str(exc)); st.session_state.pop('local_draft',None)
-    if materials: material_preview(materials)
-    question=st.text_area('你希望从资料中了解什么？',key='local_question',height=110,
-        placeholder='例如：找出收入变化的原因、异常数据以及下一步建议。')
-    st.caption('文件在应用服务器解析。勾选下方授权后，必要的文字与统计结果会发送给后台分配的 AI；本模块不主动联网检索。')
-    consent=st.checkbox('允许 AI 分析本次上传资料的必要内容',key='local_consent',disabled=not materials)
-    if st.button('开始分析',key='local_start',type='primary',use_container_width=True,disabled=not materials or not consent):
-        begin('local',question.strip() or '分析上传资料，给出关键发现、证据、风险与建议。',
-              p=st.session_state.local_draft,consent=consent)
-    if materials: data_tools(st.session_state.local_draft)
+        # Never submit the previous valid upload after a failed replacement.
+        st.session_state.pop('local_parse_cache', None)
+        st.session_state.pop('local_draft', None)
+        st.session_state.local_consent = False
+        st.error(str(exc))
+    draft = st.session_state.get('local_draft')
+    if draft:
+        if not files:
+            st.caption('已保留上次选择的资料。重新上传将替换这些文件。')
+            st.button('清除已选资料', on_click=_clear_upload)
+        material_preview(draft['materials'])
+    question = _question('local', '你希望从资料中了解什么？', '可选，留空将分析关键发现、证据与风险。')
+    st.caption('文件在应用服务器解析。建项后加密保存解析内容和用于测算的首份表格。只有授权并开始分析后，AI 才会收到必要的文字与统计结果。')
+    consent = st.checkbox('允许 AI 分析本次上传资料的必要内容', key='local_consent', disabled=not draft or not ready)
+    with st.container(horizontal=True, horizontal_alignment='right', key='local_actions'):
+        if st.button('仅创建项目', key='local_save', disabled=not draft):
+            begin('local', question or LOCAL_QUESTION, p=draft, submit=False)
+        if st.button('开始分析', key='local_start', type='primary', icon=':material/arrow_forward:',
+                     disabled=not ready or not draft or not consent):
+            begin('local', question or LOCAL_QUESTION, p=draft, consent=consent)
+    if draft:
+        data_tools(draft)
+
+
+def _sync_job(p, library, action=None):
+    try:
+        return JOBS.sync(p, library, action=action)
+    except (StoreError, ValueError):
+        st.warning('暂时无法核对后台进度。请刷新后查看，系统不会自动重发请求。')
+        st.stop()
+
+
+def _prepare_background(p):
+    """Commit a new dispatch before launch. A reader can only attach to it."""
+    state = st.session_state
+    library = state.get('_library')
+    if not library:
+        return
+    if pid := state.pop('_withdraw_job', None):
+        target = state.workspace_projects[pid]
+        try:
+            JOBS.detach(target, library)
+        except StoreError:
+            state['_withdraw_job'] = pid
+            checkpoint()
+            st.warning('已停止当前任务，暂时无法清除旧进度。请刷新后确认。')
+            st.stop()
+    if not p or (p.get('run') or {}).get('status') != 'running':
+        return
+    if not prepare_job(p):
+        _sync_job(p, library)
+        return
+    checkpoint()
+    if state.get('_save_error'):
+        pause_research(p)
+        p['workspace_error'] = '进度还无法保存，后台未发送请求。'
+        return
+    try:
+        JOBS.submit(p, library)
+    except ConflictError:
+        st.warning('工作区已变化，请刷新后查看最新进度。')
+        st.stop()
+    except (StoreError, ValueError):
+        pause_research(p)
+        p['workspace_error'] = '后台暂时无法保存进度，请稍后继续。'
+
+
+_STEP_LABELS = {
+    'plan': '制定研究计划', 'clarify': '核对研究对象', 'replan': '调整研究计划',
+    'search': '检索公开资料', 'read': '读取原文', 'extract': '核对数据',
+    'calculate': '计算财务指标', 'simulate': '测算经营结果', 'compare': '对比测算结果',
+    'complete_task': '核对任务结果', 'report': '整理研究报告',
+}
 
 
 def render_running(p):
-    if (p.get('run') or {}).get('status')!='running': return
+    run = p.get('run') or {}
+    if run.get('status') == 'paused' and run.get('resume_policy'):
+        with st.container(border=True):
+            st.markdown(f"**研究已暂停**　已保存 {run.get('steps_saved', 0)} 个步骤")
+            if p.get('workspace_error'):
+                st.warning(p['workspace_error'])
+            else:
+                st.caption('继续时沿用原问题、已完成的计算与原有额度。')
+            left, right = st.columns(2)
+            if left.button('继续研究', key='continue_' + run['id'], type='primary', width='stretch'):
+                resume_research(p)
+                st.rerun()
+            if right.button('结束本次任务', key='end_' + run['id'], width='stretch'):
+                stop_research(p)
+                p['workspace_error'] = ''
+                st.rerun()
+    if run.get('status') != 'running':
+        return
 
     @st.fragment(run_every=1)
     def tick():
+        check_access()
         run=p['run']
         if run.get('status')!='running': st.rerun(scope='app')
         progress=run.get('request_progress') or {}
-        st.info('研究进行中 · '+str(progress.get('stage') or run.get('stage') or '规划与分析'))
-        if st.button('停止研究',key='stop_'+run['id']):
+        library = st.session_state.get('_library')
+        stage = progress.get('stage') or run.get('stage') or '规划与分析'
+        stage = _STEP_LABELS.get(stage, stage)
+        title = '后台研究中' if library else '研究进行中'
+        st.info(f"{title} · {stage}　已完成 {run.get('steps_saved', 0)} 个步骤")
+        if run.get('panel_requested'):
+            from panel_ui import progress_panel
+            progress_panel(run)
+        left, right = st.columns(2)
+        pause = left.button('暂停研究', key='pause_' + run['id'], width='stretch') if library else False
+        stop = right.button('停止研究', key='stop_'+run['id'], width='stretch')
+        if library:
+            action = 'pause' if pause else 'stop' if stop else None
+            if _sync_job(p, library, action):
+                checkpoint()
+                st.rerun(scope='app')
+        elif stop:
             stop_research(p)
             TASKS.abandon(p,st.session_state.workspace_visitor)
             st.rerun(scope='app')
-        TASKS.poll(p,st.session_state.workspace_visitor)
-        if p['run'].get('status')!='running': st.rerun(scope='app')
+        else:
+            TASKS.poll(p,st.session_state.workspace_visitor)
+        if p['run'].get('status')!='running':
+            checkpoint()
+            st.rerun(scope='app')
         progress=p['run'].get('request_progress') or {}
         if progress:
             st.caption('已发出模型请求：'+str(progress.get('model_calls',0))+' 次；'
@@ -157,54 +402,190 @@ def render_running(p):
 def downloads(p):
     report=workspace_report(p); selected=current_or_retained_report(p)
     stamp=(selected['run']['id'],selected['data_version'],selected['retained'])
-    a,b=st.columns(2)
-    a.download_button('下载 Markdown 报告',report['markdown'],'研究报告.md','text/markdown',use_container_width=True)
-    if b.button('生成 PDF / Word 下载',key='export_'+p['id'],use_container_width=True):
-        from reporting import export_pdf,export_docx
+    if reviews:=selected['run'].get('reviews'):
+        stamp=(*stamp,reviews[-1]['digest'])
+    report_downloads(p,report,stamp)
+
+
+def report_downloads(p,report,stamp,*,archive=False,council=False):
+    from deliver_ui import dashboard, _toolbar
+    import deliver_document
+    if council:
+        from deliver_ui import exports_for_round
+        import review_board
+        return exports_for_round(p,review_board.current(p))
+    if archive:
+        return _toolbar(p,deliver_document.archive(report),slot='replay',stamp=stamp)
+    current=current_or_retained_report(p)
+    doc=deliver_document.analysis(p,report,current)
+    dashboard(p,doc,stamp=stamp,meeting=not current['retained'] and not bool(p.get('research_case')))
+
+
+def _commit_scope(pid, token, scope):
+    # Apply before Streamlit renders the next page, including the dispatch
+    # checkpoint. A stale selection must never start another turn.
+    p = st.session_state.workspace_projects.get(pid)
+    if not p or (p.get('run') or {}).get('id', pid) != token:
+        return
+    if scope.get('requires_pair'):
+        choice = tuple(st.session_state.get(k + token, '') for k in ('left_', 'right_'))
+    else:
+        choice = st.session_state.get('entity_' + token)
+    if p.get('run'):
+        confirm_research_entity(p, choice)
+    else:
         try:
-            with st.spinner('正在生成报告文件…'):
-                p['workspace_export']={'stamp':stamp,'pdf':export_pdf(report),'docx':export_docx(report)}
-        except Exception:
-            st.error('报告文件生成失败。可以先下载 Markdown，再重试。')
-    cached=p.get('workspace_export',{})
-    if cached.get('stamp')==stamp:
-        a,b=st.columns(2)
-        a.download_button('下载 PDF',cached['pdf'],'研究报告.pdf','application/pdf',use_container_width=True)
-        b.download_button('下载 Word',cached['docx'],'研究报告.docx',
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',use_container_width=True)
+            p['draft_scope'] = choose(scope, choice)
+            p['workspace_error'] = ''
+        except ValueError as exc:
+            p['workspace_error'] = str(exc)
+
+
+def _scope_choice(p, study):
+    """The same gate is mounted from the report and the discussion view."""
+    run = p.get('run') or {}
+    scope = study.get('scope', {})
+    token = run.get('id', p['id'])
+    st.subheader('确认研究范围')
+    st.caption(scope.get('boundary') if pending(scope) else '同名对象可能对应不同报表，请选定一个研究对象。')
+    if scope.get('requires_pair'):
+        names = scope.get('subjects', [])
+        left, right = st.columns(2)
+        choice = (left.text_input('第一家企业', names[0] if names else '', max_chars=80, key='left_'+token),
+                  right.text_input('第二家企业', max_chars=80, key='right_'+token))
+        ready = all(x.strip() for x in choice)
+    else:
+        candidates = run.get('entity_choices') or [x['label'] for x in scope.get('options', [])]
+        choice = st.selectbox('请选择研究对象', candidates, index=None, placeholder='选择本轮研究对象',
+                              key='entity_' + token)
+        ready = bool(choice)
+    if run and not run['metrics'].get('model_calls'):
+        st.caption('确认后会自动继续本轮研究。尚未调用模型。')
+    st.button('确认研究对象', type='primary', disabled=not ready, key='choose_'+token,
+              on_click=_commit_scope, args=(p['id'], token, scope))
+
+
+def _study_panel(study, *, expanded=False):
+    """A proposal is visible before a response and separate from any completed work."""
+    scope, plan = study['scope'], study['brief']
+    detail = [plan['focus'], '期间' + ('未指定' if plan['period'] == '未指定' else ' ' + plan['period'])]
+    detail += [plan[k] for k in ('region', 'business', 'unit') if plan.get(k) and plan[k] not in scope['label']]
+    parts = ['<div class="sl-brief"><div class="sl-brief-title">',
+             f'<span>{LABELS[scope["kind"]]}</span><strong>{escape(scope["label"])}</strong>',
+             '</div><div class="sl-brief-meta">' + escape('　·　'.join(detail)) + '</div>',
+             '<p>' + escape(scope['boundary']) + '</p></div>']
+    st.html(''.join(parts))
+    # Reserve the position, but only mount trial inputs once follow-up actions
+    # have settled. A new turn must never submit the old assumptions.
+    methods = st.container() if study.get('advice') else None
+    with st.expander(f"研究计划 · {len(plan['tasks'])} 项", expanded=expanded):
+        st.caption('系统根据本轮问题整理的核对清单。所列资料有待查证，已取得的证据请查看研究结果。')
+        items = []
+        for n, task in enumerate(plan['tasks'], 1):
+            rows = ''.join(f'<dt>{caption}</dt><dd>{escape(task[key])}</dd>'
+                           for caption, key in [('所需资料', 'evidence'), ('方法与口径', 'method'), ('完成条件', 'done_when')])
+            items.append(f'<li><span>{n:02d}</span><div><strong>{escape(task["title"])}</strong>'
+                         f'<p>{escape(task["question"])}</p><dl>{rows}</dl></div></li>')
+        st.html('<ol class="sl-tasks">' + ''.join(items) + '</ol>')
+    return methods
 
 
 def result_view(p):
-    local=p['workspace_kind']=='local'; run=p.get('run') or {}
-    st.subheader(p.get('submitted_question',p['question']))
-    render_running(p)
-    run=p.get('run') or {}
+    local = p['workspace_kind'] == 'local'
+    run = p.get('run') or {}
+    if p.get('submitted_question') and p['submitted_question'] != p['question']:
+        st.text('本轮追问　' + p['submitted_question'])
     running=run.get('status') in ACTIVE
-    if run.get('status')=='needs_clarification':
-        from engine import confirm_entity
-        candidates=run.get('entity_choices',[])
-        if candidates:
-            chosen=st.selectbox('请选择研究对象',candidates,format_func=lambda x:str(x),key='entity_'+p['id'])
-            if st.button('确认研究对象'):
-                confirm_entity(run,chosen)
-                p['company']=run['company']; p['identity']=run['identity']
-                st.rerun()
+    if p.get('council'):
+        from council_ui import report_updates
+        report_updates(p)
+    methods = None
+    study = run.get('study') if run else study_for(p, p['question'])
+    waiting = run.get('status') == 'needs_clarification' or bool(not run and pending(study['scope']))
+    if waiting:
+        _scope_choice(p, study or {})
+    elif study and 'brief' in study:
+        methods = _study_panel(study, expanded=not study.get('advice') and (not run or running))
     selected=current_or_retained_report(p)
     if selected:
         shown=selected['run']
+        cited = [s for s in shown.get('sources', []) if s.get('official_excerpt')]
+        if cited:
+            st.caption(f'本轮提供了 {len(cited)} 份官方原文摘录，分析判断仍需复核。')
+        elif shown.get('offline_inference'):
+            st.caption('本机 AI 分析 · 本轮未联网检索，请复核关键事实与数值。' if local else
+                       '本机 AI 研究建议 · 未联网检索，企业公告和行业数据仍待核实。')
+        if shown.get('table_check'):
+            st.text('程序核对 · ' + shown['table_check']['text'])
         if selected['retained']:
             st.info('以下保留此前成功报告，本次追问尚未生成新报告。')
             st.caption('此前研究问题：'+selected['question'])
         if shown.get('status') not in ('completed','complete'):
             st.warning('以下为有来源支持的部分结果，尚未完成全部研究；缺口已列在报告中。')
         if shown.get('data_stale'): st.warning('数据或经营假设已变化，下面的 AI 判断基于之前的数据；请继续追问以更新分析。')
-        st.markdown(shown['report'])
-        downloads(p)
-    elif not running:
+        from audit_ui import show
+        summary=st.container()
+        if shown.get('panel'):
+            from panel_ui import completed_panel
+            if not completed_panel(shown):
+                return
+            from challenge_ui import review_section
+            if not review_section(p,shown,readonly=selected['retained'] or running):
+                return
+        else:
+            if brief := shown.get('verified_brief'):
+                st.subheader('独立复算')
+                st.text(brief['detail'])
+                st.subheader('AI 核查建议')
+            show(shown.get('evidence_audit', []), shown['id'], shown['report'])
+        if shown.get('tool_exhibits'):
+            st.caption('点击计算结果或字段，核对原值、出处与计算过程。')
+            for exhibit in shown['tool_exhibits']:
+                with st.expander(exhibit['label']):
+                    for line in exhibit['text'].splitlines():
+                        if line.startswith('https://'):
+                            st.link_button('打开字段来源', line)
+                        else:
+                            st.text(line)
+        if cited:
+            from public_library_ui import original_card
+            with st.expander('对照本轮原文与位置', expanded=True):
+                for source in cited:
+                    original_card(source)
+        with summary:
+            downloads(p)
+    elif not run and not waiting:
+        saved = bool(st.session_state.get('_library') and not st.session_state.get('_save_error'))
+        if local:
+            st.subheader(('已保存 ' if saved else '当前项目 · ') + str(len(p['materials'])) + ' 份资料')
+            st.caption('可以在资料库核对文件，或使用下方数据工具进行测算。')
+        else:
+            st.subheader('问题已保存' if saved else '已创建临时项目')
+            if not p.get('public_library', {}).get('items'):
+                st.caption('可先在「资料库」检索年报或官方统计，再开始研究。')
+    elif not running and run.get('status') not in ('needs_clarification', 'paused'):
         st.warning('本次研究尚未生成报告。资料与问题已保留。')
-    if p.get('workspace_error'): st.error(p['workspace_error'])
-    if run.get('async_request_outcome_unknown'):
-        st.caption('本页已停止等待；上游请求可能仍在执行。迟到结果不会覆盖当前研究，也不会自动重试。')
+    if not selected and not waiting and not running and study:
+        from audit_trail import for_project
+        from audit_ui import show
+        rows = (run.get('evidence_audit') or for_project(
+            p, study, p.get('submitted_question') or p['question']))
+        if rows:
+            from deliver_document import evidence_sheet
+            from deliver_ui import dashboard
+            dashboard(p,evidence_sheet(p,rows),slot='proof')
+            show(rows, p['id'])
+        elif local and any(m.get('kind') in ('csv','xlsx') for m in p.get('materials', [])):
+            st.caption('未识别出可定位的财务数字。请核对首张工作表的期间、指标列和预览是否完整。')
+    if not local and not waiting and not running and study and p.get('public_library'):
+        from public_library import matching_originals
+        count = len(matching_originals(p, study, p.get('submitted_question') or p['question']))
+        if count:
+            st.caption(f'资料库中有 {count} 份原文与当前研究范围匹配。新问题会重新匹配。')
+    if p.get('workspace_error') and not (run.get('status') == 'paused' and run.get('resume_policy')):
+        st.error(p['workspace_error'])
+    if run.get('async_request_outcome_unknown') and run.get('status') != 'paused':
+        st.caption('上游请求可能仍在执行。迟到结果不会覆盖当前研究，也不会自动重试。')
     if run.get('error'):
         with st.expander('查看本次研究状态'):
             st.write(run['error'])
@@ -212,71 +593,443 @@ def result_view(p):
             if run.get('error_http_status'): st.caption('服务响应状态：'+str(run['error_http_status']))
             request_id=(run.get('last_model_response') or {}).get('request_id')
             if request_id: st.caption('服务请求编号：'+request_id)
-    if not running and run.get('status') not in ('completed','complete','needs_clarification'):
-        if st.button('重试研究',key='retry_'+p['id']):
-            if start_research(p,p.get('submitted_question'),consent=p.get('material_consent',False)): st.rerun()
-    with st.expander('资料来源与研究记录'):
-        if local:
-            material_preview(p['materials'])
-            if p.get('material_consent') and st.button('撤销资料分析授权',key='revoke_'+p['id']):
-                revoke_materials(p)
-                TASKS.abandon(p,st.session_state.workspace_visitor)
-                st.rerun()
-        else:
-            from reporting import safe_url
-            for source in run.get('sources',[]):
-                url=safe_url(source.get('url',''))
-                if url: st.link_button(source.get('title') or url,url)
-        st.caption('实际响应模型：'+('、'.join(run.get('actual_models',[])) or '尚无模型响应'))
-        progress=run.get('request_progress') or {}
-        calls=max(run.get('metrics',{}).get('model_calls',0),progress.get('model_calls',0))
-        st.caption('模型请求：'+str(calls)+' 次')
+    if run.get('panel') and not running and run['status'] != 'completed':
+        from panel_ui import progress_panel
+        progress_panel(run)
+    material_permission(p)
+    if not waiting:
+        _launch(p, running)
+        if not running and run.get('status') != 'paused' and not p.get('research_case'):
+            from panel_ui import launch_panel
+            launch_panel(p)
+    if run:
+        _followup(p, running)
+    if local and not running:
+        data_tools(p)
+    if methods is not None:
+        from method_ui import render
+        with methods:
+            render(p, study)
+
+
+_ATTEMPT_LABELS = {
+    'rate_limited': '限流', 'response': '已收到响应', 'success': '已收到响应',
+    'model_unavailable': '模型不可用', 'upstream_unavailable': '服务暂不可用',
+    'platform_rate_limited': '共享额度受限', 'free_quota_exhausted': '免费额度用尽',
+    'timeout': '超时', 'network_error': '连接失败', 'authentication_failed': '服务认证失败',
+    'request_deadline_exceeded': '等待超时，上游结果未知', 'background_timeout': '后台等待超时',
+    'free_rate_limit': '今日额度或短时频率达到上限', 'free_request_limit': '本轮调用达到上限',
+    'usage_cost_limit': '本轮或今日剩余预算不足', 'usage_unavailable': '暂时无法核对额度',
+    'usage_invalid': '额度设置或调用记录无效', 'usage_cost_anomaly': '费用回执异常，已暂停调用',
+    'usage_blocked': '费用异常，服务已暂停', 'free_cost_anomaly': '免费服务费用异常，已暂停调用',
+    'showcase_cost_anomaly': '限时服务费用异常，已暂停调用', 'input_limit': '资料过长，请缩小范围',
+    'local_busy': '本机正在处理其他研究', 'local_runtime_error': '本机推理未能完成',
+    'table_check_failed': '解读未通过表格项目核对',
+    'scope_check_failed': '回答含未获资料支持的表述，已拦截。请补充资料或收窄问题。',
+    'service_changed': '研究服务已更改', 'service_unavailable': '研究服务暂不可用',
+    'response_invalid': '未能核对模型响应', 'response_truncated': '模型输出被截断',
+    'output_truncated': '模型输出被截断', 'action_invalid': '回答格式不符合要求',
+    'case_citation_invalid': '回答未通过档案引用检查', 'empty_response': '模型未返回有效内容',
+}
+
+
+def _usd(value):
+    # Keep sub-cent receipts legible without displaying floating-point noise.
+    return format(Decimal(format(value, '.12g')), 'f') + ' 美元'
+
+
+def _cost_label(metrics, calls):
+    receipts = metrics.get('cost_reported_calls', metrics.get('cost_reported_responses', 0))
+    if not calls:
+        return '尚无模型请求'
+    if not receipts:
+        return '费用未知，未收到费用回执'
+    total = _usd(metrics['actual_reported_usd'])
+    if receipts < calls:
+        return f'已知费用 {total}，另有 {calls - receipts} 次费用未知'
+    return '模型费用 ' + total
+
+
+def model_usage(p):
+    """Inspect one round at a time without changing the report or triggering a call."""
+    from providers import diagnostic_id
+    run = p['run']
+    history = p.get('run_history', [])
+    if history:
+        current_round = len(history)
+        number = st.selectbox('查看调用轮次', range(current_round, -1, -1),
+                              format_func=lambda i: ('本轮 · ' if i == current_round else '') + f'第 {i+1} 轮',
+                              key=f"usage_{p['id']}_{run.get('id', '')}")
+        if number < len(history):
+            run = history[number]
+        st.text(str(run.get('question', ''))[:240])
+    metrics = run.get('metrics', {})
+    progress = run.get('request_progress') or {}
+    calls = max(metrics.get('model_calls', 0), progress.get('model_calls', 0))
+    names = [name for name in run.get('actual_models', []) if diagnostic_id(name) and name != 'openrouter/free']
+    if run.get('offline_inference'):
+        st.caption('本机推理 · 使用已检索原文摘录' if any(s.get('official_excerpt') for s in run.get('sources', []))
+                   else '本机推理 · 未联网检索')
+    st.caption('实际响应模型：' + ('、'.join(names) or ('型号未确认' if calls else '尚无模型响应')))
+    limit = (run.get('resume_policy') or run.get('config') or {}).get('max_model_calls')
+    cap = f' · 本轮上限 {limit} 次' if limit is not None else ''
+    st.caption(f"模型请求：{calls} 次{cap} · 已收到模型响应：{metrics.get('model_responses', 0)} 次")
+    if calls:
+        tokens = metrics.get('tokens', 0)
+        st.caption(_cost_label(metrics, calls) + (f' · 已报告 {tokens:,} tokens' if tokens else ''))
+    code = run.get('error_code')
+    if code:
+        status = run.get('error_http_status')
+        st.caption('未完成原因：' + _ATTEMPT_LABELS.get(code, code) + (f' · HTTP {status}' if status else ''))
+    if metrics.get('model_switches'):
+        st.caption(f"自动切换模型：{metrics['model_switches']} 次 · 沿用当前问题、前文与证据")
+    attempts = [item for event in run.get('routing_events', []) for item in event.get('attempts', [])]
+    for i, attempt in enumerate(attempts, 1):
+        requested = diagnostic_id(attempt.get('requested_model')) or '型号未确认'
+        actual = diagnostic_id(attempt.get('actual_model'))
+        outcome = _ATTEMPT_LABELS.get(attempt.get('outcome'), '请求未完成')
+        line = f'{i}. 请求 {requested} · {outcome}'
+        if attempt.get('http_status'):
+            line += f" · HTTP {attempt['http_status']}"
+        if actual and actual != 'openrouter/free' and actual != requested:
+            line += f' · 响应 {actual}'
+        if 'cost' in attempt:
+            line += ' · ' + _usd(attempt['cost'])
+        st.caption(line)
+    if calls > len(attempts):
+        states = {'started': '已发出，响应尚未确认', 'completed': '已返回响应', 'failed': '请求未完成'}
+        events = [event for event in progress.get('events', []) if event.get('kind') == 'model']
+        for event in events[-(calls - len(attempts)):]:
+            st.caption((diagnostic_id(event.get('requested_model')) or '型号未确认') + ' · ' +
+                       states.get(event.get('state'), '结果未知'))
+    return run
+
+
+def _activity(p):
+    with st.expander('研究记录与调用详情'):
+        run = model_usage(p)
         if run.get('status') not in ('completed','complete') and run.get('gaps'):
             st.caption('未完成的原因（研究诊断，不是分析报告）：')
             for gap in run['gaps'][-8:]:
                 st.caption(str(gap))
-        if run.get('metrics',{}).get('model_responses'):
-            st.caption('已收到模型响应：'+str(run['metrics']['model_responses'])+' 次；响应成功不代表研究动作已完成。')
-        if run.get('routing_events'):
-            st.caption('自动切换模型：'+str(run.get('metrics',{}).get('model_switches',0))+' 次；切换时沿用当前问题、前文与证据。')
-            outcomes={'rate_limited':'限流','response':'已收到响应','model_unavailable':'不可用',
-                      'upstream_unavailable':'服务暂不可用','platform_rate_limited':'共享额度受限',
-                      'free_quota_exhausted':'免费额度用尽','timeout':'超时','network_error':'连接失败',
-                      'request_deadline_exceeded':'本地等待已超时，上游结果未知'}
-            for event in run['routing_events'][-12:]:
-                for attempt in event.get('attempts',[]):
-                    result=outcomes.get(attempt.get('outcome'),'请求未完成')
-                    st.caption(str(attempt.get('requested_model',''))+' · '+result)
-        elif progress.get('events'):
-            states={'started':'已发出，响应尚未确认','completed':'已返回响应','failed':'请求未完成'}
-            for event in progress['events']:
-                if event.get('kind')=='model':
-                    st.caption(str(event.get('requested_model') or '型号未确认')+' · '+
-                               states.get(event.get('state'),'结果未知'))
+        if run is not p['run'] and run.get('study', {}).get('brief'):
+            from research_brief import brief_text
+            st.text(brief_text(run['study']))
         if run.get('plan'): st.json(run['plan'])
         if run.get('calculations'): st.json(run['calculations'])
-    if local and not p.get('material_consent'):
-        st.info('资料分析授权已撤销。重新授权后才能继续追问。')
-        if st.button('重新允许 AI 分析这些资料',key='reauthorize_'+p['id']):
-            p['material_consent']=True; st.rerun()
-    if len(p['chat'])>2:
-        with st.expander('查看之前的对话'):
-            for m in p['chat']:
-                with st.chat_message(m['role']): st.markdown(m['content'])
-    question=st.chat_input('继续追问这个研究…',key='followup_'+p['id'],
-                           disabled=running or (local and not p.get('material_consent')))
+
+
+def _permission_changed(pid, key):
+    # Streamlit applies callbacks before the script, so a ready worker cannot
+    # merge a response after the user has just withdrawn permission.
+    if key not in st.session_state or pid not in st.session_state.get('workspace_projects', {}):
+        return
+    p = st.session_state.workspace_projects[pid]
+    if st.session_state[key]:
+        p['material_consent'] = True
+    else:
+        running = (p.get('run') or {}).get('status') in ACTIVE
+        revoke_materials(p)
+        if p.get('council'):
+            from expert_meeting import source_change
+            source_change(p)
+        if running and st.session_state.get('_library'):
+            st.session_state['_withdraw_job'] = pid
+        elif running:
+            TASKS.abandon(p, st.session_state.workspace_visitor)
+
+
+def material_permission(p):
+    """Tie an explicit grant to this upload or this particular archive version."""
+    case = p.get('research_case')
+    if case:
+        if not (case.get('updated_by_user') or case.get('imported_unverified')):
+            return
+        key = 'case_consent_' + p['id'] + '_' + str(case['version'])
+        label = '允许 AI 分析本版更新资料的必要内容'
+    elif p['workspace_kind'] == 'local':
+        key = 'authorize_' + p['id']
+        label = '允许 AI 分析本次上传资料的必要内容'
+    else:
+        return
+    st.session_state.setdefault(key, p.get('material_consent', False))
+    st.checkbox(label, key=key, on_change=_permission_changed, args=(p['id'], key))
+    if not case:
+        st.caption('授权仅适用于本项目。开始分析或追问时才会发送必要的文字和统计结果，取消勾选可撤销授权。')
+
+
+def _launch(p, running):
+    run = p.get('run') or {}
+    if run.get('status') == 'paused' and run.get('resume_policy'):
+        return
+    if running or run.get('status') in ('completed', 'complete', 'needs_clarification'):
+        return
+    local = p['workspace_kind'] == 'local'
+    label = '重试研究' if run or p.get('workspace_error') else ('开始分析' if local else '开始研究')
+    if run.get('panel_requested'):
+        label = '改用单模型研究'
+    if st.button(label, key='retry_' + p['id'], type='primary', disabled=local and not p['material_consent']):
+        start_research(p, p.get('submitted_question'), consent=p.get('material_consent', False))
+        st.rerun()
+
+
+def _followup(p, running):
+    if (p.get('run') or {}).get('status') == 'needs_clarification':
+        return
+    local = p['workspace_kind'] == 'local'
+    linked=any((p.get('council') or {}).get(k) for k in ('files','turns','rounds'))
+    if st.session_state.pop('held_followup_'+p['id'],False):
+        st.info('追问已保留，请在专家会议中查看。')
+    if linked:
+        from expert_meeting import MODES as reply_modes
+        from council_ui import ask_or_hold,remaining_for_inline
+        mode=st.radio('追问去向',reply_modes,horizontal=True,key='thread_mode_'+p['id'])
+        remaining=remaining_for_inline()
+        if not remaining:
+            st.caption('本次只会保留问题。可用次数恢复后，请到专家会议确认发送。')
+        if mode=='更新报告':
+            st.caption('答复会加入待审稿。未重新通过会签前，正式版保持不变。')
+    question = st.chat_input('继续追问这个研究…', key='followup_' + p['id'],
+                             disabled=running or (local and not p.get('material_consent')))
     if question:
-        if start_research(p,question,consent=p.get('material_consent',False)): st.rerun()
+        if linked:
+            try:
+                sent=ask_or_hold(p,question,remaining,mode=mode)
+                if not sent:
+                    st.session_state['held_followup_'+p['id']]=True
+                st.rerun()
+            except ValueError as exc:
+                st.warning(str(exc))
+                return
+        if start_research(p, question, consent=p.get('material_consent', False)):
+            st.rerun()
         st.error(p['workspace_error'])
-    if local and not running: data_tools(p)
+
+
+def _materials(p):
+    if p.get('research_case'):
+        from case_ui import render_case_sources
+        material_permission(p)
+        render_case_sources(p['research_case'])
+        return
+    if p['workspace_kind'] == 'local':
+        st.subheader('上传资料')
+        material_permission(p)
+        material_preview(p['materials'])
+        return
+    st.subheader('公开资料')
+    from public_library_ui import render_lookup
+    render_lookup(p, busy=(p.get('run') or {}).get('status') in ACTIVE)
+    selected = current_or_retained_report(p)
+    if selected and selected['retained']:
+        st.caption('上次成功报告的来源')
+        _source_list(selected['run'])
+        if (p.get('run') or {}).get('sources'):
+            with st.expander('本轮新增或复用的资料，尚未形成新报告'):
+                _source_list(p['run'])
+    elif any(not s.get('official_excerpt') for s in (p.get('run') or {}).get('sources', [])):
+        st.subheader('研究中的其他来源')
+        _source_list({'sources': [s for s in p['run']['sources'] if not s.get('official_excerpt')]})
+
+
+def _source_list(run):
+    """Source IDs are scoped to a run. Do not mix in other entity histories."""
+    from reporting import safe_url
+    if not run.get('sources'):
+        st.caption('还没有可查看的公开来源。取得的资料会按报告中的来源编号列在这里。')
+    for source in run.get('sources', []):
+        url = safe_url(source.get('url', ''))
+        with st.container(border=True):
+            st.text(' · '.join(str(v) for v in (source.get('id'), source.get('title') or url) if v))
+            if source.get('snippet'):
+                st.text(source['snippet'][:600])
+            if source.get('published_at'):
+                st.text('发布于 ' + str(source['published_at']))
+            if source.get('retrieved_at'):
+                st.text('读取于 ' + str(source['retrieved_at']))
+            if url:
+                st.link_button('查看原文', url)
+
+
+def _save_note(pid):
+    key = 'note_' + pid
+    text = st.session_state[key].strip()
+    if text:
+        st.session_state.project_notes.setdefault(pid, []).append(text)
+        st.session_state[key] = ''
+        st.session_state.note_drafts.pop(pid, None)
+
+
+def _remember_note(pid):
+    if pid in st.session_state.get('workspace_projects', {}) and 'note_' + pid in st.session_state:
+        st.session_state.note_drafts[pid] = st.session_state['note_' + pid]
+
+
+def _discussion(p):
+    if p['chat']:
+        st.subheader('研究对话')
+        for message in p['chat']:
+            with st.chat_message(message['role']):
+                if message['role'] == 'user':
+                    st.text(message['content'])
+                else:
+                    if case := p.get('research_case'):
+                        version = message.get('case_version')
+                        if version == case['version']:
+                            st.caption('基于档案版本 ' + str(version))
+                        elif version is not None:
+                            st.warning(f'这段解读对应旧版档案 V{version}，请按当前版本重新核对。')
+                        else:
+                            st.caption('历史解读未记录档案版本，请先核对。')
+                    st.markdown(message['content'])
+    elif not (p.get('council') or {}).get('turns'):
+        st.caption('尚无 AI 对话。发起研究后的提问和回答会保留在这里。')
+    pid = p['id']
+    st.subheader('我的笔记')
+    st.caption('保存的笔记跟随当前访客项目，不会发送给 AI，也不会写入报告。')
+    for note in st.session_state.project_notes.get(pid, []):
+        with st.container(border=True):
+            st.text(note)
+    key = 'note_' + pid
+    st.session_state.setdefault(key, st.session_state.note_drafts.get(pid, ''))
+    st.text_area('记录待核实的问题或自己的判断', key=key, height=100, max_chars=4000,
+                 on_change=_remember_note, args=(pid,), placeholder='例如，核对年报中的合并范围是否发生变化。')
+    st.button('保存笔记', key='save_note_' + pid, on_click=_save_note, args=(pid,))
+
+
+def _project_status(p):
+    run = p.get('run') or {}
+    if run.get('status') in ACTIVE:
+        return '研究中'
+    if run.get('status') == 'paused':
+        return '已暂停'
+    if p.get('study_example'):
+        from study_examples import EXAMPLES
+        return EXAMPLES[p['study_example']['code']][0]+'案例'
+    if p.get('research_case'):
+        return '研究档案 · V' + str(p['research_case']['version'])
+    if run.get('status') == 'needs_clarification':
+        return '待确认主体'
+    if (p.get('council') or {}).get('rounds') or (p.get('council') or {}).get('analysis'):
+        from review_board import verdict
+        try:
+            return verdict(p)
+        except ValueError:
+            return '待复核'
+    if run.get('status') in ('completed', 'complete') and run.get('report'):
+        return '待复核' if run.get('data_stale') else '报告已生成'
+    if run.get('report_supported') and run.get('report'):
+        return '阶段报告'
+    return '待重试' if p.get('workspace_error') or run else '待研究'
+
+
+def _project(p):
+    pid = p['id']
+    st.html(f'<div class="sl-project"><div class="sl-meta"><span>项目编号 {pid}</span>'
+            f'<span class="sl-state">{_project_status(p)}</span></div>'
+            f'<h1>{escape(p["question"])}</h1></div>')
+    key = 'view_' + pid
+    st.session_state.setdefault(key, st.session_state.project_views.get(pid, VIEWS[0]))
+    with st.container(key='view_nav'):
+        view = st.radio('研究视图', VIEWS, key=key, horizontal=True, width='stretch', label_visibility='collapsed')
+        st.session_state.project_views[pid] = view
+    # Just one fragment per run, independent of the visible view.
+    render_running(p)
+    if p.get('council'):
+        from council_ui import service_queue
+        service_queue(p)
+    with st.container(key='project_body', border=True):
+        case = p.get('research_case') or {}
+        if case.get('updated_by_user') or case.get('imported_unverified'):
+            st.warning('本版含用户提供的资料，尚未经独立来源核验。程序计算仅说明这些输入的结果。')
+        if view == '专家会议':
+            from council_ui import render
+            render(p)
+        elif p.get('study_example'):
+            from example_ui import render
+            render(p, view)
+        elif view == '资料库':
+            _materials(p)
+            if not p.get('research_case') and (not p.get('run') or p.get('review_archive')):
+                from challenge_ui import archive_section
+                archive_section(p)
+        else:
+            if view == '讨论记录':
+                _discussion(p)
+            if p.get('research_case'):
+                from case_ui import render_case
+                methods = st.container() if view == '研究报告' else None
+                render_case(p, discussion=view == '讨论记录')
+                if methods is not None:
+                    from method_ui import render
+                    study = (p.get('run') or {}).get('study') or study_for(p, p['question'])
+                    if study.get('advice'):
+                        with methods:
+                            render(p, study)
+            elif view == '研究报告':
+                result_view(p)
+            elif p.get('run'):
+                if p['run']['status'] == 'needs_clarification':
+                    _scope_choice(p, p['run'].get('study', {}))
+                if p.get('workspace_error'):
+                    st.warning(p['workspace_error'])
+                _followup(p, p['run']['status'] in ACTIVE)
+    if not p.get('research_case') and p.get('run'):
+        _activity(p)
+
+
+@st.dialog('我的访客项目')
+def _project_dialog(current):
+    check_access()
+    st.caption(deadline())
+    st.caption('原标签页可直接刷新。在个人设备勾选「允许在此浏览器找回项目」后，可在首页恢复上次访问。')
+    for item in reversed(list(st.session_state.workspace_projects.values())):
+        pid = item['id']
+        with st.container(border=True):
+            st.caption(MODES[item['workspace_kind']] + '　·　' + pid + '　·　' + _project_status(item))
+            st.text(item['question'][:100] + ('…' if len(item['question']) > 100 else ''))
+            # Apply this navigation before mounting the module widget again.
+            if st.button('当前项目' if item is current else '打开项目', key='history_' + pid,
+                         disabled=item is current, width='stretch',
+                         on_click=st.session_state.update, kwargs={'project_to_open': pid}):
+                st.rerun()
+    clear_controls()
+
+
+def _topbar(p, kind, busy):
+    with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
+        st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
+                'Strategy Lab <small title="3.0 · 20261216.29">3.0</small></div>')
+        projects = st.session_state.workspace_projects
+        if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
+                                  icon=':material/folder_open:', disabled=busy):
+            _project_dialog(p)
+        if p:
+            st.button('开始新的研究', on_click=new_research, args=(kind,), icon=':material/add:', disabled=busy)
+
+
+def _landing():
+    st.html('<div class="sl-hero"><div class="sl-kicker">企业与行业研究</div>'
+            '<h1>从一个问题，开始研究</h1>'
+            '<p>从公开信息或手边的资料出发，分析战略、经营、财务与投资问题。</p>'
+            '<div class="sl-waves" aria-hidden="true">' +
+            ''.join(f'<i style="--n:{n}"></i>' for n in range(24)) + '</div></div>')
 
 
 def render_workspace():
+    prepare_session()
     init_workspace()
+    kind = 'local' if st.session_state.workspace_mode == MODES['local'] else 'ai'
+    p = current_project(kind)
+    _prepare_background(p)
+    # Persist explicit grants, withdrawals, newly opened projects and changes
+    # from callbacks before any run can be dispatched.
+    checkpoint()
     # This maintenance panel exists only while the owner explicitly enables
     # one-time initialization in server Secrets. It cannot enable billing.
     from showcase_service import get_showcase_setup_status, initialize_showcase_ledger
-    setup=get_showcase_setup_status()
+    from local_model import local_runtime
+    setup = {'initialize_ledger': False} if local_runtime('local') else get_showcase_setup_status()
     if setup['initialize_ledger']:
         with st.expander('限时展示维护',expanded=True):
             st.caption('只初始化当前实例的预算记录，不发送模型请求。之后须由维护者在后台关闭初始化并启用服务。')
@@ -289,24 +1042,31 @@ def render_workspace():
                     except Exception:
                         st.error('预算记录未能建立，请检查后台配置。已有额度不会重置。')
             else: st.info('后台配置或已有预算记录需要检查，当前不会启用付费调用。')
-    st.markdown('**◈ Strategy Lab**')
-    st.radio('研究模块',['AI 研究','本地研究'],horizontal=True,key='workspace_mode',label_visibility='collapsed',
-             on_change=lambda: st.session_state.update(workspace_input_error=''))
-    kind='local' if st.session_state.workspace_mode=='本地研究' else 'ai'
-    p=current_project(kind)
+    busy = bool(p and (p.get('run') or {}).get('status') in ACTIVE)
+    _topbar(p, kind, busy)
+    visible_error = st.session_state.get('_save_error')
+    visitor_bar()
+    if not p:
+        _landing()
+    with st.container(key='module_nav' if p else 'composer', border=not p):
+        st.radio('研究模块', list(MODES.values()), horizontal=True, key='workspace_mode',
+                 label_visibility='collapsed', on_change=_switch_mode, disabled=busy)
+        if not p:
+            if kind == 'local':
+                local_input()
+            else:
+                public_input()
+            if st.session_state.workspace_input_error:
+                st.error(st.session_state.workspace_input_error)
     if p:
-        st.button('开始新的研究',on_click=new_research,args=(kind,))
-        if p.get('research_case'):
-            from case_ui import render_case
-            render_case(p)
-        else: result_view(p)
-    elif kind=='local': local_input()
-    else: public_input()
-    if st.session_state.workspace_input_error: st.error(st.session_state.workspace_input_error)
-    with st.sidebar:
-        st.subheader('本次会话的研究')
-        for item in reversed(list(st.session_state.workspace_projects.values())):
-            if item['workspace_kind']!=kind: continue
-            if st.button(item['question'][:40],key='history_'+item['id'],use_container_width=True):
-                st.session_state.workspace_active[kind]=item['id']; st.rerun()
-        st.caption('重要报告请及时下载。刷新、断连或服务重启可能清空本次会话。')
+        _project(p)
+    elif kind == 'ai':
+        from case_ui import home_entry
+        from example_ui import home
+        home()
+        home_entry()
+    checkpoint()
+    if not visible_error and st.session_state.get('_save_error'):
+        st.warning(st.session_state['_save_error'])
+    if st.session_state.workspace_projects:
+        st.caption('请及时下载重要报告。使用共享电脑时，离开前请在「本次项目」中清除记录。')
