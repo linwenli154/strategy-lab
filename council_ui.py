@@ -168,7 +168,7 @@ def _compose(p,c,remaining,*,inline=False):
     if meeting.busy(p):
         st.info('研究未结束，发言会先入队。主任务继续执行，暂停期间不发起新调用。')
     if not panel_available():
-        st.caption('本机模型尚不可用。可在项目内核算、保留问题与查看记录。')
+        st.caption('当前未接入实时会议模型。可保留议题，在「补充资料」核对表格，或查阅已有审议记录。')
     elif inline and not remaining:
         st.caption('暂时无法发起模型请求。可先保留问题，待次数可用后到专家会议确认发送。')
     suggested=''
@@ -190,7 +190,8 @@ def _compose(p,c,remaining,*,inline=False):
         mode=st.radio('如何处理这次回答',meeting.MODES,horizontal=True)
         priority=st.checkbox('优先处理本条议题')
         st.caption('仅讨论保留原稿，另作专项可单独下载，更新报告会把答复合并到主报告待审稿。全员通过后才替换正式版。')
-        st.caption('按当前授权调用本机模型。遇到单个模型故障最多尝试 3 次。')
+        if remaining:
+            st.caption('按当前授权调用本机模型。遇到单个模型故障最多尝试 3 次。')
         label='提交议题' if meeting.busy(p) else '发送给专家'
         sent=st.form_submit_button(label if remaining else '保留问题',type='primary')
     if sent:

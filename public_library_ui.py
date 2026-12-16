@@ -136,8 +136,12 @@ def render_lookup(project, busy=False):
     with st.container(horizontal=True, vertical_alignment='center'):
         st.markdown(f"**已读取 {len(library['items'])} 份原文**")
         if current and not run:
-            st.button('用原文开始研究', key='use_originals_' + pid, type='primary',
-                      on_click=_start_from_library, args=(pid,))
+            from auto_service import inference_options
+            if inference_options('public')[0]:
+                st.button('用原文开始研究', key='use_originals_' + pid, type='primary',
+                          on_click=_start_from_library, args=(pid,))
+            else:
+                st.caption('AI 暂不可用。回到「研究报告」可查看已定位的数字和计算依据。')
             from local_model import panel_available
             if panel_available():
                 st.button('三模型独立研究', key='panel_originals_' + pid,

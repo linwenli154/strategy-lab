@@ -149,7 +149,9 @@ def _quick_lookup(question):
     pair = comparison_terms(p)
     if pair and all(re.fullmatch(r'[0-9]{6}', t) and t in question for t in pair):
         return (kind, pair, year)
-    if kind == 'reports' and re.fullmatch(r'[0-9]{6}', term) and term in question and not pair:
+    if (kind == 'reports' and re.fullmatch(r'[0-9]{6}', term)
+            and re.findall(r'(?<!\d)[0-9]{6}(?!\d)', question) == [term]
+            and len(study_for(p, question)['scope']['subjects']) == 1):
         return (kind, (term,), year)
     return None
 
@@ -167,7 +169,8 @@ def _research_from_originals(question, request, *, analyse):
             events = (collect_comparison(p, visitor, year) if len(terms) == 2 else
                       [collect(p, visitor, kind, terms[0], year)])
         if not all(e.get('result') for e in events):
-            p['workspace_error'] = '原文未收齐。请在资料库核对检索记录并补查，尚未提交模型。'
+            problem = next((e.get('error') for e in events if e.get('error')), '原文未收齐。')
+            p['workspace_error'] = problem + ' 请在资料库核对检索记录并补查，尚未提交模型。'
     except ServiceError:
         p['workspace_error'] = '未能完成官方检索。请在资料库核对检索条件，尚未提交模型。'
     if p.get('workspace_error'):
@@ -237,14 +240,8 @@ def data_tools(p):
 
 
 def _inference_notice(*, public=False):
-    from auto_service import get_service_runtime
-    from providers import ServiceError
-    try:
-        runtime = get_service_runtime('public' if public else 'local')
-        ready = runtime.available and runtime.config.get('authorized') is not False
-        on_device = bool(runtime.config.get('local_inference'))
-    except ServiceError:
-        ready = on_device = False
+    from auto_service import inference_options
+    ready, on_device = inference_options('public' if public else 'local')
     if not ready:
         st.caption('在线 AI 暂不可用。输入年份和全国统计指标或股票代码，仍可实时查原文、复算和下载。'
                    if public else '在线 AI 暂不可用。上传后点「仅创建项目」，可核对表格、测算和下载。')
@@ -759,12 +756,16 @@ def material_permission(p):
 
 
 def _launch(p, running):
+    from auto_service import inference_options
     run = p.get('run') or {}
     if run.get('status') == 'paused' and run.get('resume_policy'):
         return
     if running or run.get('status') in ('completed', 'complete', 'needs_clarification'):
         return
     local = p['workspace_kind'] == 'local'
+    if not inference_options('local' if local or p.get('research_case') else 'public')[0]:
+        st.caption('AI 暂不可用。项目内计算、补充资料和现有报告仍可使用。')
+        return
     label = '重试研究' if run or p.get('workspace_error') else ('开始分析' if local else '开始研究')
     if run.get('panel_requested'):
         label = '改用单模型研究'

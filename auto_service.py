@@ -126,6 +126,16 @@ def get_service_runtime(purpose='public'):
     return ServiceRuntime(enabled, ready, reason, config, model_key, search_key, fingerprint)
 
 
+def inference_options(purpose):
+    """Read capabilities without dispatching a request or returning the credentials."""
+    try:
+        runtime = get_service_runtime(purpose)
+        return (runtime.available and runtime.config.get('authorized') is not False,
+                bool(runtime.config.get('local_inference')))
+    except ServiceError:
+        return False, False
+
+
 def get_service_status(purpose='public'):
     runtime = get_service_runtime(purpose)
     if runtime.config.get('local_inference'):
