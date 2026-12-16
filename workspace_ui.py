@@ -634,6 +634,7 @@ def result_view(p):
 
 
 _ATTEMPT_LABELS = {
+    'site_worker_failed': '站内推理进程未完成',
     'site_unavailable': '站内短答暂时不可用', 'site_busy': '站内模型正忙',
     'free_models_unavailable': '外部免费模型暂不可用',
     'rate_limited': '限流', 'response': '已收到响应', 'success': '已收到响应',
@@ -1032,7 +1033,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261216.30.3">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261216.30.4">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

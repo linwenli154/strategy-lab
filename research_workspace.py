@@ -737,7 +737,14 @@ def advance_research(p, visitor_id):
                     if local and not p.get('material_consent'):
                         run.update(status='paused',error='资料分析授权已撤销。')
                         return
-                    result = site_chat(runtime, visitor_id, run['id'], purpose, task, retry=bool(attempt))
+                    try:
+                        result = site_chat(runtime, visitor_id, run['id'], purpose, task, retry=bool(attempt))
+                    except ServiceError as exc:
+                        if attempt or not check or exc.code != 'response_truncated':
+                            raise
+                        record_model_response(run, exc.diagnostics)
+                        run['stage'] = '核对表格并重新生成简短建议'
+                        continue
                 else:
                     result=model.chat(messages)
                 record_model_response(run,result)

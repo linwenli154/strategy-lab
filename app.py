@@ -2,6 +2,12 @@
 from pathlib import Path
 
 import streamlit as st
+from streamlit import config as _streamlit_config
+
+# Streamlit 1.51 can reference an expired browser-side ForwardMsg after
+# multiple download reruns. Send the actual element for all permitted
+# messages. This does not disable project persistence or alter upload limits.
+_streamlit_config.set_option('global.minCachedMessageSize', 2**31)
 
 st.set_page_config(page_title='Strategy Lab', page_icon='◈', layout='wide', initial_sidebar_state='collapsed')
 st.html(Path(__file__).parent / 'assets' / 'workspace.css')
