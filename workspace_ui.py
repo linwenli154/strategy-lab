@@ -570,6 +570,13 @@ def result_view(p):
         if rows:
             from deliver_document import evidence_sheet
             from deliver_ui import dashboard
+            if not local and not run and len(rows) == 1 and not rows[0].get('growth'):
+                from stat_search import postal_reference
+                row = rows[0]
+                ref = postal_reference(row['metric'], int(row['year'][:4]))
+                if ref and row['url'].startswith('https://www.stats.gov.cn/'):
+                    st.caption('本次采用国家统计局的披露精度。未读到行业公报的同比，可另行核对下列原文。')
+                    st.link_button('另行核对国家邮政局年度公报', ref['url'])
             dashboard(p,evidence_sheet(p,rows),slot='proof')
             show(rows, p['id'])
         elif local and any(m.get('kind') in ('csv','xlsx') for m in p.get('materials', [])):
@@ -1000,7 +1007,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261216.29">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261216.29.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):
