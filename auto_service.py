@@ -478,3 +478,44 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                          structured_report=purpose == 'local')
     search = TavilySearch(runtime._search_key, transport=search_transport) if cfg['search_authorized'] else None
     return model, search
+
+
+def site_chat(runtime, visitor_id, request_id, purpose, task, retry=False):
+    """Use the same revocable, zero-cost limits as the cloud free model route."""
+    import site_inference as site
+    if not isinstance(runtime, ServiceRuntime) or purpose not in ('local', 'public'):
+        raise ServiceError('站内服务未启用。', code='service_unavailable')
+    current = _current(runtime)
+    cfg = current.config
+    if (cfg['purpose'] != purpose or not cfg.get('public_free_v3') or not cfg.get('free_only')
+            or not cfg.get('authorized') or cfg.get('max_cost_usd') != 0):
+        raise ServiceError('研究授权已更改。', code='service_changed')
+    visitor, request = _identifier(visitor_id), _identifier(request_id)
+    deadline = time.monotonic() + min(cfg['timeout'], 40)
+    attempts = []
+    progress = None
+    _GUARD.reserve(visitor, request, 'model', cfg)
+    try:
+        try:
+            _remaining(deadline)
+            with metered_request('free', visitor, request, 'model', cfg) as receipt:
+                seconds = _remaining(deadline)
+                progress = publish_request_progress('model', 'started', requested_model=site.MODEL)
+                attempt = dict(requested_model=site.MODEL, outcome='response', cost=0)
+                attempts.append(attempt)
+                receipt.update(cost_usd=0)
+                result = site.infer(task, retry, seconds)
+                receipt.update(actual_model=site.MODEL)
+                attempt.update(actual_model=site.MODEL)
+                result.update(routing=_routing(attempts))
+                _remaining(deadline)
+                _current(runtime)
+            publish_request_progress('model', 'completed', token=progress, actual_model=site.MODEL)
+            return result
+        except ServiceError as error:
+            if attempts:
+                attempts[-1]['outcome'] = error.code
+                publish_request_progress('model', 'failed', token=progress)
+            raise _routing_error(error, attempts) from None
+    finally:
+        _GUARD.release(visitor)

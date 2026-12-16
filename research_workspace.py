@@ -701,7 +701,14 @@ def advance_research(p, visitor_id):
             if not run.pop('public_qa_pending' if cloud_qa else 'local_call_pending',False): return
             from engine import record_model_response
             messages=_case_messages(p) if case else _local_messages(p) if local else _offline_messages(p)
-            check = run.get('table_check') if run.get('offline_inference') else None
+            task = None
+            if (cloud_qa or local and p.get('material_consent')) and not case:
+                from auto_service import ServiceRuntime
+                if (isinstance(runtime, ServiceRuntime) and runtime.config.get('public_free_v3')
+                        and runtime.config.get('free_only') and run['config'].get('public_free_v3')):
+                    import site_inference
+                    task = site_inference.prepare(run, local)
+            check = run.get('table_check') if run.get('offline_inference') or task else None
             with_sources = any(s.get('official_excerpt') for s in run.get('sources', []))
             check_scope = cloud_qa or (run.get('offline_inference') and not case and not local and
                            (with_sources or run.get('study', {}).get('scope', {}).get('kind') not in (None, 'topic')))
@@ -721,12 +728,21 @@ def advance_research(p, visitor_id):
                         run['case_citation_repair_requested']=True
                         run['stage']='核对并修正资料引用'
                 run['metrics']['model_calls']+=1
-                result=model.chat(messages)
+                if task:
+                    from auto_service import site_chat
+                    if local and not p.get('material_consent'):
+                        run.update(status='paused',error='资料分析授权已撤销。')
+                        return
+                    result = site_chat(runtime, visitor_id, run['id'], purpose, task, retry=bool(attempt))
+                else:
+                    result=model.chat(messages)
                 record_model_response(run,result)
                 if p.get('run') is not run or run.get('status')!='running': return
                 answer=str(result.get('content') or '').strip()
                 if not answer: raise ServiceError('AI 未返回有效分析内容，请稍后重试。',code='empty_response')
                 issue = unsupported_claim(run, answer) if check_scope else ''
+                if task and not issue:
+                    issue = site_inference.issue(task, answer)
                 if cloud_qa and not with_sources and re.search(r'https?://|\[S\d+\]', answer, re.I):
                     issue = '当前没有提供原文，不能给出链接或来源编号。'
                 if issue:
@@ -847,7 +863,13 @@ def workspace_report(p):
                             + redact(brief_text(run['study']))})
     if run.get('table_check'):
         sections.insert(1, {'title': '表格程序核对', 'text': redact(run['table_check']['text'])})
-    if run.get('public_free_qa'):
+    from site_inference import MODEL as site_model
+    if site_model in run.get('actual_models', []):
+        text = '站内开源模型根据程序核对结果生成简短解读，未进行专家会签。'
+        if run.get('public_free_qa'):
+            text += '文末来源编号由程序按本轮核对材料关联。'
+        sections.insert(0, {'title': '研究范围', 'text': text})
+    elif run.get('public_free_qa'):
         if run.get('verified_brief'):
             notice = '程序按官方披露的原始金额独立复算。云端模型提供核查建议，未经专家会签。'
         elif any(s.get('official_excerpt') for s in run.get('sources', [])):
