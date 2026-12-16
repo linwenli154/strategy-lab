@@ -8,13 +8,31 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from project_library import GuestLibrary
+from service_usage import workspace_directory
 from visitor_store import ConflictError, StoreError, VisitorStore
 
 _ROOT = Path(__file__).resolve().parent
-DATABASE = _ROOT / '.strategy_runtime' / 'visitors.sqlite3'
+LEGACY_DATABASE = _ROOT / '.strategy_runtime' / 'visitors.sqlite3'
+DATABASE = workspace_directory() / 'visitors.sqlite3'
 _bridge = st.components.v2.component(
     'strategy_visitor', js=(_ROOT / 'assets' / 'visitor.js').read_text(encoding='utf-8')
 )
+
+
+def _open_visit(token, *, fresh, current_store=False):
+    """A fresh credential never opens the old deployment's database.
+
+    An existing credential stays in its original store, including all
+    revision checks, revocations and the original expiry. Never copy rows.
+    """
+    library = GuestLibrary(VisitorStore(DATABASE), token)
+    if fresh:
+        return library, None
+    restored = library.restore()
+    if restored is None and not current_store and LEGACY_DATABASE.exists():
+        library = GuestLibrary(VisitorStore(LEGACY_DATABASE), token)
+        restored = library.restore()
+    return library, restored
 
 
 def _handshake():
@@ -37,9 +55,9 @@ def _handshake():
         return
     try:
         token = reply.get('token')
-        library = GuestLibrary(VisitorStore(DATABASE), token)
+        library, restored = _open_visit(token, fresh=token == seed,
+                                        current_store=reply.get('currentStore') is True)
         if token != seed:
-            restored = library.restore()
             if restored is None:
                 # A spent credential is never allowed to start another library.
                 _reset('上次访问没有可恢复的项目。已开始新的访客访问。')
@@ -50,6 +68,10 @@ def _handshake():
         for key in ('_visitor_seed', '_visitor_nonce', '_rotate_guest'):
             state.pop(key, None)
     except (ValueError, StoreError):
+        if token == seed:
+            state['_guest_volatile'] = True
+            state['_visitor_notice'] = '保存服务暂时不可用，本次仅临时使用。请在刷新或离开前下载报告。'
+            return
         st.error('暂时无法读取访客记录。为保护已有项目，未写入任何更改。')
         if st.button('重新读取'):
             st.rerun()

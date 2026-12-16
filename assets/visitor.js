@@ -40,7 +40,12 @@ export default function ({data, setStateValue}) {
     const token = !data.rotate && /^[a-f0-9]{64}$/.test(previous || "") ? previous : data.seed;
     sessionStorage.setItem(name, token);
     if (sessionStorage.getItem(name) !== token) throw new Error();
-    reply = {token, challenge:data.challenge};
+    // Distinguish an empty new tab on refresh from a pre-upgrade visitor.
+    // The marker is only a storage hint. Restoring still requires the full
+    // credential and authenticated decryption in the matching database.
+    const hint = name + ".storage";
+    if (token === data.seed) sessionStorage.setItem(hint, token.slice(-16));
+    reply = {token, challenge:data.challenge, currentStore:sessionStorage.getItem(hint) === token.slice(-16)};
   } catch {
     reply = {blocked:true, challenge:data.challenge};
   }
