@@ -158,14 +158,19 @@ def task_for(run, local):
         if not refs or len(brief['summary']) > 250:
             return
         system = '用一句中文给出下一步具体核查建议。只讲核查方法，请勿列举数值。'
-        method = (('如何结合分红决议和实施公告，核查权益变动的实际日期和剩余月份？' if _prior(run) and re.search('分红|日期|月份|事项|时点', question)
-                   else '请具体说明如何通过股东权益变动表核查加权平均净资产收益率的分母。')
+        method = ('请具体说明如何通过股东权益变动表核查加权平均净资产收益率的分母。'
                   if brief['mode'] == 'roe' else '请具体说明如何结合应收账款和经营现金流核查利润的含金量。')
         # Numeric conclusions are published separately. A short method question
         # keeps this model from copying or inventing amounts in the suggestion.
         focus = re.sub(r'[（(][0-9]{6}[)）]|[0-9]+年', '', question)
-        prompt = (_prior(run) + '研究问题：' + focus + '\n计算和出处已列好。只回答这个方法问题：'
-                  + method + '以“建议核对”开头，限六十字。')
+        prompt = _prior(run) + '研究问题：' + focus + '\n'
+        if brief['mode'] == 'roe' and re.search('分红|日期|月份|事项|时点', question):
+            system = '用一句话给出具体核查建议，直接回答本轮问题，不要重复上轮答案。'
+            evidence = next((name + '公告和报表附注' for name in ('回购', '增发', '转股') if name in question),
+                            '分红决议和实施公告')
+            prompt += f'用“建议核对{evidence}中的”开头给出一句具体建议。'
+        else:
+            prompt += '计算和出处已列好。只回答这个方法问题：' + method + '以“建议核对”开头，限六十字。'
     else:
         scope = run.get('study', {}).get('scope', {})
         if scope.get('kind') != 'industry' or re.search('同比|增长|增速|预测|比较|对比|原因|趋势|战略|分析', question):
@@ -221,9 +226,20 @@ def _generate(path, payload, seconds):
 
 
 def infer(task, retry, seconds):
+    # Keep one worker in memory. An overlapping guest can wait within the
+    # original request deadline, leaving at least five seconds for inference.
+    deadline = time.monotonic() + seconds
     if not _in_use.acquire(blocking=False):
+        wait = min(15, seconds - 5)
+        if wait <= 0 or not _in_use.acquire(timeout=wait):
+            raise ServiceError('站内模型正忙，请稍后重试。', code='site_busy')
+        seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        _in_use.release()
         raise ServiceError('站内模型正忙，请稍后重试。', code='site_busy')
     try:
+        from research_tasks import remaining_request_seconds
+        seconds = min(seconds, remaining_request_seconds())
         message = task['prompt']
         system = task['system']
         check = task.get('check') or {}
@@ -233,6 +249,8 @@ def infer(task, retry, seconds):
         elif retry:
             message += '\n请重答，只写核对结果要求的内容，不加任何额外数据。'
         out = _generate(_cache(), dict(system=system, prompt=message), seconds)
+    except ServiceError:
+        raise
     except _Truncated as exc:
         raise ServiceError('站内回答未完整生成，已拦截。', code='response_truncated',
                            diagnostics=dict(actual_model=MODEL, usage=exc.usage)) from None
@@ -257,6 +275,11 @@ def issue(task, answer):
     if re.search(r'https?://|<\||\[|\]', body) or re.findall(r'\[(S\d+)\]', answer) != task['refs']:
         return '来源超出本轮范围。'
     check = task['check']
+    if not check and task['refs']:
+        if re.search(r'[?？]|^(?:请问|如何|怎样|能否)', body):
+            return '请写出具体核查建议，不要反问。'
+        if '上轮建议仅供衔接：' + body in task['prompt']:
+            return '本轮建议应回答新的问题。'
     if check and 'fact' in check:
         raw = re.sub(r'\s+', '', body)
         if (check['fact'] not in raw or check['metric'] not in raw.replace('行业', '').replace('的', '') or check['year'] not in raw

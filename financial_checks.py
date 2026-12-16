@@ -226,6 +226,16 @@ def verified_brief(run):
         answer = f"{year} 年，" + ''.join(header)
         notes.append('简化口径只取期初和期末的平均值。加权口径还考虑报告期内权益变动的时间。'
                      '两种口径需分开看，单凭差额无法判断具体原因。')
+        if re.search('分红|日期|月份|事项|时点|变动表', question):
+            notes.extend([
+                '复核步骤（方法说明）',
+                '先查合并股东权益变动表中归母部分的利润分配、回购、增发或转股等变动，逐笔记录金额与增减方向。',
+                '再对照分红决议、实施公告和报表附注，确认净资产实际增减的入账月份。不要直接用公告日或派息日代替确认日。',
+                '以期初归母净资产加上本期归母净利润的一半为起点。其他权益变动按增减方向，乘以变动次月至期末的月数占报告期月数的比例后计入分母。',
+                '这里只列核查方法。尚未取得逐笔入账日期，无法据此确认差异由哪笔交易引起。',
+                '方法依据为中国证监会《公开发行证券的公司信息披露编报规则第9号》（2010年修订）。'
+                'https://www.csrc.gov.cn/csrc/c101864/c1024649/content.shtml',
+            ])
     return dict(mode=mode, metric=metric, year=year, summary=answer, detail='\n'.join(notes), sources=refs)
 
 
