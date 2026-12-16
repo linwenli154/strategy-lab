@@ -142,11 +142,11 @@ def task_for(run, local):
                 value += unit
             rank = ('最多' if side == '最大' else '最少') if metric.endswith('数') else side
             datum = f'{name}{metric}{rank}，共{value}。'
-        if '发货' in question and '门店' in check['text']:
+        if '发货' in question and '门店' in check['text'] and re.search('安排|建议|拣货|调度', question):
             system = '你是门店主管。请根据已知的订单情况给出具体建议，不能自行添加数字。'
             hint = '先写店名和数量，再提出一条安排拣货顺序的具体建议。'
         else:
-            hint = '请完整复述项目名称和数值，并根据问题提出一条建议。'
+            hint = '请完整复述项目名称和数值，只回答用户所问。'
         prompt = '问题：' + question + '\n已知：' + datum + '\n' + hint
     elif not run.get('public_free_qa'):
         return
@@ -155,7 +155,7 @@ def task_for(run, local):
         if not refs or len(brief['summary']) > 250:
             return
         system = '用一句中文给出下一步具体核查建议。只讲核查方法，请勿列举数值。'
-        method = (('如何结合分红决议和实施公告，核查权益变动的实际日期和剩余月份？' if _prior(run)
+        method = (('如何结合分红决议和实施公告，核查权益变动的实际日期和剩余月份？' if _prior(run) and re.search('分红|日期|月份|事项|时点', question)
                    else '请具体说明如何通过股东权益变动表核查加权平均净资产收益率的分母。')
                   if brief['mode'] == 'roe' else '请具体说明如何结合应收账款和经营现金流核查利润的含金量。')
         # Numeric conclusions are published separately. A short method question
@@ -203,8 +203,8 @@ def _generate(path, payload, seconds):
     output = json.loads(data.stdout)
     if (not isinstance(output.get('content'), str) or not output['content'].strip()
             or len(output['content']) > 900 or output.get('truncated') is not False
-            or not all(type(output.get(k)) is int and 0 < output[k] <= 1024
-                       for k in ('input_tokens', 'output_tokens'))):
+            or not all(type(output.get(k)) is int and 0 < output[k] <= limit
+                       for k, limit in [('input_tokens', 904), ('output_tokens', 120)])):
         raise ValueError('Invalid model result')
     return output
 
@@ -243,7 +243,8 @@ def issue(task, answer):
             return '请只复述已核对的指标、数值与单位。'
     if check and 'labels' in check:
         rest = re.sub(r'(?m)^\s*[1-9][.、]\s+', '', body).replace(check['labels'][0], '')
-        if (re.search(r'\d|%|％', rest.replace(check['value'], '')) or check['value'] not in rest
+        numbers = re.findall(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?', rest)
+        if (set(numbers) != {check['value']} or re.search('[%％]', rest) or check['labels'][0] not in body
                 or re.search(r'最大值', check['text']) and re.search('最少|最低|最小', body)
                 or re.search(r'最小值', check['text']) and re.search('最多|最高|最大', body)
                 or '发货安排' in task['prompt'] and not re.search(r'优先|建议|拣货|先执行|先处理|出库|备货|打包', body)):
