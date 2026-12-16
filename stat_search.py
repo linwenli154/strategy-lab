@@ -20,6 +20,22 @@ POSTAL_METRICS = {
     '邮政行业业务收入': '邮政行业业务收入', '邮政行业寄递业务量': '邮政行业寄递业务量',
 }
 
+# A previously verified official directory entry is a discovery hint only.
+# No values or extracts are cached here. A fresh article read still has to
+# pass the title, publisher, date and national-scope checks in original_locator.
+_POSTAL_LINKS = {
+    2025: ('2026-05-22', 'https://www.spb.gov.cn/gjyzj/c100276/202605/ee4b41eb6db14e2ca8b5950626585fe0.shtml'),
+}
+
+
+def postal_reference(keyword, year):
+    if keyword not in POSTAL_METRICS or year not in _POSTAL_LINKS:
+        return None
+    published, url = _POSTAL_LINKS[year]
+    if postal_article(url):
+        return dict(title=f'{year}年邮政行业发展统计公报', url=url, published_at=published,
+                    publisher='国家邮政局', year=year, keyword=keyword)
+
 
 class _Index(HTMLParser):
     """Use the date printed alongside the title, not a possibly older URL slug."""
@@ -128,6 +144,10 @@ def search_statistics(keyword, year, *, transport=None, timeout=10, publisher=No
             failed = True
         except (OSError, UnicodeError):
             failed = True
+    if postal and not any(r['publisher'] == '国家邮政局' for r in found.values()):
+        hint = postal_reference(keyword.strip(), year)
+        if hint:
+            found[hint['url']] = hint
     if not found and failed:
         raise ServiceError((publisher or ('统计' if postal else '国家统计局')) + "目录暂时无法完整读取，请稍后补查。")
     return sorted(found.values(), key=lambda row: (row['publisher'] == '国家邮政局', row["published_at"]),

@@ -412,5 +412,7 @@ def evidence_sheet(p, rows):
                 doc['summary'] = f"{r['year']} 年 · {r['metric']}　{r['values'][r['year']]} {r['unit']}"
                 if r.get('growth'):
                     doc['summary'] += '，公报同比 ' + r['growth']
+                elif re.search('同比|增速|增长|下降', question):
+                    doc['summary'] += '。本次只核实了当年总量，未取得同口径的同比数据'
                 doc['summary'] += f"。[{r['source_id']}]"
     return _seal(doc, ['evidence', p['data_version']])
