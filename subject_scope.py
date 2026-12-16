@@ -47,6 +47,14 @@ _SWITCH = re.compile(
     r'^(?:那|如果|假如|假设|请|再|把|将|研究对象|研究行业|行业|\s)*'
     r'(?:从[\w· ]{1,24})?'
     r'(?:切换到|切换至|改成|改为|改看|换成|换为|换到|转到|转为|转向|而是|只看)\s*')
+# A reference to the last turn can look like a legal name ending in 公司.
+# Strip only that instruction during entity matching, keeping any new ticker,
+# subject or year in the rest of the question.
+_PRIOR_REFERENCE = re.compile(
+    r'^(?:请|再|继续|仍然|还是|沿用|延续|承接|基于|根据|针对|分析|研究|看|按|就|\s)*'
+    r'(?:(?:上|前)一?(?:轮|次|文)|上述|前述|刚才)(?:的|所述的?|提到的?)?'
+    r'(?:这家|那家|该)?(?:上市公司|公司|企业|集团|行业|研究对象|标的)'
+    r'(?:(?:和|与|及)(?:财年|年份|年度|期间|报告期))?(?![A-Za-z0-9])')
 _CATEGORY = re.compile(
     r'^(?:一家|一个|某家?)?(?P<label>(?:中国|国内|全球)?(?:(?:商业)?银行业(?!务|绩)|(?:家电|汽车|装备)?制造业)|'
     r'(?:家电|汽车|装备)?制造企业|多元化集团|(?:商业)?银行(?!间|家)|订阅[式制]?软件|(?i:saas)(?![a-zA-Z]))'
@@ -251,6 +259,8 @@ def resolve_scope(question, previous=None, *, local=False, case=None):
     text = unicodedata.normalize('NFKC', str(question)[:4096]).strip()
     text = re.sub(r'(?<!\d)((?:19|20)\d{2})\s+年', r'\1年', text)
     previous = previous if previous and not (previous.get('options') or previous.get('requires_pair')) else {}
+    if previous:
+        text = _PRIOR_REFERENCE.sub('', text).lstrip(' ,。;:')
     if set(previous.get('subjects', [])) & {_GROUP, _LISTED}:
         if re.fullmatch(r'(?:那|再看|改为|换成|改看|看)?(?:上市公司|上市主体|集团)(?:合并)?(?:口径)?(?:呢)?[?。]?', text):
             return _scope('group', _GROUP) if '集团' in text else _scope('listed', _LISTED)
