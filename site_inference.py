@@ -142,12 +142,15 @@ def task_for(run, local):
                 value += unit
             rank = ('最多' if side == '最大' else '最少') if metric.endswith('数') else side
             datum = f'{name}{metric}{rank}，共{value}。'
-        if '发货' in question and '门店' in check['text'] and re.search('安排|建议|拣货|调度', question):
-            system = '你是门店主管。请根据已知的订单情况给出具体建议，不能自行添加数字。'
-            hint = '先写店名和数量，再提出一条安排拣货顺序的具体建议。'
+        dispatch = ('发货' in question and '门店' in check['text'] and re.search('安排|建议|拣货|调度', question))
+        if dispatch and not re.search(r'若|假设|时限|时间|小时|优先级|成本|排除|库存|约束|[0-9]', question):
+            # A bounded restatement of the calculated rank, plus one suggestion.
+            # Do not let a small model improvise dates, times or shipment volumes.
+            system = '请用一句话给出具体发货建议，保留原始店名和数量。'
+            prompt = datum + '如何安排拣货？'
+            check = dict(check, dispatch=True, query=question, datum=datum)
         else:
-            hint = '请完整复述项目名称和数值，只回答用户所问。'
-        prompt = '问题：' + question + '\n已知：' + datum + '\n' + hint
+            prompt = '问题：' + question + '\n已知：' + datum + '\n请完整复述项目名称和数值，只回答用户所问。'
     elif not run.get('public_free_qa'):
         return
     elif brief := run.get('verified_brief'):
@@ -191,6 +194,12 @@ def prepare(run, local):
     return task_for(run, local) if _state == 'ready' else None
 
 
+class _Truncated(ValueError):
+    def __init__(self, result):
+        self.usage = dict(prompt_tokens=result['input_tokens'], completion_tokens=result['output_tokens'],
+                          total_tokens=result['input_tokens'] + result['output_tokens'], cost=0)
+
+
 def _generate(path, payload, seconds):
     if not _valid(path):
         raise ValueError('Missing or changed model')
@@ -202,10 +211,12 @@ def _generate(path, payload, seconds):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=seconds)
     output = json.loads(data.stdout)
     if (not isinstance(output.get('content'), str) or not output['content'].strip()
-            or len(output['content']) > 900 or output.get('truncated') is not False
+            or len(output['content']) > 900 or type(output.get('truncated')) is not bool
             or not all(type(output.get(k)) is int and 0 < output[k] <= limit
                        for k, limit in [('input_tokens', 904), ('output_tokens', 120)])):
         raise ValueError('Invalid model result')
+    if output['truncated']:
+        raise _Truncated(output)
     return output
 
 
@@ -214,9 +225,19 @@ def infer(task, retry, seconds):
         raise ServiceError('站内模型正忙，请稍后重试。', code='site_busy')
     try:
         message = task['prompt']
-        if retry:
+        system = task['system']
+        check = task.get('check') or {}
+        if retry and check.get('dispatch'):
+            system = '你是一位仓储主管。请根据已知的订单情况给出一句具体建议，不能自行添加数字。'
+            message = '问题：' + check['query'] + '\n已知：' + check['datum'] + '\n先写店名和数量，再提出一条安排拣货顺序的具体建议。'
+        elif retry:
             message += '\n请重答，只写核对结果要求的内容，不加任何额外数据。'
-        out = _generate(_cache(), dict(system=task['system'], prompt=message), seconds)
+        out = _generate(_cache(), dict(system=system, prompt=message), seconds)
+    except _Truncated as exc:
+        raise ServiceError('站内回答未完整生成，已拦截。', code='response_truncated',
+                           diagnostics=dict(actual_model=MODEL, usage=exc.usage)) from None
+    except subprocess.CalledProcessError:
+        raise ServiceError('站内模型进程未完成，请稍后重试。', code='site_worker_failed') from None
     except Exception:
         raise ServiceError('站内模型未能完成这次解读，请稍后重试。', code='site_unavailable') from None
     finally:
@@ -247,6 +268,6 @@ def issue(task, answer):
         if (set(numbers) != {check['value']} or re.search('[%％]', rest) or check['labels'][0] not in body
                 or re.search(r'最大值', check['text']) and re.search('最少|最低|最小', body)
                 or re.search(r'最小值', check['text']) and re.search('最多|最高|最大', body)
-                or '发货安排' in task['prompt'] and not re.search(r'优先|建议|拣货|先执行|先处理|出库|备货|打包', body)):
+                or (check.get('dispatch') or '发货安排' in task['prompt']) and not re.search(r'优先|建议|拣货|先执行|先处理|出库|备货|打包', body)):
             return '请只使用已核对的项目与数值。'
     return ''

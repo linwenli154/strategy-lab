@@ -521,7 +521,7 @@ def export_docx(report):
 
 
 def _embed_docx_font(document_bytes):
-    """Embed the bundled OFL font to preserve Chinese on other computers."""
+    """Embed a document-specific subset of the bundled OFL font, entirely in memory."""
     from zipfile import ZipFile, ZIP_DEFLATED
     from uuid import uuid4
     from lxml import etree
@@ -529,24 +529,82 @@ def _embed_docx_font(document_bytes):
     r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'
     rel='http://schemas.openxmlformats.org/package/2006/relationships'
     ct='http://schemas.openxmlformats.org/package/2006/content-types'
-    guid=uuid4(); key=guid.bytes[::-1]
-    data=bytearray(FONT_PATH.read_bytes())
-    for i in range(32):
-        data[i]^=key[i%16]
     with ZipFile(BytesIO(document_bytes)) as source:
         files={name:source.read(name) for name in source.namelist()}
+    # Keep editing basics, punctuation and generated page numbers. Include all Word
+    # text parts (headers, footers, footnotes, tables, chart caches and shapes).
+    # Never cache user-derived glyph sets across visitors.
+    raw = FONT_PATH.read_bytes()
+    subsetted = False
+    try:
+        from fontTools import subset
+        from fontTools.ttLib import TTFont, TTLibError
+    except ImportError:
+        pass  # Older deployments can still produce the full-font Word export.
+    else:
+        try:
+            chars = set(range(0x20, 0x7F)) | set(range(0xA0, 0x180))
+            chars.update(map(ord, '　、。，：；！？“”‘’「」『』《》〈〉【】（）［］％＋＝－…—–·•￥€√×÷≈≤≥±−→←↑↓'))
+            parser = etree.XMLParser(resolve_entities=False, no_network=True)
+            for name, blob in files.items():
+                if name.startswith('word/') and name.endswith('.xml'):
+                    for text in etree.fromstring(blob, parser).itertext():
+                        chars.update(map(ord, text))
+            with TTFont(BytesIO(raw), recalcTimestamp=False) as ttf:
+                # Respect the no-subsetting bit, and preserve the font's licensing
+                # records, language variants, layout substitutions and dependencies.
+                if not (ttf['OS/2'].fsType & 0x100):
+                    covered = chars.intersection(ttf.getBestCmap())
+                    options = subset.Options()
+                    options.name_IDs = ['*']
+                    options.name_languages = ['*']
+                    options.name_legacy = True
+                    options.layout_features = ['*']
+                    options.notdef_outline = True
+                    shrink = subset.Subsetter(options=options)
+                    shrink.populate(unicodes=covered)
+                    shrink.subset(ttf)
+                    stream = BytesIO()
+                    ttf.save(stream)
+                    if stream.tell() < len(raw):
+                        stream.seek(0)
+                        with TTFont(stream) as check:
+                            if covered.issubset(check.getBestCmap()):
+                                raw = stream.getvalue()
+                                subsetted = True
+        except (TTLibError, subset.Subsetter.SubsettingError, ValueError, KeyError, ImportError):
+            pass  # Never discard the complete original on a failed subset.
+    guid=uuid4(); key=guid.bytes[::-1]
+    data=bytearray(raw)
+    for i in range(32):
+        data[i]^=key[i%16]
     table=etree.fromstring(files['word/fontTable.xml'])
-    font=etree.SubElement(table,f'{{{w}}}font');font.set(f'{{{w}}}name','Noto Sans SC')
-    regular=etree.SubElement(font,f'{{{w}}}embedRegular')
+    font = table.find(f"{{{w}}}font[@{{{w}}}name='Noto Sans SC']")
+    if font is None:
+        font=etree.SubElement(table,f'{{{w}}}font');font.set(f'{{{w}}}name','Noto Sans SC')
+    regular = font.find(f'{{{w}}}embedRegular')
+    if regular is None:
+        regular=etree.SubElement(font,f'{{{w}}}embedRegular')
+    if subsetted:
+        regular.set(f'{{{w}}}subsetted','true')
+    else:
+        regular.attrib.pop(f'{{{w}}}subsetted', None)
     regular.set(f'{{{r}}}id','rStrategyFont');regular.set(f'{{{w}}}fontKey','{'+str(guid).upper()+'}')
     rels=etree.fromstring(files['word/_rels/fontTable.xml.rels']) if 'word/_rels/fontTable.xml.rels' in files else etree.Element(f'{{{rel}}}Relationships',nsmap={None:rel})
-    link=etree.SubElement(rels,f'{{{rel}}}Relationship')
+    link=rels.find(f"{{{rel}}}Relationship[@Id='rStrategyFont']")
+    if link is None:
+        link=etree.SubElement(rels,f'{{{rel}}}Relationship')
     link.set('Id','rStrategyFont');link.set('Type',r+'/font');link.set('Target','fonts/strategy.odttf')
     types=etree.fromstring(files['[Content_Types].xml'])
-    item=etree.SubElement(types,f'{{{ct}}}Override')
+    item=types.find(f"{{{ct}}}Override[@PartName='/word/fonts/strategy.odttf']")
+    if item is None:
+        item=etree.SubElement(types,f'{{{ct}}}Override')
     item.set('PartName','/word/fonts/strategy.odttf');item.set('ContentType','application/vnd.openxmlformats-officedocument.obfuscatedFont')
     settings=etree.fromstring(files['word/settings.xml'])
-    etree.SubElement(settings,f'{{{w}}}embedTrueTypeFonts')
+    if settings.find(f'{{{w}}}embedTrueTypeFonts') is None:
+        etree.SubElement(settings,f'{{{w}}}embedTrueTypeFonts')
+    if subsetted and settings.find(f'{{{w}}}saveSubsetFonts') is None:
+        etree.SubElement(settings,f'{{{w}}}saveSubsetFonts')
     for path,tree in [('word/fontTable.xml',table),('word/_rels/fontTable.xml.rels',rels),('[Content_Types].xml',types),('word/settings.xml',settings)]:
         files[path]=etree.tostring(tree,xml_declaration=True,encoding='UTF-8',standalone=True)
     files['word/fonts/strategy.odttf']=bytes(data)
