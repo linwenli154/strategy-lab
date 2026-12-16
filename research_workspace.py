@@ -704,8 +704,12 @@ def advance_research(p, visitor_id):
             task = None
             if (cloud_qa or local and p.get('material_consent')) and not case:
                 from auto_service import ServiceRuntime
+                # The public-lookup flag is deliberately absent in a local
+                # run. Bind uploads to the active free runtime, consent and
+                # zero-cost run policy, without granting public search.
                 if (isinstance(runtime, ServiceRuntime) and runtime.config.get('public_free_v3')
-                        and runtime.config.get('free_only') and run['config'].get('public_free_v3')):
+                        and runtime.config.get('free_only') and run['config'].get('free_only')
+                        and (cloud_qa or local and not run['config'].get('search_authorized'))):
                     import site_inference
                     task = site_inference.prepare(run, local)
             check = run.get('table_check') if run.get('offline_inference') or task else None
