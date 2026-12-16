@@ -9,6 +9,7 @@ from hashlib import sha256
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 import json
+import re
 
 from state import new_project
 from method_advisor import guidance
@@ -28,9 +29,14 @@ def new_workspace_project(kind, question, materials=None):
 
 
 def service_binding(config):
-    return tuple(str(config.get(k,'')) for k in (
+    binding = tuple(str(config.get(k,'')) for k in (
         'provider', 'model', 'endpoint', 'data_collection', 'purpose', 'free_only',
         'showcase', 'hosted', 'online', 'search_authorized', 'estimated_request_usd'))
+    # Keep existing paused jobs compatible, but never silently switch a new
+    # direct cloud answer to a different authorization after a reload.
+    if config.get('public_free_v3') is True and config.get('free_only') is True:
+        return binding + ('public_free_v3',)
+    return binding
 
 
 _LIMITS = ('max_model_calls', 'max_tools', 'max_rounds', 'max_cost_usd')
@@ -57,6 +63,31 @@ def _service_config(p):
         pass  # Service lookup failures can contain server configuration.
     p['workspace_error'] = '研究服务暂时不可用，请稍后重试。你的输入已保留。'
     return None
+
+
+def _prepare_evidence(p, run, *, panel=False):
+    """Resolve sources again after confirmation, before sending a single turn."""
+    from audit_trail import freeze
+    if p.get('public_library') or run['config'].get('public_free_v3'):
+        from public_library import attach_originals
+        attach_originals(p, run)
+    freeze(p, run)
+    if run.get('public_free_qa'):
+        run['stage'] = '云端分析官方摘录' if run['sources'] else '云端分析问题，未联网检索'
+        run['public_qa_pending'] = True
+    if (not (run.get('offline_inference') or run.get('public_free_qa')) or panel
+            or p.get('research_case') or p['workspace_kind'] != 'ai' or pending(run['study']['scope'])):
+        return
+    from financial_checks import verified_brief
+    if brief := verified_brief(run):
+        run['verified_brief'] = brief
+        # Point to the table used, not a keyword hit for another line item.
+        for source in run['sources']:
+            for row in run['evidence_audit']:
+                if (source['id'] in brief['sources'] and source['id'] == row['source_id']
+                        and row['metric'] == brief['metric']):
+                    source.update(page=row['page'], location=row['location'], excerpt=row['quote'],
+                                  text=row['quote'], snippet=row['quote'])
 
 
 def _remember_successful_report(p):
@@ -157,7 +188,12 @@ def start_research(p, question=None, *, consent=False, panel=False):
     start = len(p['chat']) if changed else (old or {}).get('context_start', 0)
     cfg['conversation']=[dict(m) for m in p['chat'][max(start, len(p['chat'])-12):] if not m.get('sensitive') or consent]
     from engine import create_run
-    run=create_run(p['company'],p['identity'],text,cfg,previous=old if kind!='local' and not changed else None)
+    previous = old if kind != 'local' and not changed else None
+    if previous and previous.get('public_free_qa'):
+        # Its excerpts apply to one scope and period only. Preserve the prior
+        # answer for conversation, but resolve this turn's evidence anew.
+        previous = dict(previous, sources=[], facts=[], calculations=[])
+    run=create_run(p['company'],p['identity'],text,cfg,previous=previous)
     run['context_start'] = start
     if scope['origin'] == 'confirmed' or (not changed and (old or {}).get('entity_confirmed')):
         run['entity_confirmed'] = True
@@ -176,23 +212,7 @@ def start_research(p, question=None, *, consent=False, panel=False):
         run['sources']=[dict(s, retrieved_at=s.get('read_date','')) for s in case.get('sources',[])]
         run['stage']='基于研究档案分析'
     bind_study(p, run, study)
-    if p.get('public_library'):
-        from public_library import attach_originals
-        attach_originals(p, run)
-    from audit_trail import freeze
-    freeze(p, run)
-    if run.get('offline_inference') and not panel and not case and kind == 'ai' and not waiting:
-        from financial_checks import verified_brief
-        if brief := verified_brief(run):
-            run['verified_brief'] = brief
-            # Anchor references to the exact table used, not a keyword hit
-            # for e.g. net profit before minority interests elsewhere in the PDF.
-            for source in run['sources']:
-                for row in run['evidence_audit']:
-                    if (source['id'] in brief['sources'] and source['id'] == row['source_id']
-                            and row['metric'] == brief['metric']):
-                        source.update(page=row['page'], location=row['location'], excerpt=row['quote'],
-                                      text=row['quote'], snippet=row['quote'])
+    _prepare_evidence(p, run, panel=panel)
     p.pop('draft_scope', None)
     p.update(run=run,run_config={k:v for k,v in cfg.items() if k not in ('context','conversation')},
              service_binding=service_binding(cfg),material_consent=bool(consent),
@@ -242,6 +262,7 @@ def pause_research(p, *, interrupted=False):
                async_request_outcome_unknown=unknown)
     run.pop('background_dispatch_token', None)
     run.pop('local_call_pending', None)
+    run.pop('public_qa_pending', None)
     message = '已完成的步骤会保留。'
     if unknown:
         message += '上次请求可能已发送，结果尚未确认。继续研究可能再次发出请求。'
@@ -305,6 +326,8 @@ def resume_research(p):
     run.pop('async_request_outcome_unknown', None)
     if p['workspace_kind'] == 'local' or p.get('research_case') or run.get('offline_inference'):
         run['local_call_pending'] = True
+    elif run.get('public_free_qa'):
+        run['public_qa_pending'] = True
     return True
 
 
@@ -341,11 +364,7 @@ def confirm_research_entity(p, choice):
     run['identity'] = identifier
     p.update(company=company, identity=identifier)
     bind_study(p, run, study)
-    if p.get('public_library'):
-        from public_library import attach_originals
-        attach_originals(p, run)
-    from audit_trail import freeze
-    freeze(p, run)
+    _prepare_evidence(p, run, panel=run.get('panel_requested', False))
     if run.get('offline_inference') or p['workspace_kind'] == 'local':
         run['local_call_pending'] = True
     run.pop('job_generation', None)
@@ -595,7 +614,16 @@ def _offline_messages(p):
     """Ordinary chat using the current project only, with no tool or search claims."""
     if p['run'].get('verified_brief'):
         from financial_checks import interpretation_messages
-        return interpretation_messages(p['run'])
+        run = p['run']
+        messages = interpretation_messages(run)
+        if run.get('public_free_qa'):
+            context = [dict(role=m['role'], content=m['content'][:1800])
+                       for m in run.get('conversation', [])[-4:]
+                       if not m.get('sensitive') and m.get('role') in ('user', 'assistant')]
+            if context:
+                messages[0]['content'] += '先前对话仅用于承接问题，数值和来源编号只能依据最后一条核对结果。'
+                messages[1:1] = context
+        return messages
     messages = [dict(role='system', content=(
         '你是企业与行业研究助手。本次仅能使用用户给出的信息和通用知识，无联网检索和外部工具。'
         '先直接回答本轮问题，必要时列出依据、假设和待核实事项。承接前文的对象、条件和用户修正。'
@@ -664,13 +692,18 @@ def advance_research(p, visitor_id):
             if not isinstance(runtime, LocalRuntime) or not panel_available() or case:
                 raise ServiceError('三模型服务已更改，未向外发送资料。', code='service_changed')
             step(p, model)
-        elif local or case or run.get('offline_inference'):
-            if not run.pop('local_call_pending',False): return
+        elif local or case or run.get('offline_inference') or run.get('public_free_qa'):
+            cloud_qa = run.get('public_free_qa') is True
+            if cloud_qa and (local or case or not all(runtime.config.get(k) is True and
+                                                       run['config'].get(k) is True
+                                                       for k in ('public_free_v3', 'free_only'))):
+                raise ServiceError('免费问答授权已更改，请重新开始。', code='service_changed')
+            if not run.pop('public_qa_pending' if cloud_qa else 'local_call_pending',False): return
             from engine import record_model_response
             messages=_case_messages(p) if case else _local_messages(p) if local else _offline_messages(p)
             check = run.get('table_check') if run.get('offline_inference') else None
             with_sources = any(s.get('official_excerpt') for s in run.get('sources', []))
-            check_scope = (run.get('offline_inference') and not case and not local and
+            check_scope = cloud_qa or (run.get('offline_inference') and not case and not local and
                            (with_sources or run.get('study', {}).get('scope', {}).get('kind') not in (None, 'topic')))
             for attempt in range(2 if case or check or check_scope else 1):
                 if p.get('run') is not run or run.get('status')!='running': return
@@ -693,15 +726,20 @@ def advance_research(p, visitor_id):
                 if p.get('run') is not run or run.get('status')!='running': return
                 answer=str(result.get('content') or '').strip()
                 if not answer: raise ServiceError('AI 未返回有效分析内容，请稍后重试。',code='empty_response')
-                if check_scope and (issue := unsupported_claim(run, answer)):
+                issue = unsupported_claim(run, answer) if check_scope else ''
+                if cloud_qa and not with_sources and re.search(r'https?://|\[S\d+\]', answer, re.I):
+                    issue = '当前没有提供原文，不能给出链接或来源编号。'
+                if issue:
                     if attempt:
-                        raise ServiceError('本机回答超出资料范围，未采用本次解读。', code='scope_check_failed')
+                        label = '云端' if cloud_qa else '本机'
+                        raise ServiceError(label+'回答超出资料范围，未采用本次解读。', code='scope_check_failed')
                     run['stage'] = '重新核对回答范围'
                     # Never feed a rejected assertion back into the evidence
                     # window. Rephrase the task as a verification question.
                     original = messages[-1]['content']
-                    if with_sources:
-                        messages = [*messages[:-1], {'role':'user','content':issue + '请按原文重答。' + original}]
+                    if with_sources or cloud_qa:
+                        prompt = '请按原文重答。' if with_sources else '请只给出研究方案和待核实事项。'
+                        messages = [*messages[:-1], {'role':'user','content':issue + prompt + original}]
                         continue
                     messages = [messages[0], messages[1], {'role':'user', 'content': (
                         '研究对象和要求以本轮范围为准。对以下问题，只给需要核对的材料、具体方法及待验证的假设。'
@@ -742,7 +780,7 @@ def advance_research(p, visitor_id):
                 answer_record['case_version'] = run['case_version']
             p['chat'].append(answer_record)
             p['data_version']+=1
-            if not local and not case and not run.get('offline_inference'):
+            if not local and not case and not run.get('offline_inference') and not run.get('public_free_qa'):
                 from ui import ingest_verified
                 ingest_verified(p)
                 if run.get('facts'):
@@ -809,7 +847,15 @@ def workspace_report(p):
                             + redact(brief_text(run['study']))})
     if run.get('table_check'):
         sections.insert(1, {'title': '表格程序核对', 'text': redact(run['table_check']['text'])})
-    if run.get('offline_inference'):
+    if run.get('public_free_qa'):
+        if run.get('verified_brief'):
+            notice = '程序按官方披露的原始金额独立复算。云端模型提供核查建议，未经专家会签。'
+        elif any(s.get('official_excerpt') for s in run.get('sources', [])):
+            notice = '云端模型依据本项目已取得的官方原文摘录作答。请核对引用位置、年度和统计口径。'
+        else:
+            notice = '云端模型依据问题、对话和通用知识提出建议。未联网检索，具体事实仍需原文核实。'
+        sections.insert(0, {'title': '研究范围', 'text': notice})
+    elif run.get('offline_inference'):
         notice = '由本机模型生成，未联网检索。请复核关键事实与数值。'
         if run.get('verified_brief'):
             notice = '程序按官方披露的原始金额独立复算。本机模型仅提供下一步核查建议，报告尚未经专家会签。'

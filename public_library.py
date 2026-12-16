@@ -344,6 +344,15 @@ def attach_originals(project, run):
         return
     sources = run['sources']
     valid = matching_originals(project, run['study'], run['question'])
+    cfg = run.get('config') or {}
+    if (cfg.get('public_free_v3') is True and cfg.get('free_only') is True
+            and not pending(run['study']['scope']) and (valid or cfg.get('search_authorized') is False)):
+        # A direct turn has no planner tools. Only current, matching originals
+        # can supply evidence. Never reuse a previous tool graph under new IDs.
+        run['public_free_qa'] = True
+        sources.clear()
+        for key in ('search_results', 'facts', 'calculations'):
+            run[key] = []
     # Cloud runs may also contain verified facts pointing at prior source IDs.
     # Preserve these references. Local model runs have no such fact graph.
     if run.get('offline_inference'):

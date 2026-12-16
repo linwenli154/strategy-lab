@@ -7,18 +7,26 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from cloud_review import REVISION_ROOT, public_case, read_record, public_result
-from dispute_review import archive, report
+from dispute_review import archive, published_revision, report, revision_export
 from private_download import download_button
 
 
 def _disputes(p):
     try:
-        display = report(read_record(REVISION_ROOT, revision=True))
+        record = read_record(REVISION_ROOT, revision=True)
+        published = published_revision()
+        if record and published:
+            local = revision_export(record)
+            if local['review']['totals']['attempts'] and local != published:
+                raise ValueError('本机复审记录和公开复审副本存在差异，暂缓展示复审。')
+        display = report(None if published else record)
     except ValueError as exc:
         st.warning(str(exc))
         return
     st.subheader('争议裁决与复审')
     st.caption(display['status'] + '　·　' + display['count'])
+    if published:
+        st.caption('修订稿使用已封存的独立复审记录，查看和下载都不会再次调用模型。')
     with st.expander('查看两项异议、证据与处理理由', expanded=True):
         st.markdown(display['decisions'])
     with st.expander('查看完整修订稿'):
@@ -26,9 +34,13 @@ def _disputes(p):
     download_button('下载裁决与完整修订稿', display['download'], 'changhong-revision.md',
                     'text/markdown', key='audit_revision_' + p['id'], public=True)
     if display['review']:
-        download_button('下载独立复审记录', json.dumps(display['review'], ensure_ascii=False, indent=2),
+        download_button('下载首次独立复审记录', json.dumps(display['review'], ensure_ascii=False, indent=2),
                         'changhong-revote.json', 'application/json',
                         key='audit_revote_' + p['id'], public=True)
+    if display['supplement']:
+        download_button('下载同稿补发记录与累计用量', json.dumps(display['supplement'], ensure_ascii=False, indent=2),
+                        'changhong-supplement.json', 'application/json',
+                        key='audit_supplement_' + p['id'], public=True)
 
 
 def render(p):

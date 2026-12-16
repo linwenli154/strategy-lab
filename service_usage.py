@@ -16,9 +16,12 @@ def workspace_directory():
     return Path.home() / ('.strategy-lab-' + project)
 
 
-def _ledger_path(scope, kind):
-    # Only public documents fetched from official sites use this counter.
-    # Never switch, recreate or reset an inference or vendor ledger on failure.
+def _ledger_path(scope, kind, config=None):
+    # The V3 deployment uses its own fixed ledger outside the checkout for
+    # both modules, across key rotations and app updates. Never fall back to
+    # another ledger if initialisation or a quota check fails.
+    if scope == 'free' and (config or {}).get('public_free_v3') is True:
+        return workspace_directory() / 'v3-free.sqlite3'
     if scope == 'public-originals' and kind == 'search':
         return workspace_directory() / 'official-reads.sqlite3'
     return DATABASE
@@ -26,13 +29,13 @@ def _ledger_path(scope, kind):
 
 def check_model_limit(scope, visitor, run, config):
     """Skip even catalog I/O for a spent run. Reserve again at dispatch."""
-    UsageLedger(DATABASE).check(scope, visitor, run, 'model', config)
+    UsageLedger(_ledger_path(scope, 'model', config)).check(scope, visitor, run, 'model', config)
 
 
 @contextmanager
 def metered_request(scope, visitor, run, kind, config):
     """Zero-price routes only. Do not equate missing receipts with zero cost."""
-    ledger = UsageLedger(_ledger_path(scope, kind))
+    ledger = UsageLedger(_ledger_path(scope, kind, config))
     ticket = ledger.reserve(scope, visitor, run, kind, config)
     receipt = {}
     try:
