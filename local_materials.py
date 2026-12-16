@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
@@ -164,14 +165,22 @@ def _csv(data):
         reader = csv.reader(StringIO(text), dialect)
         header = next(reader, [])
         rows = []; limited = False; widest = len(header)
+        # Keep the first physical line of each preview record, including
+        # offsets caused by skipped blanks and quoted multiline fields.
+        row_numbers = []
+        prior_line = reader.line_num
         for row in reader:
+            line, prior_line = prior_line + 1, reader.line_num
             if not row or not any(_cell(value) for value in row): continue
             if len(row) > MAX_COLUMNS: raise MaterialError(f'表格超过 {MAX_COLUMNS} 列，请精简后上传。')
             widest = max(widest, len(row))
             if len(rows) >= min(MAX_ROWS, MAX_CELLS // max(1, widest)):
                 limited = True; break
+            if len(rows) < MAX_PREVIEW_ROWS:
+                row_numbers.append(line)
             rows.append(row)
         result = _table(header, rows, limited=limited)
+        result[1]['row_numbers'] = row_numbers
         result[1]['encoding'] = encoding
         result[1]['delimiter'] = dialect.delimiter
         return result
@@ -206,6 +215,10 @@ def _xlsx(data, sheet):
         header = [header_cache[i] if cell.data_type == 'f' else cell.value for i, cell in enumerate(header_cells)]
         while header and header[-1] is None: header.pop()
         rows = []; formula_count = uncached = 0; limited = False; physical_rows = 1
+        row_numbers = []
+        # Preserve numeric display precision separately from the original values.
+        # Do not copy arbitrary custom format strings (they can contain free text).
+        numeric_formats = {}
         for cells, cache_row in zip(iterator, cache_iterator):
             physical_rows += 1
             if len(rows) >= min(MAX_ROWS, MAX_CELLS // width):
@@ -220,6 +233,17 @@ def _xlsx(data, sheet):
                 row.append(value)
             if not any(cell.value is not None for cell in cells): continue
             while row and row[-1] is None: row.pop()
+            if len(rows) < MAX_PREVIEW_ROWS:
+                row_numbers.append(physical_rows)
+                for cell, value in zip(cells, row):
+                    if type(value) not in (int, float):
+                        continue
+                    fmt = cell.number_format
+                    if fmt == 'General':
+                        continue
+                    numeric_formats[cell.coordinate] = (
+                        fmt if re.fullmatch(r'(?:#,##)?0(?:\.0{1,15})?%?', fmt or '') else 'unknown'
+                    )
             rows.append(row)
         if (ws.max_row and ws.max_row > min(MAX_ROWS, MAX_CELLS // width) + 1) or (not ws.max_row and physical_rows >= min(MAX_ROWS, MAX_CELLS // width) + 2):
             limited = True
@@ -227,7 +251,9 @@ def _xlsx(data, sheet):
         if formula_count: warnings.append('公式仅读取文件内已有缓存，本次没有执行或重新计算公式。')
         if uncached: warnings.append(f'{uncached} 个公式没有缓存结果，未作为零值或计算值使用；请在表格软件中计算并保存后重新上传。')
         result = _table(header, rows, sheet=ws.title, limited=limited, warnings=warnings)
-        result[1].update(formula_cells=formula_count, uncached_formulas=uncached, available_sheets=formulas.sheetnames[:30])
+        result[1].update(formula_cells=formula_count, uncached_formulas=uncached,
+                         available_sheets=formulas.sheetnames[:30], row_numbers=row_numbers,
+                         numeric_formats=numeric_formats)
         return result
     except MaterialError: raise
     except Exception:
@@ -314,6 +340,45 @@ def parse_material(data, name, sheet=None):
     summary.update(characters=len(text), truncated=truncated)
     summary.setdefault('description', '网站服务器本地提取文字，未调用 AI、未联网核验。')
     return dict(name=name, kind=kind, text=text, summary=summary, warnings=list(dict.fromkeys(warnings)), fingerprint=sha256(data).hexdigest())
+
+
+def row_extremes(material):
+    """Associate numeric extrema with their labels only for complete, unambiguous tables."""
+    meta = material.get('summary', {})
+    if (material.get('kind') not in ('csv', 'xlsx') or meta.get('columns') != 2
+            or meta.get('truncated', True) or meta.get('missing_cells') != 0
+            or meta.get('rows', 0) < 2 or len(meta.get('numeric_stats', {})) != 1):
+        return None
+    reader = csv.reader(StringIO(material['text']))
+    columns = next(reader, [])
+    metric = next(iter(meta['numeric_stats']))
+    if len(columns) != 2 or metric not in columns:
+        return None
+    index = columns.index(metric)
+    values = {}
+    for row in reader:
+        if len(row) != 2 or _number(row[index]) is None:
+            return None
+        label = row[1-index].strip()
+        if (not label or len(label) > 80 or label in values or '\n' in label
+                or label.casefold() in {'合计', '总计', '小计', 'total', 'subtotal'}):
+            return None
+        try:
+            values[label] = Decimal(row[index])
+        except InvalidOperation:
+            return None
+    if len(values) != meta['rows']:
+        return None
+    lo, hi = min(values.values()), max(values.values())
+    if lo == hi:
+        return None
+    result = {'metric': metric, 'dimension': columns[1-index], 'rows': len(values)}
+    for key, value in (('highest', hi), ('lowest', lo)):
+        names = [name for name, number in values.items() if number == value]
+        if len(names) > 5:
+            return None
+        result[key] = {'labels': names, 'value': str(value)}
+    return result
 
 
 def prepare_material_context(materials):

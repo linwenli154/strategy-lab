@@ -206,11 +206,21 @@ class ResearchTasks:
                 task.finished_at = self.clock()
                 task.done.set()
 
-    def abandon(self, project, visitor):
+    def abandon(self, project, visitor, *, keep_completed=False):
         """Stop accepting this result without pretending to cancel the HTTP call."""
         with self._lock:
             task = self._tasks.get(self._key(project, visitor))
             if task:
+                # Resume keeps the research ID. A late cancellation must never
+                # reach a different generation or a newer step of that research.
+                run = project['run']
+                if (run.get('job_generation') != task.project['run'].get('job_generation')
+                        or (run.get('job_generation') and run.get('background_dispatch_token') != task.token)):
+                    return False
+                # Pause may collect an already finished step. Revocation and
+                # cancellation must instead discard even a ready result.
+                if keep_completed and task.done.is_set() and not task.abandoned:
+                    return True
                 if (project['run'].get('background_dispatch_token')==task.token
                         and project['run'].get('revision',0)==task.revision):
                     self._apply_progress(project['run'],task.progress.snapshot(),restore_metrics=True)
@@ -220,6 +230,23 @@ class ResearchTasks:
                     project['run']['async_request_outcome_unknown'] = True
                 else:
                     self._tasks.pop(task.key, None)
+
+    def wait_for_step(self, project, visitor, timeout):
+        """Used by the background driver only. Never hold the slot lock while waiting."""
+        with self._lock:
+            task = self._tasks.get(self._key(project, visitor))
+        if task:
+            task.done.wait(timeout)
+
+    def draining(self, visitor):
+        """An interrupted call still holds its physical slot until it exits."""
+        with self._lock:
+            for key, task in list(self._tasks.items()):
+                if key[0] == visitor and task.abandoned:
+                    if not task.done.is_set():
+                        return True
+                    del self._tasks[key]
+        return False
 
     def poll(self, project, visitor):
         """Dispatch one step or merge its completed snapshot; never wait for I/O."""
@@ -276,6 +303,10 @@ class ResearchTasks:
                         return 'failed'
                     self._apply_progress(result['run'],progress,restore_metrics=True)
                     result['run'].pop('background_dispatch_token', None)
+                    # The meeting has its own lifecycle, grants, and versions.
+                    # A late main-research step may never roll those back.
+                    if 'council' in project:
+                        result['council'] = project['council']
                     project.clear()
                     project.update(result)
                     return 'merged'
@@ -302,7 +333,7 @@ class ResearchTasks:
             run['background_dispatch_token'] = token
             run.pop('request_progress',None)
             task = _Task(key, run.get('revision', 0), token, now + self.deadline_seconds,
-                         deepcopy(project))
+                         deepcopy({k:v for k,v in project.items() if k!='council'}))
             task.progress=_Progress(run)
             self._tasks[key] = task
             worker = threading.Thread(target=self._work, args=(task,),

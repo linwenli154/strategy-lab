@@ -30,6 +30,7 @@ from providers import (ModelAdapter, ServiceError, TavilySearch, post_json,
                        research_response_format, report_response_format)
 from research_tasks import remaining_request_seconds, publish_request_progress
 from free_model_router import can_switch
+from usage_ledger import UsageLedger
 
 NAMESPACE = 'STRATEGY_SHOWCASE_AI'
 ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
@@ -40,6 +41,8 @@ LATEST_EXPIRY = datetime(2026, 12, 12, 15, 59, 59, tzinfo=timezone.utc)
 RESERVE_MICROS = 50_000
 TOTAL_REQUESTS = 40
 PER_RUN_REQUESTS = 12
+RESERVE_USD = RESERVE_MICROS / 1_000_000
+USAGE_SCOPE = 'showcase'
 MAX_INPUT_BYTES = 60_000
 MAX_TOKENS = 2000
 MODELS = (
@@ -88,6 +91,28 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
+def _usage(*, create=False):
+    # One calendar-day allowance across rotations, purposes and event IDs.
+    # The dot in the filename cannot occur in a configured ledger_id.
+    return UsageLedger(LEDGER_DIR / 'daily.usage.sqlite3',
+                       clock=lambda: datetime.now(timezone.utc).timestamp(), create=create)
+
+
+def _limits(values):
+    # Optional settings can only tighten the fixed event and per-run ceilings.
+    limits = dict(global_daily_limit=TOTAL_REQUESTS, visitor_daily_limit=20,
+                  max_model_calls=PER_RUN_REQUESTS, max_search_calls=3,
+                  daily_cost_usd=TOTAL_REQUESTS * RESERVE_MICROS / 1_000_000,
+                  max_cost_usd=PER_RUN_REQUESTS * RESERVE_MICROS / 1_000_000)
+    for key, ceiling in limits.items():
+        value = values.get(key, ceiling)
+        allowed = (int, float) if key.endswith('_usd') else (int,)
+        if type(value) not in allowed or not 0 <= value <= ceiling:
+            raise _error('showcase_config_invalid')
+        limits[key] = value
+    return limits
+
+
 def _settings():
     values, free = _secrets(), _free_secrets()
     key = _clean_key(values.get('model_api_key'))
@@ -103,7 +128,7 @@ def _settings():
         raise _error('showcase_not_authorized')
     binding = hashlib.sha256(_json({'ledger': ledger_id, 'key': key,
         'expiry': expiry.isoformat(), 'version': 1}).encode()).hexdigest()
-    return {'values': values, 'key': key, 'search_key': search_key,
+    return {'values': values, 'key': key, 'search_key': search_key, 'limits': _limits(values),
             'search_ready': bool(search_key and free.get('search_no_overage_confirmed') is True),
             'expiry': expiry, 'ledger_id': ledger_id, 'binding': binding}
 
@@ -180,7 +205,7 @@ class ShowcaseLedger:
         finally:
             if db is not None: db.close()
 
-    def reserve(self, visitor, run, model):
+    def reserve(self, visitor, run, model, *, usage=None, cfg=None):
         db = self._connect()
         try:
             db.execute('BEGIN IMMEDIATE')
@@ -193,6 +218,11 @@ class ShowcaseLedger:
                 raise _error('showcase_budget_exhausted', '本次展示额度已用完，已有报告仍可查看。')
             if sum(r['run'] == run for r in entries) >= PER_RUN_REQUESTS:
                 raise _error('showcase_run_limit', '本次研究的模型请求已达到上限，已有报告保留。')
+            # Hold the single-instance lock through both authorizations. A
+            # daily rejection never consumes an event slot. If a crash occurs
+            # between the commits, the daily reservation stays held.
+            if usage is not None:
+                ticket = usage.reserve(USAGE_SCOPE, visitor, run, 'model', cfg, reserved_usd=RESERVE_USD)
             token = uuid.uuid4().hex
             row = {'seq': state['count'] + 1, 'token': token, 'visitor': visitor, 'run': run,
                    'model': model, 'reserve': RESERVE_MICROS, 'previous': state['head']}
@@ -201,7 +231,7 @@ class ShowcaseLedger:
             state.update(count=state['count'] + 1, total=state['total'] + RESERVE_MICROS,
                          head=seal, active=token)
             self._write(db, state); db.commit()
-            return token
+            return (token, ticket) if usage is not None else token
         except ServiceError:
             db.rollback(); raise
         except (sqlite3.Error, KeyError, TypeError, ValueError):
@@ -251,6 +281,7 @@ def initialize_showcase_ledger():
     # On a creation failure leave the invalid file in place, never erase evidence
     # or silently retry with an empty budget.
     try:
+        _usage(create=True)
         with sqlite3.connect(ledger.path) as db:
             db.execute('PRAGMA journal_mode=DELETE')
             db.execute('PRAGMA synchronous=FULL')
@@ -306,8 +337,8 @@ def get_showcase_runtime(purpose='public'):
               'showcase': True, 'hosted': False, 'free_only': False, 'authorized': False,
               'online': False, 'search_authorized': False, 'verified': False, 'native_tools': False,
               'timeout': 50, 'max_tokens': MAX_TOKENS, 'max_input_bytes': MAX_INPUT_BYTES,
-              'max_model_calls': PER_RUN_REQUESTS, 'max_search_calls': 3, 'max_tools': 8, 'max_rounds': 1,
-              'estimated_request_usd': .05, 'max_cost_usd': 2, 'data_collection': 'deny',
+              'max_tools': 8, 'max_rounds': 1,
+              'estimated_request_usd': RESERVE_USD, 'data_collection': 'deny', **_limits({}),
               'budget_scope': '当前单实例持久账本；不支持复制到多实例'}
     settings = {}
     try:
@@ -317,11 +348,12 @@ def get_showcase_runtime(purpose='public'):
         if datetime.now(timezone.utc) >= settings['expiry']:
             raise _error('showcase_expired', '本次限时展示已结束，已有报告仍可查看。')
         state = ShowcaseLedger(settings).snapshot()
+        _usage()  # A missing daily journal must not silently restore quota.
         if state['blocked'] or state['requests'] >= TOTAL_REQUESTS:
             raise _error('showcase_budget_exhausted', '本次展示额度已暂停或用完，已有报告仍可查看。')
         if purpose == 'public' and not settings['search_ready']:
             raise _error('search_unavailable', '联网搜索尚未接通；本地资料分析不受影响。')
-        config.update(authorized=True, online=purpose == 'public', search_authorized=purpose == 'public',
+        config.update(settings['limits'], authorized=True, online=purpose == 'public', search_authorized=purpose == 'public',
                       expires_at=settings['expiry'].isoformat(), reserved_usd=state['reserved_usd'])
         return ShowcaseRuntime(True, '后台已配置限时研究，将在开始后进行真实调用。', config, settings)
     except ServiceError as error:
@@ -332,6 +364,8 @@ def _current(runtime):
     current = get_showcase_runtime(runtime.config['purpose'])
     if not current.available or current._settings.get('binding') != runtime._settings.get('binding'):
         raise _error('showcase_service_changed', current.reason)
+    for key in current._settings['limits']:
+        current.config[key] = min(current.config[key], runtime.config[key])
     return current
 
 
@@ -458,6 +492,15 @@ def _with_routing(error, attempts):
                         diagnostics={**error.diagnostics, 'routing': _routing(attempts)})
 
 
+def _attempt_receipt(attempt, metadata):
+    for key in ('actual_model', 'request_id'):
+        if metadata.get(key):
+            attempt[key] = metadata[key]
+    cost = metadata.get('usage', {}).get('cost')
+    if cost is not None:
+        attempt['cost'] = cost
+
+
 def make_showcase_services(runtime, visitor_id, request_id, purpose='public'):
     if not isinstance(runtime, ShowcaseRuntime) or purpose != runtime.config.get('purpose'):
         raise _error('purpose_invalid')
@@ -487,9 +530,12 @@ def make_showcase_services(runtime, visitor_id, request_id, purpose='public'):
             # Validate the complete original request before any metadata calls.
             if len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_INPUT_BYTES:
                 raise _error('input_limit', '本次资料超过展示输入上限，请缩小问题范围。')
+            usage = _usage()
+            usage.check(USAGE_SCOPE, visitor, run, 'model', current.config, reserved_usd=RESERVE_USD)
             candidates = _models(deadline)
             for index, (model, provider, prompt, completion) in enumerate(candidates):
                 _remaining(deadline); current = _current(runtime); settings = current._settings
+                usage.check(USAGE_SCOPE, visitor, run, 'model', current.config, reserved_usd=RESERVE_USD)
                 platform_only = _verify_key(settings, deadline)
                 sent = {'model': model, 'messages': messages, 'stream': False, 'max_tokens': MAX_TOKENS,
                         'response_format': expected, 'plugins': [],
@@ -501,26 +547,35 @@ def make_showcase_services(runtime, visitor_id, request_id, purpose='public'):
                     sent['reasoning'] = {'enabled': False, 'exclude': True}
                 if len(json.dumps(sent, ensure_ascii=False).encode()) > MAX_INPUT_BYTES:
                     raise _error('input_limit')
+                # The verification GET can span an operator shutdown, midnight
+                # or a stricter quota. Re-read before reserving either ledger.
+                current = _current(runtime)
                 seconds = min(25, _remaining(deadline))
                 ledger = ShowcaseLedger(settings)
-                token = ledger.reserve(visitor, run, model)
-                block = False
+                token, ticket = ledger.reserve(visitor, run, model, usage=usage, cfg=current.config)
+                block, error_code, attempt, metadata = False, 'service_error', {}, {}
                 try:
                     # Check cooperative cancellation again after the ledger lock.
                     # If cancelled now the conservative reservation is retained.
+                    if datetime.now(timezone.utc) >= settings['expiry']:
+                        raise _error('showcase_expired')
                     seconds = min(seconds, _remaining(deadline))
-                    attempt = {'requested_model': model, 'outcome': 'response'}
+                    attempt.update(requested_model=model, outcome='response')
                     attempts.append(attempt)
                     progress = publish_request_progress('model', 'started', requested_model=model)
                     try:
                         result = post_json(ENDPOINT, sent, settings['key'], seconds)
                     except ServiceError as error:
-                        attempt['outcome'] = error.code
+                        error_code = attempt['outcome'] = error.code
                         if error.http_status is not None: attempt['http_status'] = error.http_status
-                        for k in ('actual_model', 'request_id'):
-                            if error.diagnostics.get(k): attempt[k] = error.diagnostics[k]
+                        metadata = response_diagnostics({
+                            'model': error.diagnostics.get('actual_model'),
+                            'id': error.diagnostics.get('request_id'),
+                            'usage': error.diagnostics.get('usage'),
+                        }, settings['key'])
+                        _attempt_receipt(attempt, metadata)
                         publish_request_progress('model', 'failed', token=progress,
-                            actual_model=error.diagnostics.get('actual_model'), http_status=error.http_status)
+                            actual_model=metadata.get('actual_model'), http_status=error.http_status)
                         # Quota/auth/account limits never trigger a paid retry.
                         if can_switch(error) and index + 1 < len(candidates):
                             continue
@@ -528,27 +583,42 @@ def make_showcase_services(runtime, visitor_id, request_id, purpose='public'):
                     metadata = response_diagnostics(result, settings['key'])
                     publish_request_progress('model', 'completed', token=progress,
                                              actual_model=metadata.get('actual_model'))
-                    for k in ('actual_model', 'request_id'):
-                        if metadata.get(k): attempt[k] = metadata[k]
+                    _attempt_receipt(attempt, metadata)
                     if not isinstance(result, dict):
                         raise _error('response_invalid')
                     if platform_only and not _platform_billing_confirmed(result):
                         block = True
                         raise ServiceError('上游计费来源未通过核验，服务已暂停，已有报告保留。',
                             code='showcase_billing_unverified', diagnostics=metadata)
-                    usage = result.get('usage', {})
-                    if isinstance(usage, dict) and 'cost' in usage:
-                        try:
-                            block = _number(usage['cost']) > Decimal('.05')
-                        except ServiceError:
-                            block = True
+                    receipt = result.get('usage', {})
+                    if isinstance(receipt, dict) and 'cost' in receipt:
+                        block = 'cost' not in attempt or attempt['cost'] > RESERVE_USD
                     if block:
                         raise ServiceError('上游返回费用异常，服务已暂停，已有报告保留。',
                             code='showcase_cost_anomaly', diagnostics=metadata)
                     _remaining(deadline)
+                    error_code = ''
                     return {**result, '_routing': _routing(attempts)}
+                except ServiceError as error:
+                    error_code = error.code
+                    if attempt:
+                        attempt['outcome'] = error_code
+                    raise
                 finally:
-                    ledger.release(token, block=block)
+                    try:
+                        usage.finish(ticket, actual_model=attempt.get('actual_model', ''),
+                                     error_code=error_code, cost_usd=attempt.get('cost'))
+                    except ServiceError as error:
+                        # The signed lease is never refunded. Unreconciled
+                        # billing also blocks any follow-up or paid fallback.
+                        block = True
+                        if error.code == 'usage_cost_anomaly':
+                            attempt['outcome'] = 'showcase_cost_anomaly'
+                            raise ServiceError('上游返回费用异常，服务已暂停，已有报告保留。',
+                                code='showcase_cost_anomaly', diagnostics=metadata) from None
+                        raise
+                    finally:
+                        ledger.release(token, block=block)
             raise _error('showcase_models_unavailable')
         except ServiceError as error:
             raise _with_routing(error, attempts) from None
@@ -567,20 +637,28 @@ def make_showcase_services(runtime, visitor_id, request_id, purpose='public'):
         safe = {'query': payload.get('query', ''), 'search_depth': 'basic', 'max_results': 5,
                 'include_answer': False, 'include_raw_content': False, 'include_usage': True,
                 'auto_parameters': False}
-        cfg = {'global_daily_limit': 40, 'visitor_daily_limit': 20, 'global_minute_limit': 12,
-               'visitor_minute_limit': 12, 'max_search_calls': 3, 'max_model_calls': PER_RUN_REQUESTS}
+        cfg = {**current.config, 'global_minute_limit': 12, 'visitor_minute_limit': 12}
+        usage = _usage()
+        usage.check(USAGE_SCOPE, visitor, run, 'search', cfg)
         _GUARD.reserve(visitor, run, 'search', cfg)
-        progress = None
+        progress, ticket, error_code = None, None, 'service_error'
         try:
+            ticket = usage.reserve(USAGE_SCOPE, visitor, run, 'search', cfg)
             progress = publish_request_progress('search', 'started')
             result = post_json(url, safe, settings['search_key'], _remaining(deadline))
             publish_request_progress('search', 'completed', token=progress)
+            error_code = ''
             return result
-        except Exception:
+        except Exception as error:
+            if isinstance(error, ServiceError):
+                error_code = error.code
             publish_request_progress('search', 'failed', token=progress)
             raise
         finally:
             _GUARD.release(visitor)
+            if ticket is not None:
+                # The search service reports credits, not a USD receipt.
+                usage.finish(ticket, error_code=error_code)
 
     model = ModelAdapter('OpenRouter', MODELS[0][0], runtime._settings['key'], endpoint=ENDPOINT,
         native_tools=False, timeout=50, max_tokens=MAX_TOKENS, transport=model_transport,

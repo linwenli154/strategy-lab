@@ -41,14 +41,14 @@ def open_case(case):
 
 
 def home_entry():
-    st.divider()
-    st.subheader('从一份真实企业研究开始')
-    st.write('四川长虹集团 · 三年经营数据、原始出处、可复算指标与研究更新。')
-    st.caption('打开已归档的真实研究，不会自动发起模型请求。现场追问会另行调用 AI。')
-    if st.button('打开四川长虹研究档案',use_container_width=True,disabled=not CASE_PATH.is_file()):
-        from company_case import load_case
-        try: open_case(load_case(CASE_PATH,trusted=True))
-        except ValueError: st.error('研究档案未通过完整性检查，暂不能打开。')
+    with st.container(key='archive_card', border=True, horizontal=True, vertical_alignment='center'):
+        st.html('<div class="sl-case"><div class="sl-kicker">研究档案　 /　 2023 — 2025</div>'
+                '<strong>四川长虹集团经营分析</strong>'
+                '<p>从三年合并报表追溯原文，核对指标，试算净利率变化。打开档案不会调用 AI。</p></div>')
+        if st.button('打开四川长虹研究档案', disabled=not CASE_PATH.is_file()):
+            from company_case import load_case
+            try: open_case(load_case(CASE_PATH,trusted=True))
+            except ValueError: st.error('研究档案未通过完整性检查，暂不能打开。')
     with st.expander('继续已保存的研究'):
         file=st.file_uploader('导入研究档案 JSON',type=['json'],key='case_import')
         if file:
@@ -78,28 +78,18 @@ def _facts_table(case):
 
 def _downloads(case,p):
     from company_case import build_report,dump_case
-    report=build_report(case)
-    a,b=st.columns(2)
-    a.download_button('下载研究报告',report['markdown'],'四川长虹研究报告.md','text/markdown',use_container_width=True)
-    b.download_button('保存研究档案',dump_case(case),'四川长虹研究档案.json','application/json',use_container_width=True,
+    from private_download import download_button
+    public = case.get('updated_by_user') is False and case.get('imported_unverified') is False
+    from deliver_document import company
+    from deliver_ui import dashboard
+    dashboard(p,company(case),slot='company')
+    download_button('保存研究档案',dump_case(case),'四川长虹研究档案.json','application/json',width='stretch',public=public,
                       help='保存数据、来源与版本记录，下次可在首页重新导入。')
-    if st.button('生成 PDF / Word 档案报告',use_container_width=True):
-        from reporting import export_pdf,export_docx
-        with st.spinner('正在生成报告…'):
-            try:
-                p['case_export']={'version':case['version'],'pdf':export_pdf(report),'docx':export_docx(report)}
-            except Exception: st.error('报告排版未完成，可以先下载 Markdown 和研究档案。')
-    cached=p.get('case_export',{})
-    if cached.get('version')==case['version']:
-        a,b=st.columns(2)
-        a.download_button('下载档案 PDF',cached['pdf'],'四川长虹研究报告.pdf','application/pdf',use_container_width=True)
-        b.download_button('下载档案 Word',cached['docx'],'四川长虹研究报告.docx',
-                          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',use_container_width=True)
 
 
-def _evidence(case):
+def render_case_sources(case):
     sources={s['id']:s for s in case['sources']}
-    st.dataframe(_facts_table(case),hide_index=True,use_container_width=True)
+    st.dataframe(_facts_table(case),hide_index=True,width='stretch')
     choices={f['id']:f for f in case['facts']}
     selected=st.selectbox('核对一项数据',list(choices),format_func=lambda x:
         x+' · '+choices[x]['period']+'年 '+LABELS.get(choices[x]['metric'],choices[x]['metric']))
@@ -109,7 +99,7 @@ def _evidence(case):
     st.write('原文位置：'+(source['title'] if source else '未取得可核对来源')+'，'+str(f['page']))
     st.text(f['quote'])
     if source:
-        st.link_button('打开这项数据的原始来源',source.get('pdf_url') or source['url'],use_container_width=True)
+        st.link_button('打开这项数据的原始来源',source.get('pdf_url') or source['url'],width='stretch')
     else: st.info(f.get('missing_reason') or '这项资料缺失，不能视为已核实数据。')
     with st.expander('全部来源与核验范围'):
         for s in case['sources']:
@@ -126,7 +116,7 @@ def _calculations(case,p):
     st.dataframe([{'记录':c['id'],'指标':c.get('label',LABELS.get(c['metric'],c['metric'])),'年度':c['period'],
         '结果':_number(c.get('value'))+' '+c.get('unit',''),'状态':'可复算' if c['status']=='valid' else '缺少可比数据',
         '公式':c['formula'],'输入记录':'、'.join(c.get('input_ids',[])),
-        '说明':c.get('reason','')} for c in calculations],hide_index=True,use_container_width=True)
+        '说明':c.get('reason','')} for c in calculations],hide_index=True,width='stretch')
     if calculations:
         chosen=st.selectbox('展开一项计算',list(range(len(calculations))),format_func=lambda i:
             calculations[i]['period']+'年 '+calculations[i].get('label',calculations[i]['metric']))
@@ -139,8 +129,12 @@ def _calculations(case,p):
     st.subheader('如果净利率提高，能增加多少利润？')
     st.caption('收入不变、净利率变化的情景测算；不代表利润预测或已实现收益。')
     running=(p.get('run') or {}).get('status')=='running'
-    period=st.selectbox('测算基期',case['periods'],index=len(case['periods'])-1,key='case_period_'+p['id'],disabled=running)
-    points=st.number_input('净利率提高（百分点）',min_value=0.0,max_value=10.0,value=1.0,step=0.1,key='case_pp_'+p['id'],disabled=running)
+    period_key = 'case_period_' + p['id']
+    base = p.get('case_scenario_period')
+    st.session_state.setdefault(period_key, base if base in case['periods'] else case['periods'][-1])
+    period=st.selectbox('测算基期',case['periods'],key=period_key,disabled=running)
+    points=st.number_input('净利率提高（百分点）',min_value=0.0,max_value=10.0,
+                           value=float(p.get('case_percentage_points', 1.0)),step=0.1,key='case_pp_'+p['id'],disabled=running)
     p['case_scenario_period']=period; p['case_percentage_points']=str(points)
     scenario=profit_uplift(case,period,str(points))
     if scenario.get('status')=='valid':
@@ -159,7 +153,9 @@ def _updates(case,p):
     st.caption('这里导入的是你提供的更新资料，不会自动将其升级为已核验的官方数据。')
     fields=['id','metric','value','unit','currency','period','entity','scope','source_id','page','quote']
     stream=io.StringIO(); writer=csv.DictWriter(stream,fieldnames=fields,extrasaction='ignore'); writer.writeheader(); writer.writerows(case['facts'])
-    st.download_button('下载当前数据与更新模板',stream.getvalue().encode('utf-8-sig'),'研究数据更新模板.csv','text/csv')
+    from private_download import download_button
+    download_button('下载当前数据与更新模板',stream.getvalue().encode('utf-8-sig'),'研究数据更新模板.csv','text/csv',
+                    public=case.get('updated_by_user') is False and case.get('imported_unverified') is False)
     uploaded=st.file_uploader('上传更新资料（CSV 或 JSON）',type=['csv','json'],key='case_update_'+p['id'])
     if uploaded:
         try:
@@ -177,12 +173,15 @@ def _updates(case,p):
                         if before.get(field)!=after.get(field):
                             rows.append({'记录':change['id'],'变更项':label,'更新前':str(before.get(field,'无')),'更新后':str(after.get(field,'无'))})
                 else: rows.append({'记录':change['id'],'变更项':'范围或限制','更新前':str(before),'更新后':str(after)})
-            if rows: st.dataframe(rows,hide_index=True,use_container_width=True)
+            if rows: st.dataframe(rows,hide_index=True,width='stretch')
             note=st.text_input('本次更新说明',key='case_note_'+p['id'],placeholder='例如：新增年度报告数据；更正报表口径')
             if st.button('确认更新并重新计算',disabled=not changes,key='case_apply_'+p['id']):
                 p['research_case']=apply_update(case,update,note=note)
                 p['material_consent']=False; p['data_version']+=1
                 if p.get('run'): p['run']['data_stale']=True
+                if p.get('council'):
+                    from expert_meeting import source_change
+                    source_change(p)
                 p.pop('case_export',None); p.pop('workspace_export',None)
                 st.rerun()
         except (ValueError,TypeError,KeyError) as exc: st.error(str(exc))
@@ -195,21 +194,20 @@ def _updates(case,p):
         if history:
             version=st.selectbox('查看之前的版本',list(range(len(history))),format_func=lambda i:'版本 '+str(history[i].get('version',i+1)))
             st.caption('历史版本仅供对比，不会自动覆盖当前数据。')
-            st.dataframe(_facts_table(history[version]),hide_index=True,use_container_width=True)
+            st.dataframe(_facts_table(history[version]),hide_index=True,width='stretch')
 
 
-def render_case(p):
+def _archive_report(p):
     from company_case import build_report
-    from research_workspace import start_research
-    from workspace_ui import render_running,downloads
     case=p['research_case']; report=build_report(case)
-    st.subheader(case['title'])
     st.caption(case['entity']+' · '+case['scope']+' · '+ ' / '.join(case['periods'])+' · 档案版本 '+str(case['version']))
     st.info('这是基于真实公开资料整理的研究档案，打开不会发起实时模型调用。数据与计算可直接核对；下方追问会单独调用 AI。')
-    if case.get('updated_by_user') or case.get('imported_unverified'):
-        st.warning('本版含用户提供的资料，尚未经独立来源核验。程序计算仅说明这些输入的结果。')
-    view=st.radio('研究档案视图',['结论与报告','数据与出处','计算与情景','更新与版本'],horizontal=True,key='case_view_'+p['id'])
+    key = 'case_view_' + p['id']
+    st.session_state.setdefault(key, p.get('archive_view','结论与报告'))
+    view=st.radio('研究档案视图',['结论与报告','数据与出处','计算与情景','更新与版本'],horizontal=True,key=key)
+    p['archive_view'] = view
     if view=='结论与报告':
+        _downloads(case,p)
         from company_case import calculate_case
         records={f['id']:f for f in case['facts']}
         records.update({c['id']:c for c in calculate_case(case)})
@@ -226,46 +224,39 @@ def render_case(p):
                         st.caption(ref+(' · '+str(row['page']) if row.get('page') else ''))
                     st.caption('在「数据与出处」查看原始摘录和链接，在「计算与情景」核对公式与输入。')
         with st.expander('完整档案报告'): st.markdown(report['markdown'])
-        _downloads(case,p)
-    elif view=='数据与出处': _evidence(case)
+    elif view=='数据与出处': render_case_sources(case)
     elif view=='计算与情景': _calculations(case,p)
     else: _updates(case,p)
-    st.divider(); st.subheader('围绕这份研究继续追问')
+
+def render_case(p, *, discussion=False):
+    from research_workspace import start_research
+    from workspace_ui import downloads, material_permission, model_usage
+    case = p['research_case']
+    if not discussion:
+        _archive_report(p)
+    st.divider()
+    st.subheader('围绕这份研究继续追问')
     st.caption('AI 会接收当前版本的资料、程序计算及本次对话，不会重新执行整套研究。本次不主动联网获取新公告。')
-    if case.get('updated_by_user') or case.get('imported_unverified'):
-        previous=p.get('material_consent',False)
-        p['material_consent']=st.checkbox('允许 AI 分析本版更新资料的必要内容',value=previous,key='case_consent_'+p['id']+'_'+str(case['version']))
-        if previous and not p['material_consent'] and (p.get('run') or {}).get('status')=='running':
-            from research_workspace import stop_research
-            from research_tasks import TASKS
-            stop_research(p); TASKS.abandon(p,st.session_state.workspace_visitor)
-    render_running(p)
+    material_permission(p)
     run=p.get('run') or {}; running=run.get('status')=='running'
-    if run.get('report'):
+    if run.get('report') and not discussion:
         st.markdown('**AI 解读 · 基于档案版本 '+str(run.get('case_version','未知'))+'**')
         if run.get('data_stale'): st.warning('资料已经更新，这段解读对应旧版；请重新追问以分析当前数据。')
         st.markdown(run['report']); downloads(p)
     if run.get('error'): st.warning('本次 AI 解读未完成。研究档案和已完成的计算仍可使用。')
-    if p.get('workspace_error'): st.warning(p['workspace_error'])
+    if p.get('workspace_error') and not (run.get('status')=='paused' and run.get('resume_policy')):
+        st.warning(p['workspace_error'])
     if run:
         with st.expander('本次 AI 调用记录'):
-            st.caption('实际响应模型：'+('、'.join(run.get('actual_models',[])) or '尚无模型回答'))
-            st.caption('请求：'+str(run.get('metrics',{}).get('model_calls',0))+' 次 · 状态：'+run.get('status','未知'))
-            for event in run.get('routing_events',[])[-12:]:
-                for attempt in event.get('attempts',[]):
-                    result={'rate_limited':'限流','response':'已响应','model_unavailable':'不可用',
-                            'upstream_unavailable':'服务暂不可用','timeout':'超时',
-                            'network_error':'连接失败'}.get(attempt.get('outcome'),'请求未完成')
-                    st.caption(str(attempt.get('requested_model',''))+' · '+result)
-            if run.get('error_code'): st.caption('未完成原因：'+run['error_code'])
-            if run.get('case_citation_check',{}).get('valid'):
+            inspected = model_usage(p)
+            if inspected.get('case_citation_check',{}).get('valid'):
                 st.caption('回答引用已做存在性检查，AI 的分析判断不因此自动成为已核实事实。')
             else: st.caption('尚无通过档案引用检查的本次回答。')
     question=st.chat_input('追问：哪些问题最值得管理层优先处理？',key='case_chat_'+p['id'],disabled=running)
     if question:
         if start_research(p,question,consent=p.get('material_consent',False)): st.rerun()
         st.error(p['workspace_error'])
-    if len(p.get('chat',[]))>2:
+    if not discussion and len(p.get('chat',[]))>2:
         with st.expander('此前的追问与回答'):
             for m in p['chat']:
                 with st.chat_message(m['role']): st.markdown(m['content'])

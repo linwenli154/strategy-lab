@@ -122,16 +122,22 @@ LIMIT_SOURCES = frozenset({'openrouter_free_tier_per_minute', 'openrouter_free_t
                           'openrouter_in_flight_budget', 'openrouter_key_limit', 'openrouter_credits'})
 
 
+def diagnostic_id(value, secret=""):
+    """Keep only provider identifiers, including MLX repo IDs. Reject credential echoes."""
+    if (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,250}", value)
+            and not (secret and secret in value)
+            and not re.search(r'(?i)://|(?:^|[/.:@])(?:sk-|tvly-|hf_|bearer[-_])|api[_-]?key|password|secret|credential', value)):
+        return value
+    return None
+
+
 def _safe_diagnostics(value, secret=""):
     value = value if isinstance(value, dict) else {}
     result = {"actual_model": None, "request_id": None, "usage": {}}
     if isinstance(value.get('limit_source'), str) and value['limit_source'] in LIMIT_SOURCES:
         result['limit_source'] = value['limit_source']
     for field in ("actual_model", "request_id"):
-        item = value.get(field)
-        if (isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,250}", item)
-                and not (secret and secret in item)):
-            result[field] = item
+        result[field] = diagnostic_id(value.get(field), secret)
     usage = value.get("usage")
     if isinstance(usage, dict):
         result["usage"] = {k: v for k, v in usage.items() if k in {
@@ -144,9 +150,8 @@ def _safe_diagnostics(value, secret=""):
                 continue
             safe = {}
             for field in ('requested_model', 'actual_model', 'request_id'):
-                text = item.get(field)
-                if (isinstance(text, str) and re.fullmatch(r'[A-Za-z0-9_./:@+-]{1,250}', text)
-                        and not (secret and secret in text)):
+                text = diagnostic_id(item.get(field), secret)
+                if text:
                     safe[field] = text
             outcome = item.get('outcome')
             if isinstance(outcome, str) and re.fullmatch(r'[a-z_]{1,60}', outcome):
@@ -154,6 +159,8 @@ def _safe_diagnostics(value, secret=""):
             status = item.get('http_status')
             if type(status) is int and 100 <= status <= 599:
                 safe['http_status'] = status
+            if _safe_usage_number(item.get('cost')):
+                safe['cost'] = item['cost']
             if 'requested_model' in safe and 'outcome' in safe:
                 attempts.append(safe)
         # Count observed changes, never trust an upstream supplied counter.
@@ -363,11 +370,14 @@ class _RequestDeadline:
                 pass
         return remaining
 
+    def resolve_addresses(self, host, port):
+        return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+
     def connect_socket(self, address, timeout=None, source_address=None):
         """Register the raw socket before connect; recheck after blocking DNS."""
         self.remaining()
         host, port = address
-        addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        addresses = self.resolve_addresses(host, port)
         self.remaining()
         last_error = None
         for family, kind, proto, _, sockaddr in addresses:

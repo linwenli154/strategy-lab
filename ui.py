@@ -147,9 +147,10 @@ def fmt(v):
 
 def chart(fig, name):
     fig.update_layout(template='plotly_white',font=dict(family='Arial, sans-serif',color='#0F172A'),colorway=['#2563EB','#0D9488','#F59E0B','#94A3B8'],margin=dict(l=12,r=12,t=45,b=20),legend_title_text='',paper_bgcolor='rgba(0,0,0,0)')
-    st.plotly_chart(fig,use_container_width=True,config={'displaylogo':False,'toImageButtonOptions':{'format':'png','filename':name}})
+    st.plotly_chart(fig,width='stretch',config={'displaylogo':False,'toImageButtonOptions':{'format':'png','filename':name}})
     with st.expander('下载此图表',expanded=False):
-        st.download_button('下载交互图表 HTML',fig.to_html(include_plotlyjs=True).encode(),'strategy_'+name+'.html','text/html',key='html_'+name)
+        from private_download import download_button
+        download_button('下载交互图表 HTML',fig.to_html(include_plotlyjs=True).encode(),'strategy_'+name+'.html','text/html',key='html_'+name)
 
 
 def quick_start():
@@ -539,16 +540,16 @@ def financial_page(p, embedded=False):
             if not (p.get('hosted_consent') if p.get('route')=='平台限额体验' else config()['online']): st.error('联网已关闭，请在模型与连接中授权搜索。')
             else:
                 launch(p,p['question']+' 请重点补齐同一主体近三个完整财年的财务字段，查原文、提取并计算毛利率、费用率、净利率。'); st.rerun()
-        if b.button('上传 Excel / CSV',use_container_width=True): p['show_upload']=not p.get('show_upload',False)
+        if b.button('上传 Excel / CSV',width='stretch'): p['show_upload']=not p.get('show_upload',False)
         c.button('加载示范数据',on_click=quick_start,use_container_width=True,help='切换到独立虚构案例，不把示范数据放进真实企业项目。')
     if p.get('start_error'): st.error(p['start_error'])
     if p['mode']=='demo':
         st.info('预置虚构月度数据 · 单位人民币元 · 最新月份与模拟基准完全一致。样例净利润按经营利润减 25% 所得税简化计算；经营利润与净利润不同。')
     if p.get('show_upload'):
         a,b=st.columns(2)
-        a.download_button('下载 Excel 模板',template_bytes('xlsx'),'财务模板.xlsx',use_container_width=True)
-        b.download_button('下载 CSV 模板',template_bytes('csv'),'财务模板.csv','text/csv',use_container_width=True)
-        st.caption('模板数字为虚构示例。请替换为同一企业数据。上传文件默认仅在应用服务器当前会话内计算，不外发模型。')
+        a.download_button('下载 Excel 模板',template_bytes('xlsx'),'财务模板.xlsx',width='stretch')
+        b.download_button('下载 CSV 模板',template_bytes('csv'),'财务模板.csv','text/csv',width='stretch')
+        st.caption('模板数字为虚构示例。请替换为同一企业数据。财务指标在应用服务器计算，计算过程不调用 AI。')
         file=None if embedded else st.file_uploader('选择财务文件',type=['csv','xlsx'],key='upload_'+p['id'])
         if file:
             p['upload']={'name':file.name,'data':file.getvalue()}
@@ -556,21 +557,37 @@ def financial_page(p, embedded=False):
         if uploaded:
             try:
                 sheets=upload_sheets(uploaded['data'],uploaded['name'])
-                sheet=st.selectbox('工作表',sheets,key='sheet_'+p['id']) if sheets else 0
+                # A workspace upload is immutable. Keep its field mapping and
+                # accounting basis when Streamlit unmounts the report widgets.
+                draft = p.setdefault('financial_inputs', {}) if embedded else {}
+                selected = draft.get('sheet')
+                sheet = st.selectbox('工作表', sheets, key='sheet_'+p['id'],
+                                     index=sheets.index(selected) if selected in sheets else 0) if sheets else 0
+                draft['sheet'] = sheet
+                options = draft.setdefault('sheets', {}).setdefault(sheet, {})
+                field_key = p['id'] + ('_' + str(sheets.index(sheet)) if sheets and embedded else '')
                 raw=read_upload(uploaded['data'],uploaded['name'],sheet_name=sheet)
                 suggested=suggest_mapping(raw.columns)
-                with st.expander('字段映射与数据预览',expanded=True):
+                with st.expander('字段映射与数据预览', expanded=not (embedded and p.get('financial'))):
                     st.dataframe(raw.head(8),hide_index=True)
                     available=['不映射']+list(raw.columns); mapping={}
                     fields=['期间']+NUMERIC_FIELDS
-                    chosen=st.multiselect('需要映射的字段',fields,default=[f for f in fields if f in suggested] or ['期间','营业收入','营业成本','净利润'],key='fields_'+p['id'])
+                    defaults = [f for f in fields if f in suggested] or ['期间','营业收入','营业成本','净利润']
+                    chosen = st.multiselect('需要映射的字段', fields, default=options.get('fields', defaults),
+                                            key='fields_' + field_key)
                     for target in chosen:
-                        mapping[target]=st.selectbox(target,available,index=available.index(suggested.get(target,'不映射')),key='map_'+p['id']+target)
+                        initial = options.get('mapping', {}).get(target, suggested.get(target, '不映射'))
+                        mapping[target] = st.selectbox(target, available, index=available.index(initial),
+                                                       key='map_' + field_key + target)
                 a,b,c,d=st.columns(4)
-                currency=a.selectbox('币种',['CNY','USD','HKD','EUR','JPY'])
-                unit=b.selectbox('金额单位',['元','千元','万元','百万元','亿元'])
-                basis=c.selectbox('期间口径',['单期','累计'])
-                scope=d.text_input('报表合并范围','合并')
+                def choose(column, label, values):
+                    return column.selectbox(label, values, index=values.index(options.get(label, values[0])),
+                                            key=label+'_'+field_key)
+                currency = choose(a, '币种', ['CNY','USD','HKD','EUR','JPY'])
+                unit = choose(b, '金额单位', ['元','千元','万元','百万元','亿元'])
+                basis = choose(c, '期间口径', ['单期','累计'])
+                scope = d.text_input('报表合并范围', options.get('scope', '合并'), key='scope_' + field_key)
+                options.update(fields=chosen, mapping=mapping, 币种=currency, 金额单位=unit, 期间口径=basis, scope=scope)
                 if st.button('核对并计算',type='primary'):
                     frame=apply_mapping(raw,mapping)
                     if '企业' in frame and any(str(x).strip()!=p['company'] for x in frame['企业'].dropna()):
@@ -644,10 +661,11 @@ def financial_page(p, embedded=False):
         if dupont: st.dataframe(pd.DataFrame(dupont)[['name','value','formula','reason']],hide_index=True)
     with tabs[1]:
         records=pd.DataFrame(bundle['metrics'])
-        st.dataframe(records[['name','value','unit','period','formula','reason']],hide_index=True,use_container_width=True)
+        st.dataframe(records[['name','value','unit','period','formula','reason']],hide_index=True,width='stretch')
         with st.expander('查看每项指标的输入记录'): st.json(bundle['metrics'])
-    with tabs[2]: st.dataframe(df,hide_index=True,use_container_width=True)
-    st.download_button('导出财务计算 CSV',df.to_csv(index=False).encode('utf-8-sig'),'财务计算.csv','text/csv')
+    with tabs[2]: st.dataframe(df,hide_index=True,width='stretch')
+    from private_download import download_button
+    download_button('导出财务计算 CSV',df.to_csv(index=False).encode('utf-8-sig'),'财务计算.csv','text/csv')
     st.caption('进入战略推演后需另行确认单品参数；集团收入和成本不会自动变成售价、销量或单位成本。')
 
 
@@ -697,11 +715,11 @@ def scenario_page(p, embedded=False):
     st.caption('参数来源：'+s['source']+' · 固定费用与单位成本中已包含的费用，不能再次填入额外费用。')
     if p['mode']=='live': st.warning('当前为用户提供的业务假设，不是已验证的公司经营数据。测算不自动预测需求或市场份额。')
     a,b,c=st.columns(3)
-    if a.button('降价 20 元',use_container_width=True):
+    if a.button('降价 20 元',width='stretch'):
         apply_scenario(p,{**s['baseline'],'price':max(0,s['baseline']['price']-20)}); st.rerun()
-    if b.button('恢复基准',use_container_width=True): apply_scenario(p,s['baseline']); st.rerun()
+    if b.button('恢复基准',width='stretch'): apply_scenario(p,s['baseline']); st.rerun()
     if not embedded:
-        c.button('更新决策报告',on_click=go,args=('决策报告',),type='primary',use_container_width=True)
+        c.button('更新决策报告',on_click=go,args=('决策报告',),type='primary',width='stretch')
     else:
         c.caption('调整后可在追问中让 AI 重新分析。')
     with st.container(key='scenario_layout'):
@@ -727,7 +745,7 @@ def scenario_page(p, embedded=False):
         if c.button('保存当前方案'):
             s['saved']=[x for x in s['saved'] if x['name']!=name]+[{'name':name,'kind':kind,'params':deepcopy(params)}]
         compare={'基准':s['baseline'],'当前':params}; compare.update({x['kind']+' · '+x['name']:x['params'] for x in s['saved']})
-        st.dataframe(scenario_comparison(compare,s['baseline']).rename(columns={'price':'售价（元/件）','volume':'月销量（件）','cost':'单位成本（元/件）','fixed':'固定费用（元/月）','marketing':'额外营销（元/月）','other':'其他费用（元/月）'}),hide_index=True,use_container_width=True)
+        st.dataframe(scenario_comparison(compare,s['baseline']).rename(columns={'price':'售价（元/件）','volume':'月销量（件）','cost':'单位成本（元/件）','fixed':'固定费用（元/月）','marketing':'额外营销（元/月）','other':'其他费用（元/月）'}),hide_index=True,width='stretch')
         if s['saved']:
             selection=st.selectbox('已保存方案',range(len(s['saved'])),format_func=lambda i:s['saved'][i]['kind']+' · '+s['saved'][i]['name'])
             if st.button('应用已保存方案'): apply_scenario(p,s['saved'][selection]['params']); st.rerun()

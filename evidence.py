@@ -42,6 +42,33 @@ class PlainHTML(HTMLParser):
                 self.title.append(data)
 
 
+JOINED_DECIMALS = re.compile(r'\d\.\d{3,}(?:,\d{3})*\.\d')
+_CELL = re.compile(r'[+-]?\d+(?:,\d{3})*\.\d+')
+
+
+def _page_text(page):
+    """Keep separate PDF text runs for adjacent amounts. Never guess a split."""
+    parts = []
+
+    def collect(text, _cm, tm, _font, _size):
+        if text:
+            parts.append((text, tm[4], tm[5]))
+
+    plain = page.extract_text(visitor_text=collect) or ''
+    if not JOINED_DECIMALS.search(plain) or ''.join(p[0] for p in parts) != plain:
+        return plain
+    result = []
+    previous, x, y = '', 0, 0
+    for text, left, top in parts:
+        if (previous and previous[-1].isdigit() and text[0].isdigit()
+                and abs(top - y) < 1 and left > x
+                and _CELL.fullmatch(previous.strip()) and _CELL.fullmatch(text.strip())):
+            result.append(' ')
+        result.append(text)
+        previous, x, y = text, left, top
+    return ''.join(result)
+
+
 class SourceReader:
     def __init__(self, timeout=30, transport=None):
         self.timeout = timeout
@@ -62,9 +89,13 @@ class SourceReader:
                 total_pages = len(pdf.pages)
                 remaining = 240000
                 for i, page in enumerate(pdf.pages[:200]):
-                    text = (page.extract_text() or "")[:remaining]
+                    text = _page_text(page)[:remaining]
                     if text:
                         pages.append({"page": i + 1, "text": text})
+                        # PDF text order alone cannot identify the year above two subcolumns.
+                        if '调整后' in text and '调整前' in text:
+                            from annual_evidence import adjusted_layout
+                            pages[-1]['adjusted_layout'] = adjusted_layout(page)
                     remaining -= len(text)
                     if remaining <= 0:
                         break
@@ -105,7 +136,7 @@ class SourceReader:
 METRICS = {"营业收入", "营业成本", "毛利润", "净利润", "归母净利润", "营业利润", "销售费用", "管理费用",
            "研发费用", "财务费用", "所得税费用", "利润总额", "资产总额", "负债总额", "所有者权益",
            "流动资产", "流动负债", "存货", "应收账款", "经营现金流", "资本支出", "毛利率", "净利率"}
-UNIT_FACTORS = {"元": Decimal(1), "万元": Decimal(10000), "百万元": Decimal(1000000), "亿元": Decimal(100000000),
+UNIT_FACTORS = {"元": Decimal(1), "千元": Decimal(1000), "万元": Decimal(10000), "百万元": Decimal(1000000), "亿元": Decimal(100000000),
                 "%": Decimal("0.01"), "百分比": Decimal("0.01"), "件": Decimal(1)}
 
 
@@ -171,6 +202,15 @@ def validate_fact(candidate, sources, company, identity=""):
     unit, currency, scope = str(fact.get("unit") or ""), str(fact.get("currency") or ""), str(fact.get("scope") or "")
     if unit not in UNIT_FACTORS or unit not in text:
         reasons.append("单位不支持或未在原文中找到")
+    elif unit.endswith("元"):
+        # A substring hit for 元 in 千元, or 万元 in 百万元, is not
+        # evidence of the claimed scale. Prefer the actual quoted row.
+        scales = r"百万元|亿元|万元|千元|(?<![美港欧日澳新])元"
+        printed = set(re.findall(scales, compact(quote)))
+        if not printed:
+            printed = set(re.findall(scales, compact(text)))
+        if printed != {unit}:
+            reasons.append("金额单位不匹配或存在多个单位，请提供明确的原表头与数值行")
     if currency not in {"人民币", "CNY", "美元", "USD", "港元", "HKD", "欧元", "EUR"} or currency not in text:
         reasons.append("币种缺失或原文未匹配")
     if not scope or scope not in text:
