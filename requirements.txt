@@ -1,4 +1,4 @@
-# Strategy Lab 3.0.30.5 · free-only cloud research and encrypted guest projects.
+# Strategy Lab 3.0.30.6 · free-only cloud research and encrypted guest projects.
 streamlit==1.51.0
 pandas==2.3.3
 plotly==6.3.0
