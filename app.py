@@ -12,7 +12,7 @@ import auto_service
 # pre-V3 service module. Refresh that dependency chain once, before binding
 # any UI functions. A genuinely incomplete install must never use the old
 # billing policy.
-if not hasattr(auto_service, 'enable_public_free_v3'):
+if not hasattr(auto_service, 'site_chat'):
     import importlib
     import sys
     importlib.invalidate_caches()
