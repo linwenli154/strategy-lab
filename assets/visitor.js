@@ -6,9 +6,25 @@ export default function ({data, setStateValue}) {
   let reply;
   try {
     const nav = performance.getEntriesByType("navigation")[0];
+    let reloading = nav?.type === "reload";
+    // The hosting page rebuilds its iframe on refresh. Chrome reports the new
+    // frame as "navigate". Trust only a direct, same-origin parent reloading
+    // this tab, and consume that signal once for this app in the new document.
+    if (!window[marker] && nav?.type === "navigate" && window !== top && parent === top) {
+      try {
+        const resumed = Symbol.for(name + ".frameResumed");
+        if (top.location.origin === location.origin && !top[resumed] &&
+            top.performance.getEntriesByType("navigation")[0]?.type === "reload") {
+          top[resumed] = true;
+          reloading = true;
+        }
+      } catch {
+        // A cross-origin host cannot authorize recovery.
+      }
+    }
     // sessionStorage can initially be copied from an opener. A new navigation
     // starts a separate visit. A reload or a reconnect in this document resumes.
-    if (!window[marker] && nav?.type !== "reload") sessionStorage.removeItem(name);
+    if (!window[marker] && !reloading) sessionStorage.removeItem(name);
     window[marker] = true;
     const previous = sessionStorage.getItem(name);
     if (data.rotate) {
