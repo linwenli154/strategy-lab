@@ -1,4 +1,5 @@
 """Public-case adjudication. No visitor text, credentials, cloud transport or vote editing."""
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 import json
 import re
@@ -9,18 +10,158 @@ from independent_panel import digest
 
 ARCHIVE = Path(__file__).resolve().parent / 'data/public_review.json'
 ARCHIVE_HASH = '8cd0026284856108bf50290bccfaa5c66fcccc7bd935ea1854f3d78fe322f4de'
+# Pin separately so adding a new public decision can never change the historical input.
+REVISION_HASH = '940092d0ce8f02256fb5aae3d2f7115b91165acf2fd4997ceaf63e7db925f34e'
+SUPPLEMENT_HASH = '169aec08e1cbc841a67cf9f3dbbf255c432502d37a9c23f53ce5171a53dec597'
+# Independently reconciled on 2026-12-16. No account data or per-request price is inferred.
+_RECONCILED_TOTALS = {
+    '169aec08e1cbc841a67cf9f3dbbf255c432502d37a9c23f53ce5171a53dec597': '0.00711111',
+}
 
 
-def archive():
-    """Only the fixed, redacted public export can stand in for the original local ledger."""
+def _load():
     try:
         if ARCHIVE.stat().st_size <= 100_000:
             data = json.loads(ARCHIVE.read_bytes())
-            if digest(data) == ARCHIVE_HASH:
-                return data
+            if isinstance(data, dict):
+                revision = data.pop('revision', None)
+                supplement = data.pop('supplement', None)
+                if digest(data) == ARCHIVE_HASH:
+                    return data, revision, supplement
     except (OSError, ValueError, RecursionError):
         pass
     raise ValueError('无法核对原始会审档案与年报数据，已暂停展示裁决。')
+
+
+def archive():
+    # Keep both the model input and the original export independent of any later votes.
+    return _load()[0]
+
+
+def revision_export(record):
+    """Only the validated public projection, plus the precise A–F code for each objection."""
+    from cloud_review import public_result
+
+    if record.get('schema') != 2:
+        raise ValueError('不能用原稿的回执替代复审。')
+    public = public_result(record)
+    codes = [vote.get('choice') for vote in record['votes']]
+    bundle = dict(review=public, codes=codes, statuses=[vote['status'] for vote in record['votes']])
+    body = json.dumps(bundle, ensure_ascii=False)
+    if any(v.get('response_id') and v['response_id'] in body for v in record['votes']):
+        raise ValueError('公开稿含原始回执编号，暂停导出。')
+    return bundle
+
+
+def validate_revision(bundle):
+    """Recount the redacted seats, rather than trusting a stored aggregate."""
+    from cloud_review import SEATS, STATUSES, messages, original_receipts
+    from signoff import OPTIONS
+
+    try:
+        review = bundle['review']
+        codes = bundle['codes']
+        statuses = bundle['statuses']
+        seats = review['seats']
+        if (set(bundle) != {'review', 'codes', 'statuses'} or len(codes) != 6 or len(statuses) != 6
+                or tuple(seat['family'] for seat in seats) != SEATS
+                or review['manuscript'] != packet()['revised']
+                or review['prompt_sha256'] != digest(messages(True))):
+            raise ValueError()
+        hashes = original_receipts()
+        valid = agreed = 0
+        for seat, code, status in zip(seats, codes, statuses):
+            if seat['status'] != STATUSES[status]:
+                raise ValueError()
+            if status != 'received':
+                if code is not None or any(k in seat for k in ('choice', 'receipt_hash', 'reason')):
+                    raise ValueError()
+                continue
+            receipt = seat['receipt_hash']
+            if (not re.fullmatch('[a-f0-9]{64}', receipt) or receipt in hashes
+                    or seat['choice'] != OPTIONS[code][0] or not seat['reason'].strip()):
+                raise ValueError()
+            hashes.add(receipt)
+            valid += 1
+            agreed += int(code == 'A')
+        expected = dict(valid=valid, agreed=agreed, complete=valid == 6, unanimous=agreed == 6)
+        if any(review['totals'][k] != v for k, v in expected.items()):
+            raise ValueError()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError('公开复审记录与稿件、参审名单或投票不符，暂停展示复审。') from None
+    return bundle
+
+
+def published_revision():
+    bundle = _load()[1]
+    if bundle is None and REVISION_HASH is None:
+        return None
+    if not bundle or digest(bundle) != REVISION_HASH:
+        raise ValueError('复审公开副本与封存记录不符，暂停展示复审。')
+    return validate_revision(bundle)
+
+
+def supplement_export(first, later):
+    """Same manuscript. Keep only the two new public events, never duplicate the other four."""
+    validate_revision(first)
+    validate_revision(later)
+    initial = first['review']
+    if digest(first) != REVISION_HASH or later['review']['checked'] != initial['checked']:
+        raise ValueError('补发不属于同一次复审。')
+    events = []
+    for i, seat in enumerate(later['review']['seats']):
+        status = later['statuses'][i]
+        code = later['codes'][i]
+        if (seat, status, code) == (initial['seats'][i], first['statuses'][i], first['codes'][i]):
+            continue
+        events.append(dict(seat=seat, status=status, code=code))
+    return _supplement(first, events)
+
+
+def _supplement(first, events):
+    """Recount one vote per seat but account for every attempt, including the first failures."""
+    from cloud_review import NOT_SENT
+    from copy import deepcopy
+
+    merged = deepcopy(first)
+    base = first['review']
+    allowed = {'Gemini': 'vote_invalid', 'Kimi': 'http_429'}
+    seats = {s['family']: i for i, s in enumerate(base['seats'])}
+    if not events:
+        raise ValueError('没有新增补发记录。')
+    for event in events:
+        seat = event['seat']
+        i = seats[seat['family']]
+        source = allowed.pop(seat['family'], None)
+        if (not source or first['statuses'][i] != source or event['status'] in NOT_SENT | {'reserved'}
+                or datetime.fromisoformat(seat['at']) <= datetime.fromisoformat(base['seats'][i]['at'])):
+            raise ValueError('补发仅可补齐首次未取得有效票的两个席位，每席一次。')
+        merged['review']['seats'][i] = seat
+        merged['statuses'][i] = event['status']
+        merged['codes'][i] = event['code']
+    valid = sum(code is not None for code in merged['codes'])
+    agreed = merged['codes'].count('A')
+    attempts = base['seats'] + [item['seat'] for item in events]
+    receipts = [item['usage'] for item in attempts if 'usage' in item]
+    amounts = sum(Decimal(str(u['cost'])) for u in receipts)
+    totals = dict(valid=valid, agreed=agreed, complete=valid == 6, unanimous=agreed == 6,
+                  attempts=len(attempts), unpriced=len(attempts) - len(receipts),
+                  known_usd=format(amounts, 'f'),
+                  **{k: sum(u[k] for u in receipts) for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')})
+    merged['review']['totals'] = totals
+    validate_revision(merged)
+    return dict(parent=digest(first), version=base['manuscript']['version'],
+                prompt_sha256=base['prompt_sha256'], events=events, totals=totals)
+
+
+def published_supplement(first):
+    extra = _load()[2]
+    if extra is None and SUPPLEMENT_HASH is None:
+        return None
+    if (not first or not extra or digest(extra) != SUPPLEMENT_HASH
+            or _supplement(first, extra['events']) != extra):
+        raise ValueError('补发记录未通过核验，已暂停展示。')
+    return extra
 
 
 def adjudicate(original, proposed, checks, *, kind='fact', missing='两期同口径的原始披露'):
@@ -137,19 +278,24 @@ def _literal(text):
 
 def report(revision_record=None):
     """One source for the on-screen decision, the full manuscript, and the download."""
-    from cloud_review import public_result
-
     data = packet()
     old, new = data['original'], data['revised']
-    review = public_result(revision_record) if revision_record else None
+    bundle = revision_export(revision_record) if revision_record else published_revision()
+    extra = published_supplement(bundle) if not revision_record and bundle else None
+    review = bundle['review'] if bundle else None
     if review and review['manuscript'] != new:
         raise ValueError('复审稿版本不符。')
-    totals = review['totals'] if review else {}
+    totals = (extra or review or {}).get('totals', {})
+    reconciled = bool(extra and _RECONCILED_TOTALS.get(digest(extra)) == totals['known_usd'])
     approved = totals.get('unanimous') and not any(i['decision']['pending'] for i in data['issues'])
     status = '正式稿 · 同版六席全部通过' if approved else '阶段稿 · 未签发'
     count = f"复审收到 {totals.get('valid', 0)} / 6 票，通过 {totals.get('agreed', 0)} 票"
+    if extra:
+        count = '补发后' + count
     if not totals.get('attempts'):
         count += '，尚未提交新一轮会签'
+    elif reconciled:
+        count += f"，本轮总费用 {totals['known_usd']} 美元已与账单核对一致"
     elif totals.get('unpriced'):
         count += f"，另有 {totals['unpriced']} 笔费用待核"
     blocks = [
@@ -173,7 +319,12 @@ def report(revision_record=None):
     for index, src in enumerate(data['sources'], 1):
         blocks.append(f"S{index}　[{src['title']} · 第 7 页]({src['url']})")
     if review:
-        blocks.append('#### 修订稿独立复审')
+        blocks.append('#### 修订稿首次独立复审')
+        initial = review['totals']
+        pending = ('1 次限流未回传单笔费用' if reconciled else f"{initial['unpriced']} 笔费用待核")
+        blocks.append(f"首次复审收到 {initial['valid']} / 6 票，通过 {initial['agreed']} 票。"
+                      f"已回传费用 {initial['known_usd']} 美元，{pending}。"
+                      "本次查看未触发新请求。")
         needs = {
             'B': '请补充有差异的原表、页码和同口径数值。',
             'C': '请补充两期原值、计算公式与舍入规则。',
@@ -181,16 +332,38 @@ def report(revision_record=None):
             'E': '请补充情景假设、适用条件和可验证的反例。',
             'F': '请明确尚不能判断的事项与所需原始资料。',
         }
-        for seat, vote in zip(review['seats'], revision_record['votes']):
-            blocks.append(f"**{seat['family']} · {seat.get('choice', seat['status'])}**")
+        def append_seat(seat, code, raw_status):
+            label = seat.get('choice', seat['status'])
+            if raw_status == 'http_429':
+                label += '（HTTP 429）'
+            blocks.append(f"**{seat['family']} · {label}**")
             if 'reason' in seat:
                 blocks.append(_literal(seat['reason']))
                 blocks.append(f"{seat['model']} · {seat['provider']} · {seat['at']}")
-                if vote['choice'] in needs:
-                    blocks.append('**保留异议**　尚未独立核实，原值不变。' + needs[vote['choice']])
+                if code in needs:
+                    blocks.append('**保留异议**　尚未独立核实，原值不变。' + needs[code])
+            elif raw_status == 'vote_invalid':
+                blocks.append('回复未通过投票有效性核验，不计入有效票。')
+            elif raw_status == 'http_429':
+                blocks.append('服务商限流，未取得有效票。')
+            if 'usage' in seat:
+                blocks.append(f"已回传 {seat['usage']['total_tokens']:,} 个 token，费用 {seat['usage']['cost']} 美元。")
+        for seat, code, raw_status in zip(review['seats'], bundle['codes'], bundle['statuses']):
+            append_seat(seat, code, raw_status)
+        if extra:
+            blocks.append('#### 同稿补发 · 保留首次有效票')
+            blocks.append('仅向首次未取得有效票的席位补发。每席最多一张有效票，首次失败仍计入请求与费用。')
+            for event in extra['events']:
+                append_seat(event['seat'], event['code'], event['status'])
+            amounts = (f"回执费用合计 {totals['known_usd']} 美元，与本轮账单总额一致。"
+                       "两次 HTTP 429 均未回传单笔费用，保留空缺，不作分摊。"
+                       if reconciled else
+                       f"已知费用 {totals['known_usd']} 美元，另有 {totals['unpriced']} 笔费用待核。")
+            blocks.append(f"修订稿累计 {totals['attempts']} 次请求，已回传 {totals['total_tokens']:,} 个 token，"
+                          + amounts)
     blocks.extend(('原稿版本　`' + old['manuscript']['version'] + '`',
                    '修订稿版本　`' + new['version'] + '`'))
     counter = '\n\n'.join(blocks)
     manuscript = '#### 复审用完整修订稿\n\n' + _literal(new['text'])
     return dict(status=status, count=count, decisions=counter, manuscript=manuscript,
-                download=counter + '\n\n' + manuscript + '\n', review=review)
+                download=counter + '\n\n' + manuscript + '\n', review=review, supplement=extra)

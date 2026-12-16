@@ -249,6 +249,17 @@ def _inference_notice(*, public=False):
         notice = ('本机 AI · 默认不联网。可在资料库单独检索公开原文。' if public
                   else '本机 AI · 不联网检索，资料仅在这台服务器上处理。')
         st.caption(notice)
+    else:
+        from auto_service import get_service_status
+        state = get_service_status('public' if public else 'local')
+        cfg = state['public_config']
+        if state['available'] and cfg.get('public_free_v3') is True and cfg.get('free_only') is True:
+            if public:
+                details = ('可检索公开资料，请勿输入敏感信息。' if cfg['search_authorized']
+                           else '可查官方原文。未开启通用搜索，缺少原文时仅提供研究建议。')
+            else:
+                details = '经你同意后，必要的文字和统计结果会发送给外部模型。请勿上传敏感资料。'
+            st.caption('在线 AI · 仅限免费模型　' + details)
     return ready, on_device
 
 
@@ -512,6 +523,8 @@ def result_view(p):
         elif shown.get('offline_inference'):
             st.caption('本机 AI 分析 · 本轮未联网检索，请复核关键事实与数值。' if local else
                        '本机 AI 研究建议 · 未联网检索，企业公告和行业数据仍待核实。')
+        elif shown.get('public_free_qa'):
+            st.caption('在线 AI 研究建议 · 本轮未取得可引用的官方原文，事实和数据仍待核实。')
         if shown.get('table_check'):
             st.text('程序核对 · ' + shown['table_check']['text'])
         if selected['retained']:
@@ -674,6 +687,9 @@ def model_usage(p):
     if run.get('offline_inference'):
         st.caption('本机推理 · 使用已检索原文摘录' if any(s.get('official_excerpt') for s in run.get('sources', []))
                    else '本机推理 · 未联网检索')
+    elif run.get('public_free_qa'):
+        st.caption('在线 AI · 使用已检索的官方原文摘录' if any(s.get('official_excerpt') for s in run.get('sources', []))
+                   else '在线 AI · 未提供官方原文，未调用通用搜索')
     st.caption('实际响应模型：' + ('、'.join(names) or ('型号未确认' if calls else '尚无模型响应')))
     limit = (run.get('resume_policy') or run.get('config') or {}).get('max_model_calls')
     cap = f' · 本轮上限 {limit} 次' if limit is not None else ''
@@ -1007,7 +1023,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261216.29.2">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261216.30.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

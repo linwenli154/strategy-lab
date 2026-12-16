@@ -39,7 +39,8 @@ def successful_report_snapshot(run):
     if not isinstance(run,dict) or run.get('status') not in ('completed','complete') or not run.get('report'):
         return None
     keys=('id','company','identity','question','report','status','completed_at',
-          'actual_models','metrics','routing_events','data_stale','offline_inference','table_check','study','evidence_audit','verified_brief','tool_exhibits','panel','reviews')
+          'actual_models','metrics','routing_events','data_stale','offline_inference','public_free_qa',
+          'table_check','study','evidence_audit','verified_brief','tool_exhibits','panel','reviews')
     result={k:deepcopy(run[k]) for k in keys if k in run}
     result['sensitive']=bool(run.get('workspace_kind')=='local' or
                              run.get('config',{}).get('context_authorized'))
@@ -90,6 +91,10 @@ def prepare_run_config(config):
         value=float(cfg[key])
         if not __import__('math').isfinite(value) or value<0: raise ValueError('预算必须为非负有限数值。')
         cfg[key]=value
+    if (config.get('public_free_v3') is True and cfg['free_only'] is True
+            and cfg['provider'] == 'OpenRouter' and config.get('purpose', 'public') == 'public'
+            and cfg['authorized'] is True and cfg['estimated_request_usd'] == cfg['max_cost_usd'] == 0):
+        cfg['public_free_v3'] = True
     return cfg
 
 

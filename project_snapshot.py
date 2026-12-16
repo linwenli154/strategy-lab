@@ -36,7 +36,7 @@ _DROP = frozenset("""
     key modelkey searchkey token cookie setcookie authorization headers
     config runconfig searchconfig modelconfig connection servicebinding binding
     consentbinding hostedconsentbinding redisresturl verificationrecord
-    privatecontext endpoint backgrounddispatchtoken localcallpending
+    privatecontext endpoint backgrounddispatchtoken localcallpending publicqapending
     workspaceexport caseexport export
 """.split())
 _CREDENTIAL_SUFFIXES = (

@@ -23,6 +23,13 @@ from service_usage import check_model_limit, metered_request
 NAMESPACE = 'STRATEGY_FREE_AI'
 ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
 MODEL = 'openrouter/free'
+_PUBLIC_FREE_V3 = False
+
+
+def enable_public_free_v3():
+    """Process-wide choice for app.py and its workers. No browser override."""
+    global _PUBLIC_FREE_V3
+    _PUBLIC_FREE_V3 = True
 
 
 def _secrets():
@@ -83,7 +90,8 @@ def get_service_runtime(purpose='public'):
     if local is not None:
         return local
     from showcase_service import get_showcase_setup_status, get_showcase_runtime
-    if get_showcase_setup_status()['enabled']:
+    profile = _PUBLIC_FREE_V3
+    if not profile and get_showcase_setup_status()['enabled']:
         # Explicit owner opt-in only. A paused/broken paid setup fails closed;
         # never silently re-route around its budget or expiry.
         return get_showcase_runtime(purpose)
@@ -97,16 +105,18 @@ def get_service_runtime(purpose='public'):
     public_policy = values.get('public_data_collection', 'deny')
     data_policy = 'allow' if purpose == 'public' and public_policy == 'allow' else 'deny'
     paused = _GUARD.is_blocked()
-    ready = enabled and bool(model_key) and (purpose == 'local' or search_ready) and not paused
+    ready = enabled and bool(model_key) and (purpose == 'local' or search_ready or profile) and not paused
+    can_search = ready and purpose == 'public' and search_ready
     reason = ('AI 服务暂未开放，请稍后再试。' if not enabled else
               '后台 AI 服务尚未配置，请联系管理员。' if not model_key else
-              '实时联网检索尚未接通；目前可以使用本地数据分析。' if purpose == 'public' and not search_ready else
               '免费服务已暂停，等待管理员核查上游费用异常。' if paused else
+              '可分析已查到的官方原文，未开启通用搜索。' if profile and purpose == 'public' and not search_ready else
+              '实时联网检索尚未接通；目前可以使用本地数据分析。' if purpose == 'public' and not search_ready else
               '后台已配置，将在开始后实际请求免费模型；免费额度或服务繁忙时可能不可用。')
     config = {
         'purpose': purpose, 'provider': 'OpenRouter', 'model': MODEL, 'endpoint': ENDPOINT,
-        'free_only': True, 'authorized': ready, 'online': ready and purpose == 'public',
-        'search_authorized': ready and purpose == 'public', 'native_tools': False,
+        'free_only': True, 'authorized': ready, 'online': can_search,
+        'search_authorized': can_search, 'native_tools': False,
         'data_collection': data_policy, 'max_model_calls': _cap(values, 'max_model_calls', 12, 12), 'max_tools': 8,
         'max_rounds': 1, 'timeout': 60, 'max_tokens': 3000,
         'estimated_request_usd': 0, 'max_cost_usd': 0,
@@ -117,11 +127,13 @@ def get_service_runtime(purpose='public'):
         'global_minute_limit': _cap(values, 'global_minute_limit', 12, 20),
         'visitor_minute_limit': _cap(values, 'visitor_minute_limit', 12, 20),
     }
+    if profile:
+        config['public_free_v3'] = True
     # Purpose-independent identity binds in-flight requests to the current admin
     # setup. Hash and raw keys remain backend-only and never enter status output.
     fingerprint = hashlib.sha256(json.dumps({
         'enabled': enabled, 'model_key': model_key, 'search_key': search_key,
-        'search_ready': search_ready, 'public_policy': public_policy,
+        'search_ready': search_ready, 'public_policy': public_policy, 'profile_v3': profile,
     }, sort_keys=True).encode()).hexdigest()
     return ServiceRuntime(enabled, ready, reason, config, model_key, search_key, fingerprint)
 
@@ -464,5 +476,5 @@ def make_research_services(runtime, visitor_id, request_id, purpose='public'):
                          native_tools=False, timeout=cfg['timeout'], max_tokens=cfg['max_tokens'],
                          transport=model_transport, structured_research=purpose == 'public',
                          structured_report=purpose == 'local')
-    search = TavilySearch(runtime._search_key, transport=search_transport) if purpose == 'public' else None
+    search = TavilySearch(runtime._search_key, transport=search_transport) if cfg['search_authorized'] else None
     return model, search
