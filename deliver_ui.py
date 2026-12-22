@@ -176,6 +176,13 @@ def _meeting(p):
 def _check_data(doc):
     if doc['checks']:
         st.html(pages.checks(doc))
+    elif doc.get('delivery_count'):
+        rows = [s for s in doc['sections'][doc['delivery_count']:] if s['title'] in
+                ('原文数字核对', '数字依据与复算', '独立复算', '工具计算与原始字段')]
+        if rows:
+            st.html(pages.chapters(dict(doc, sections=rows, gaps=[])))
+        else:
+            st.caption('分项结论的依据见研究报告中的资料编号。')
     elif not doc.get('audit_rows'):
         st.caption('本版无独立复算表。可对照正文及原始资料核实。')
     if doc['sources']:
@@ -216,11 +223,56 @@ def _focus(p, d):
         st.caption('暂无可直接对比的同口径数值，研究内容见下方原文。')
 
 
+def _original_url(source):
+    try:
+        return pages.source_url(source.get('url', ''))
+    except ValueError:
+        # Old snapshots can retain a citation even when the URL is unavailable.
+        return ''
+
+
+def _professional_view(section, sources):
+    """Show the same sealed text and source IDs as the download, in smaller reading units."""
+    by_id = {s['id']: s for s in sources}
+    title = section['title']
+    html = ['<section class="dl-analysis"><h3>' + esc(title) + '</h3>']
+    for paragraph in section['body'].split('\n\n'):
+        lines = paragraph.splitlines()
+        if not lines:
+            continue
+        first, _, detail = lines[0].partition('　')
+        if not detail or first.startswith('选用'):
+            note = 'gap' if first == '待补资料' else 'intro'
+            html.append(f'<p class="{note}">' + '<br>'.join(esc(x) for x in lines) + '</p>')
+            continue
+        links = []
+        for sid in re.findall(r'\[(S[1-9]\d*)\]', first):
+            source = by_id.get(sid, {})
+            url = _original_url(source)
+            if url:
+                hint = esc(source.get('locator') or source.get('title', ''))
+                links.append(f'<a title="{hint}" href="{esc(url)}" target="_blank" rel="noopener noreferrer">[{sid}]</a>')
+            else:
+                links.append(f'<span>[{sid}]</span>')
+        label = re.sub(r'\[S[1-9]\d*\]', '', first).strip()
+        html.append('<article><header><b>' + esc(label) + '</b>' + ''.join(links)
+                    + '</header><p>' + esc(detail) + '</p>')
+        if len(lines) > 1:
+            more = '查看方法与适用条件' if '战略' in title else '查看计算依据与适用条件'
+            html.append('<details><summary>' + more + '</summary><p>'
+                        + '<br>'.join(esc(x) for x in lines[1:]) + '</p></details>')
+        html.append('</article>')
+    return ''.join(html) + '</section>'
+
+
 def dashboard(p, doc, *, stamp=None, meeting=True, slot='report'):
     st.html(pages.STYLE)
     st.html(STYLE)
     d = _edition(p, doc)
     code = d['code']
+    body_count = d.get('delivery_count')
+    if body_count:
+        st.subheader(d['title'])
     _toolbar(p, d, slot=slot, stamp=stamp)
     if (p.get('council') or {}).get('rounds') and meeting:
         from deliver_history import official
@@ -236,8 +288,25 @@ def dashboard(p, doc, *, stamp=None, meeting=True, slot='report'):
     if d.get('author_note'):
         note = esc(d['author_note']).replace('\n', '<br>')
         st.html('<aside class="dl-note"><strong>分析师个人观点</strong><div>' + note + '</div></aside>')
-    compare, rows = _perspective(d)
-    options = ['分析概览', compare, '计算与出处']
+    if body_count:
+        compare, rows = '审议记录', d['sections'][body_count:]
+        options = ['研究报告', compare, '计算与出处']
+    else:
+        compare, rows = _perspective(d)
+        options = ['分析概览', compare, '计算与出处']
+    panels = []
+    if slot == 'joint':
+        from joint_professional import panel_titles
+
+        panels = [s for s in d['sections'] if s['title'] in panel_titles()]
+        if panels:
+            # Never hide the main voted manuscript or the calculations in the
+            # downloadable copy. This selector is just a reading shortcut.
+            if not body_count:
+                compare, rows = '研究记录', [s for s in d['sections'] if s not in panels]
+                options = ['专业分析', compare, '计算与出处']
+            else:
+                options.insert(1, '专业分析')
     if slot == 'report' or meeting:
         options.append('专家追问')
     options.append('个人观点')
@@ -250,9 +319,51 @@ def dashboard(p, doc, *, stamp=None, meeting=True, slot='report'):
             label_visibility='collapsed',
             width='stretch',
         )
-    if view == '分析概览':
+    if view == '专业分析':
+        from joint_decision import DECISION, INVESTMENT, active
+        # Older sector reports may not contain comparable company financials.
+        choices = [s['title'] for s in panels]
+        lead = next((i for i, s in enumerate(panels) if re.search(r'\[S[1-9]\d*\]', s['body'])), 0)
+        if DECISION in choices:
+            lead = choices.index(DECISION)
+        selected = st.selectbox('选择分析板块', choices, index=lead,
+                                key='professional_' + slot + '_' + p['id'])
+        parts = [s for s in panels if s['title'] == selected]
+        for section in parts:
+            st.html(_professional_view(section, d['sources']))
+        ids = set(re.findall(r'\[(S[1-9]\d*)\]', ' '.join(s['body'] for s in parts)))
+        if ids:
+            with st.expander('核对本板块引用的资料'):
+                for source in d['sources']:
+                    if source['id'] in ids:
+                        st.text('[' + source['id'] + '] ' + source['title'] + '　' + source.get('locator', ''))
+                        st.text(source.get('excerpt', ''))
+                        if url := _original_url(source):
+                            st.link_button('查看原文 · ' + source['id'], url)
+        current = p.get('run') or {}
+        if (active(current) and current.get('status') in ('partial', 'completed')
+                and not current.get('data_stale') and (not stamp or stamp[0] == current.get('id'))):
+            if selected==DECISION:
+                st.caption('要更换投资假设，请在上方选择「投资分析与敏感性」。')
+            if selected==INVESTMENT:
+                from method_ui import _calculator
+                _calculator('decision_' + current['id'] + '_', opened=True, project=p)
+    elif view == '研究报告':
+        st.html(pages.chapters(dict(d, sections=d['sections'][:body_count], gaps=[])))
+    elif body_count and view == compare:
+        from joint_ui import WORKPAPER
+        audit = [s for s in rows if s['title'] != WORKPAPER]
+        st.html(pages.chapters(dict(d, sections=audit, gaps=[])))
+        for section in rows:
+            if section['title'] == WORKPAPER:
+                with st.expander(WORKPAPER):
+                    st.text(section['body'])
+    elif view == '分析概览':
         _focus(p, d)
     elif view == compare:
+        if panels:
+            st.html(pages.chapters(dict(d, sections=rows, gaps=[])))
+            return
         if rows:
             st.html(
                 pages.assumptions(rows[0], d)

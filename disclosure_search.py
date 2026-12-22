@@ -12,7 +12,7 @@ import re
 import unicodedata
 from urllib.parse import urlencode
 
-from official_transport import official_request
+from official_transport import STOCK_DIRECTORY, official_request
 from providers import ServiceError
 
 
@@ -78,7 +78,45 @@ def _candidate(row, issuer, year, end):
     }
 
 
+def search_by_listing(issuer, year, *, transport=None, timeout=10):
+    """Resolve a unique exchange listing on an empty full-text result.
+
+    A spaced abbreviation can be absent from full-text hits. Require the
+    exchange directory and the announcement to agree on both name and code.
+    The caller meters both requests separately against the original deadline.
+    """
+    issuer = normalize_issuer(issuer)
+    if type(year) is not int or not 1990 <= year < datetime.now(_CST).year:
+        raise ServiceError("请选择已结束的会计年度。")
+    raw, _, final = (transport or official_request)(STOCK_DIRECTORY, timeout=timeout, max_bytes=2_000_000)
+    if final != STOCK_DIRECTORY:
+        raise ServiceError("证券目录地址发生变化。")
+    try:
+        listing = json.loads(raw).get("stockList")
+    except (AttributeError, ValueError, RecursionError):
+        listing = None
+    if not isinstance(listing, list) or len(listing) > 30000:
+        raise ServiceError("证券目录不可用。")
+    candidates = [x for x in listing if isinstance(x, dict) and x.get("category") == "A股"
+                  and issuer == (x.get("code") if _CODE.fullmatch(issuer) else _compact(x.get("zwjc")))]
+    if len(candidates) != 1:
+        return []
+    row = candidates[0]
+    name, code, org = _compact(row.get("zwjc")), row.get("code"), row.get("orgId")
+    if (not _NAME.fullmatch(name) or not isinstance(code, str) or not _CODE.fullmatch(code)
+            or not isinstance(org, str) or not re.fullmatch("[A-Za-z0-9]{4,32}", org)):
+        return []
+    matches = _reports(code, year, transport=transport, timeout=timeout, listing=code + "," + org)
+    if any(m["issuer"] != name or m["code"] != code for m in matches):
+        raise ServiceError("公告与证券目录中的简称及代码不一致。", code="issuer_mismatch")
+    return matches
+
+
 def search_reports(issuer, year, *, transport=None, timeout=10):
+    return _reports(issuer, year, transport=transport, timeout=timeout)
+
+
+def _reports(issuer, year, *, transport, timeout, listing=""):
     """Return matching full reports and summaries in preference order.
 
     One bounded index call per search. Do not silently use similarly named
@@ -91,7 +129,7 @@ def search_reports(issuer, year, *, transport=None, timeout=10):
     end = min(today, date(year + 1, 12, 31))
     payload = urlencode({
         "pageNum": 1, "pageSize": 30, "column": "szse", "tabName": "fulltext",
-        "plate": "", "stock": "", "searchkey": issuer, "secid": "",
+        "plate": "", "stock": listing, "searchkey": "" if listing else issuer, "secid": "",
         "category": "category_ndbg_szsh;", "trade": "",
         "seDate": f"{year + 1}-01-01~{end.isoformat()}",
         "sortName": "", "sortType": "", "isHLtitle": "true",

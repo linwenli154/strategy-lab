@@ -111,6 +111,10 @@ def _sections(report):
         if part.get('table'):
             grid = part['table']
             result.append(_paragraph(part['title'], part['text'], grid['headers'], grid['rows']))
+        elif part.get('literal'):
+            # Model working notes may contain tables. Keep the whole note
+            # within its labelled appendix and the corresponding expander.
+            result.append(_paragraph(part['title'], part['text']))
         else:
             result.extend(_structured(part['title'], part['text']))
     return result
@@ -231,11 +235,17 @@ def _display_values(row):
 
 def analysis(p, report, selected):
     run = selected['run']
+    delivery = report.get('metadata', {}) if run.get('joint') else {}
     status = (
         '上次成功报告'
         if selected['retained']
         else '阶段结果' if run.get('status') not in ('complete', 'completed') else '研究结果 · 未会签'
     )
+    if delivery.get('delivery_label'):
+        status = delivery['delivery_label']
+    elif run.get('joint'):
+        from joint_ui import status as joint_status
+        status = ('此前版本 · ' if selected['retained'] else '') + joint_status(run)
     if run.get('data_stale'):
         status += ' · 依据待更新'
     notices = [
@@ -245,6 +255,13 @@ def analysis(p, report, selected):
     ]
     if p['workspace_kind'] == 'local':
         notices.append('依据本轮授权的本地资料，外部事实未经独立核验。')
+    if delivery.get('delivery_label') and run['joint'].get('publication_version') == 1:
+        notices.append('六席分别审议同一版正文。专业测算与工作底稿供核对，逐席意见详见审议记录。')
+        review = run['joint'].get('review') or {}
+        if review.get('local_recheck') == 1 and review.get('revised'):
+            notices.append('本机复审沿用首稿资料，首稿与两轮表决均见审议记录。')
+    elif delivery.get('delivery_label'):
+        notices.append('核验范围以列出的原文和计算为限。整稿会签与分项结论分别记录。')
     doc = _base(report, status, ' '.join(notices) or '推断须结合列出的资料逐项核实。')
     study = run.get('study') or {}
     doc.update(
@@ -252,11 +269,29 @@ def analysis(p, report, selected):
         period=redact((study.get('brief') or {}).get('period', '')),
         question=redact(selected['question']),
     )
-    # Only use excerpts of the delivered answer as a summary. Full text remains below.
     answer = redact(report.get('summary', '')).strip()
-    doc['summary'] = answer[:240] + ('…（节选，详见研究结果）' if len(answer) > 240 else '')
-    _add_measures(doc, run.get('evidence_audit', []))
-    if brief := run.get('verified_brief'):
+    if delivery.get('delivery_label'):
+        # Use the voted subject and question, even if the workspace has since
+        # navigated to a different selection or edited a follow-up.
+        target = redact(run['joint'].get('target') or doc['subject'])
+        period = doc['period'] if target.endswith(doc['period']) else ''
+        doc.update(subject=target.removesuffix(period).strip(), period=period,
+                   question=redact(run['question']))
+        # A Markdown table can split one chapter into several layout blocks.
+        # Save the boundary in rendered blocks so no dissent is hidden in the appendix.
+        body = report['sections'][:delivery['delivery_count']]
+        doc['delivery_count'] = len(_sections(dict(sections=body)))
+        # Earlier saved views can have the summary in the opening chapter
+        # without an explicit flag. Keep the chapter intact on re-export.
+        in_body = delivery.get('summary_in_body') or (body and redact(body[0]['text']).strip() == answer)
+        doc['summary'] = '' if in_body else answer
+    else:
+        doc['summary'] = answer[:240] + ('…（节选，详见研究结果）' if len(answer) > 240 else '')
+    # The prior data tools are preserved in the appendix for a joint delivery.
+    # Their standalone dashboard must not displace the verified report body.
+    if not doc.get('delivery_count'):
+        _add_measures(doc, run.get('evidence_audit', []))
+    if not doc.get('delivery_count') and (brief := run.get('verified_brief')):
         by_ref = {r['source_id']: r for r in run['evidence_audit'] if r['metric'] == brief['metric']}
         focus = [by_ref[sid] for sid in brief['sources']]
         if brief['mode'] == 'roe':

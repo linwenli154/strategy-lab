@@ -184,12 +184,16 @@ def public_input():
     ready, on_device = _inference_notice(public=True)
     question = _question('ai', '你想研究什么？', '例如，2025 年全国快递行业的快递业务量和同比增速是多少？')
     with st.container(horizontal=True, vertical_alignment='center', key='ai_actions'):
-        lookup = _quick_lookup(question)
+        from joint_runtime import settings
+        joint=settings()
+        lookup = None if joint else _quick_lookup(question)
         if lookup:
             kind, terms, year = lookup
             action = ('向巨潮资讯提交证券代码和披露时间范围' if kind == 'reports'
                       else '读取官方统计公报，在服务器匹配指标')
             st.caption(f'{year} 年 · {"、".join(terms)}。{action}。')
+        elif joint:
+            st.caption('输入企业名称、证券代码或行业和年份。研究中可进入专家会议补充资料。')
         else:
             st.caption('想先查年报或官方统计，可选「仅创建项目」后进入资料库。')
         if st.button('仅创建项目', key='ai_save'):
@@ -240,6 +244,12 @@ def data_tools(p):
 
 
 def _inference_notice(*, public=False):
+    if public:
+        from joint_runtime import settings
+        if cfg:=settings():
+            source='六个本机模型' if cfg['joint_route']=='local' else '六家云端模型，问题将发往外部服务'
+            st.caption(source+' · 自动检索公开资料、讨论并会签。问题中请勿包含敏感信息。')
+            return True, False
     from auto_service import inference_options
     ready, on_device = inference_options('public' if public else 'local')
     if not ready:
@@ -381,7 +391,11 @@ def render_running(p):
         stage = progress.get('stage') or run.get('stage') or '规划与分析'
         stage = _STEP_LABELS.get(stage, stage)
         title = '后台研究中' if library else '研究进行中'
-        st.info(f"{title} · {stage}　已完成 {run.get('steps_saved', 0)} 个步骤")
+        if run.get('joint'):
+            from joint_ui import progress as joint_progress
+            joint_progress(run)
+        else:
+            st.info(f"{title} · {stage}　已完成 {run.get('steps_saved', 0)} 个步骤")
         if run.get('panel_requested'):
             from panel_ui import progress_panel
             progress_panel(run)
@@ -430,7 +444,9 @@ def report_downloads(p,report,stamp,*,archive=False,council=False):
         return _toolbar(p,deliver_document.archive(report),slot='replay',stamp=stamp)
     current=current_or_retained_report(p)
     doc=deliver_document.analysis(p,report,current)
-    dashboard(p,doc,stamp=stamp,meeting=not current['retained'] and not bool(p.get('research_case')))
+    joint=bool(current['run'].get('joint'))
+    dashboard(p,doc,stamp=stamp,meeting=not joint and not current['retained'] and not bool(p.get('research_case')),
+              slot='joint' if joint else 'report')
 
 
 def _commit_scope(pid, token, scope):
@@ -508,7 +524,7 @@ def result_view(p):
     if p.get('submitted_question') and p['submitted_question'] != p['question']:
         st.text('本轮追问　' + p['submitted_question'])
     running=run.get('status') in ACTIVE
-    if p.get('council'):
+    if p.get('council') and not run.get('joint'):
         from council_ui import report_updates
         report_updates(p)
     methods = None
@@ -534,7 +550,12 @@ def result_view(p):
         if selected['retained']:
             st.info('以下保留此前成功报告，本次追问尚未生成新报告。')
             st.caption('此前研究问题：'+selected['question'])
-        if shown.get('status') not in ('completed','complete'):
+        if shown.get('joint'):
+            from joint_ui import delivery, status
+            from joint_engine import signed
+            if not delivery(shown):
+                (st.success if signed(shown) else st.warning)(status(shown)+' · 详见「专家会议」中的逐席投票与引用。')
+        elif shown.get('status') not in ('completed','complete'):
             st.warning('以下为有来源支持的部分结果，尚未完成全部研究；缺口已列在报告中。')
         if shown.get('data_stale'): st.warning('数据或经营假设已变化，下面的 AI 判断基于之前的数据；请继续追问以更新分析。')
         from audit_ui import show
@@ -546,7 +567,7 @@ def result_view(p):
             from challenge_ui import review_section
             if not review_section(p,shown,readonly=selected['retained'] or running):
                 return
-        else:
+        elif not shown.get('joint'):
             if brief := shown.get('verified_brief'):
                 st.subheader('独立复算')
                 st.text(brief['detail'])
@@ -620,7 +641,7 @@ def result_view(p):
     material_permission(p)
     if not waiting:
         _launch(p, running)
-        if not running and run.get('status') != 'paused' and not p.get('research_case'):
+        if not running and run.get('status') != 'paused' and not p.get('research_case') and not run.get('joint'):
             from panel_ui import launch_panel
             launch_panel(p)
     if run:
@@ -796,7 +817,11 @@ def _launch(p, running):
     if running or run.get('status') in ('completed', 'complete', 'needs_clarification'):
         return
     local = p['workspace_kind'] == 'local'
-    if not inference_options('local' if local or p.get('research_case') else 'public')[0]:
+    from joint_runtime import settings
+    joint=not local and not p.get('research_case') and settings() and (run.get('joint') or not run)
+    if run.get('joint') and run.get('status')=='partial':
+        return
+    if not joint and not inference_options('local' if local or p.get('research_case') else 'public')[0]:
         st.caption('AI 暂不可用。项目内计算、补充资料和现有报告仍可使用。')
         return
     label = '重试研究' if run or p.get('workspace_error') else ('开始分析' if local else '开始研究')
@@ -811,7 +836,13 @@ def _followup(p, running):
     if (p.get('run') or {}).get('status') == 'needs_clarification':
         return
     local = p['workspace_kind'] == 'local'
-    linked=any((p.get('council') or {}).get(k) for k in ('files','turns','rounds'))
+    j=(p.get('run') or {}).get('joint') or {}
+    reuse=False
+    if j and not running:
+        if j['private']:
+            reuse=st.checkbox('允许本轮再次使用上一轮的授权选段和回答',key='joint_reuse_'+p['run']['id'])
+        st.caption('追问将重新取证和会签。请在「专家会议」上传补充资料。')
+    linked=not j and any((p.get('council') or {}).get(k) for k in ('files','turns','rounds'))
     if st.session_state.pop('held_followup_'+p['id'],False):
         st.info('追问已保留，请在专家会议中查看。')
     if linked:
@@ -835,7 +866,7 @@ def _followup(p, running):
             except ValueError as exc:
                 st.warning(str(exc))
                 return
-        if start_research(p, question, consent=p.get('material_consent', False)):
+        if start_research(p, question, consent=reuse if j else p.get('material_consent', False),reuse_private=reuse):
             st.rerun()
         st.error(p['workspace_error'])
 
@@ -875,8 +906,8 @@ def _source_list(run):
         url = safe_url(source.get('url', ''))
         with st.container(border=True):
             st.text(' · '.join(str(v) for v in (source.get('id'), source.get('title') or url) if v))
-            if source.get('snippet'):
-                st.text(source['snippet'][:600])
+            if excerpt:=source.get('snippet') or source.get('excerpt'):
+                st.text(excerpt[:600])
             if source.get('published_at'):
                 st.text('发布于 ' + str(source['published_at']))
             if source.get('retrieved_at'):
@@ -944,6 +975,10 @@ def _project_status(p):
         return '研究档案 · V' + str(p['research_case']['version'])
     if run.get('status') == 'needs_clarification':
         return '待确认主体'
+    if run.get('joint') and run.get('report'):
+        from joint_ui import delivery, status
+        report = delivery(run)
+        return report['status'] if report else status(run)
     if (p.get('council') or {}).get('rounds') or (p.get('council') or {}).get('analysis'):
         from review_board import verdict
         try:
@@ -960,7 +995,7 @@ def _project_status(p):
 def _project(p):
     pid = p['id']
     st.html(f'<div class="sl-project"><div class="sl-meta"><span>项目编号 {pid}</span>'
-            f'<span class="sl-state">{_project_status(p)}</span></div>'
+            f'<span class="sl-state">{escape(_project_status(p))}</span></div>'
             f'<h1>{escape(p["question"])}</h1></div>')
     key = 'view_' + pid
     st.session_state.setdefault(key, st.session_state.project_views.get(pid, VIEWS[0]))
@@ -969,14 +1004,17 @@ def _project(p):
         st.session_state.project_views[pid] = view
     # Just one fragment per run, independent of the visible view.
     render_running(p)
-    if p.get('council'):
+    if p.get('council') and not (p.get('run') or {}).get('joint'):
         from council_ui import service_queue
         service_queue(p)
     with st.container(key='project_body', border=True):
         case = p.get('research_case') or {}
         if case.get('updated_by_user') or case.get('imported_unverified'):
             st.warning('本版含用户提供的资料，尚未经独立来源核验。程序计算仅说明这些输入的结果。')
-        if view == '专家会议':
+        if view == '专家会议' and (p.get('run') or {}).get('joint'):
+            from joint_ui import meeting
+            meeting(p)
+        elif view == '专家会议':
             from council_ui import render
             render(p)
         elif p.get('study_example'):
@@ -1033,7 +1071,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261216.30.6">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261222.39.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

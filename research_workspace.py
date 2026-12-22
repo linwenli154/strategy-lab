@@ -1,4 +1,4 @@
-"""Two user-facing research journeys, backed by existing tools and free-only AI.
+"""Two research journeys with explicit backend policies.
 
 No credentials are stored in projects. Local material analysis is a real model
 request; parsing and numeric summaries alone never count as AI completion.
@@ -7,7 +7,6 @@ from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
 from zoneinfo import ZoneInfo
-from uuid import uuid4
 import json
 import re
 
@@ -53,6 +52,15 @@ def _resume_policy(cfg, limits):
 def _service_config(p):
     from auto_service import get_service_runtime
     local = p['workspace_kind'] == 'local' or bool(p.get('research_case'))
+    active = (p.get('run') or {}).get('joint')
+    if not local and not p.get('study_example'):
+        from joint_runtime import settings
+        joint = settings()
+        if active and (not joint or active['route'] != joint['joint_route']):
+            p['workspace_error'] = '此项目的六席研究服务已关闭或变更，历史资料不会转交其他服务。'
+            return None
+        if joint and (not p.get('run') or active):
+            return joint
     try:
         runtime = get_service_runtime(purpose='local' if local else 'public')
         if runtime.available and runtime.config.get('authorized') is not False:
@@ -75,7 +83,8 @@ def _prepare_evidence(p, run, *, panel=False):
     if run.get('public_free_qa'):
         run['stage'] = '云端分析官方摘录' if run['sources'] else '云端分析问题，未联网检索'
         run['public_qa_pending'] = True
-    if (not (run.get('offline_inference') or run.get('public_free_qa')) or panel
+    if (not (run.get('offline_inference') or run.get('public_free_qa') or
+             run['config'].get('provider') in ('JointLocal','JointCloud')) or panel
             or p.get('research_case') or p['workspace_kind'] != 'ai' or pending(run['study']['scope'])):
         return
     from financial_checks import verified_brief
@@ -117,11 +126,76 @@ def _remember_successful_report(p):
     return saved
 
 
+def _interrupted_review_draft(run):
+    """Project a verified checkpoint for export only. Never complete or mutate a job."""
+    from joint_engine import parse_vote, _selection, digest
+    from joint_revision import _original_ok, _packet_hash
+
+    try:
+        j = run['joint']
+        review = j['review']
+        first = review['first']
+        revised = review['revised']
+        calls = j['calls']
+        local = (j.get('route')=='local' and j.get('publication_version') == 1 and review.get('local_recheck') == 1)
+        if (not (j.get('auto_review') or local) or run.get('data_stale') or j.get('signed')
+                or review['stage'] not in ('collect', 'revise', 'vote')
+                or revised is not (review['stage'] == 'vote')
+                or not _original_ok(run) or run['report'] != j['draft']
+                or calls[18].get('response_hash') != digest(first.get('author_raw', first['draft']))):
+            return None
+        for i, vote in enumerate(first['votes']):
+            call = calls[19+i]
+            if (call['phase'] != '表决' or call['seat'] != vote['seat'] or call['seal'] != first['seal']
+                    or (vote['raw'] and digest(vote['raw']) != call.get('response_hash'))):
+                return None
+        if review['stage'] != 'collect' and review['packet_hash'] != _packet_hash(run):
+            return None
+        if revised:
+            if (j['seal'] != digest(_selection(run)) or j['seal'] == first['seal']
+                    or calls[25]['code'] != 'ok' or calls[25]['phase'] != '修订'
+                    or calls[25]['response_hash'] != digest(j.get('author_raw', j['draft']))
+                    or len(j['votes']) >= 6):
+                return None
+            for i, vote in enumerate(j['votes']):
+                call = calls[26+i]
+                if (vote['seat'] != j['roster'][i]['name'] or vote['seat'] != call['seat']
+                        or vote['seal'] != j['seal'] or call['seal'] != j['seal']
+                        or call['phase'] != '复审' or call['prompt_hash'] != review.get('dispatch', {}).get(
+                            vote['seat'], review['ballot_prompt'])
+                        or parse_vote(vote['raw'], j, review=review) != (vote['choice'], vote['reason'])
+                        or (vote['raw'] and digest(vote['raw']) != call.get('response_hash'))):
+                    return None
+        elif any(j[k] != first[k] for k in ('draft', 'votes', 'seal')):
+            return None
+        shown = dict(run, joint=dict(j, review=dict(review, stage='stopped'), signed=False))
+        if review['stage'] == 'collect':
+            # Incomplete retrieval is not a sealed evidence packet. Only
+            # export the original sources and checks used for the first vote.
+            shown['sources'] = run['sources'][:first['source_count']]
+            shown['joint']['checks'] = first['checks']
+            shown['joint']['review'].update(log=[], new_checks=[])
+        return shown
+    except (AttributeError, ValueError, TypeError, IndexError, KeyError):
+        return None
+
+
 def current_or_retained_report(p):
     """Return report provenance; a failed follow-up never impersonates success."""
     run=p.get('run') or {}
+    if (run.get('status') in ('failed', 'cancelled', 'paused')
+            and (run.get('joint') or {}).get('review') and run.get('report')):
+        draft = _interrupted_review_draft(run)
+        if draft:
+            return dict(run=draft, question=draft['question'], retained=False, interrupted_review=True,
+                        materials=[m['name'] for m in p.get('materials', [])], data_version=p.get('data_version', 0))
+        return None
     if run.get('report') and (run.get('status') in ('completed','complete') or run.get('report_supported') is True):
-        return {'run':run,'question':p.get('submitted_question',p['question']),
+        question = p.get('submitted_question',p['question'])
+        joint = run.get('joint') or {}
+        if joint.get('delivery_version') in (1, 2) or joint.get('publication_version') == 1:
+            question = run.get('question') or question
+        return {'run':run,'question':question,
                 'retained':False,'materials':[m['name'] for m in p.get('materials',[])],
                 'data_version':p.get('data_version',0)}
     previous=_remember_successful_report(p)
@@ -137,14 +211,20 @@ def _panel_limits(p, cfg):
     return True
 
 
-def start_research(p, question=None, *, consent=False, panel=False):
+def start_research(p, question=None, *, consent=False, panel=False, joint_parts=(), reuse_private=False):
     """Explicit start/follow-up only. This prepares a run without sending it."""
+    return _start_configured(p, question or p['question'], None, consent=consent, panel=panel,
+                             joint_parts=joint_parts, reuse_private=reuse_private)
+
+
+def _start_configured(p, text, cfg, *, consent=False, panel=False, joint_parts=(), reuse_private=False):
+    """Only trusted operators can pass a resolved, credential-free service policy."""
     if (p.get('run') or {}).get('status') in ACTIVE:
         p['workspace_error']='当前研究正在进行，请等待完成或先停止。'; return False
     if (p.get('run') or {}).get('status') == 'needs_clarification':
         p['workspace_error'] = '请先确认本轮研究对象。'
         return False
-    text=(question or p['question']).strip()
+    text = text.strip()
     if not text:
         p['workspace_error']='请先输入研究问题。'; return False
     kind=p['workspace_kind']; case=p.get('research_case')
@@ -152,12 +232,24 @@ def start_research(p, question=None, *, consent=False, panel=False):
         p['workspace_error']='请先上传资料，并确认允许 AI 分析所选资料内容。'; return False
     if case and (case.get('updated_by_user') or case.get('imported_unverified')) and not consent:
         p['workspace_error']='请先允许 AI 分析本次更新的资料。'; return False
-    cfg = _service_config(p)
+    if cfg is None:
+        cfg = _service_config(p)
     if cfg is None:
         return False
     if not cfg.get('local_inference') and (p.get('run') or {}).get('offline_inference'):
         p['workspace_error'] = '此项目使用本机模型。服务已切换，为避免向外发送历史资料，请另建项目。'
         return False
+    route = cfg.get('joint_route')
+    if (joint_parts or reuse_private) and (not route or not consent):
+        p['workspace_error'] = '请确认本轮允许六席使用所选资料。'
+        return False
+    if route:
+        from joint_engine import validate_input
+        try:
+            validate_input(text, joint_parts)
+        except ValueError as exc:
+            p['workspace_error'] = str(exc)
+            return False
     if panel:
         if not _panel_limits(p, cfg):
             return False
@@ -168,6 +260,9 @@ def start_research(p, question=None, *, consent=False, panel=False):
     saved=_remember_successful_report(p)
     old=p.get('run')
     study = study_for(p, text)
+    if route:
+        from joint_engine import scoped_study
+        study=scoped_study(p,text,study)
     scope = study['scope']
     if old:
         p.setdefault('run_history', []).append(deepcopy(old))
@@ -188,7 +283,9 @@ def start_research(p, question=None, *, consent=False, panel=False):
     start = len(p['chat']) if changed else (old or {}).get('context_start', 0)
     cfg['conversation']=[dict(m) for m in p['chat'][max(start, len(p['chat'])-12):] if not m.get('sensitive') or consent]
     from engine import create_run
-    previous = old if kind != 'local' and not changed else None
+    if route:
+        cfg['conversation'] = []
+    previous = old if kind != 'local' and not changed and not route else None
     if previous and previous.get('public_free_qa'):
         # Its excerpts apply to one scope and period only. Preserve the prior
         # answer for conversation, but resolve this turn's evidence anew.
@@ -199,7 +296,7 @@ def start_research(p, question=None, *, consent=False, panel=False):
         run['entity_confirmed'] = True
     run['resume_policy'] = _resume_policy(cfg, run['config'])
     run['input_version'] = p['data_version']
-    if saved and not changed: run['prior_report']=deepcopy(saved['run'])
+    if saved and not changed and not route: run['prior_report']=deepcopy(saved['run'])
     run['workspace_kind']=kind
     if run['config'].get('local_inference'):
         run['offline_inference'] = True
@@ -213,6 +310,15 @@ def start_research(p, question=None, *, consent=False, panel=False):
         run['stage']='基于研究档案分析'
     bind_study(p, run, study)
     _prepare_evidence(p, run, panel=panel)
+    if route:
+        p['route']='本机六席联合研究' if route=='local' else '云端六席联合研究'
+        from joint_engine import initialize
+        initialize(run, route, previous=None if changed else old, supplements=joint_parts,
+                   reuse_private=reuse_private)
+        # Freeze the publication policy for this turn before its first call.
+        # Provider settings are not part of a saved project.
+        if type(cfg.get('publication_version')) is int and cfg['publication_version'] == 1:
+            run['joint']['publication_version'] = 1
     p.pop('draft_scope', None)
     p.update(run=run,run_config={k:v for k,v in cfg.items() if k not in ('context','conversation')},
              service_binding=service_binding(cfg),material_consent=bool(consent),
@@ -232,7 +338,7 @@ def start_research(p, question=None, *, consent=False, panel=False):
             if key not in p:
                 original.pop(key, None)
         p = original
-    p['chat'].append({'role':'user','content':text,'sensitive':kind=='local'})
+    p['chat'].append({'role':'user','content':text,'sensitive':kind=='local' or bool(run.get('joint',{}).get('private'))})
     p.pop('workspace_export',None)
     return True
 
@@ -284,7 +390,8 @@ def _reconnect(p):
     if p['workspace_kind'] == 'local' and not p.get('materials'):
         p['workspace_error'] = '未找到原始研究资料，请重新上传。'
         return False
-    private = p['workspace_kind'] == 'local' or case.get('updated_by_user') or case.get('imported_unverified')
+    private = (p['workspace_kind'] == 'local' or case.get('updated_by_user') or
+               case.get('imported_unverified') or run.get('joint',{}).get('private'))
     if private and not p.get('material_consent'):
         p['workspace_error'] = '请先在资料库确认允许 AI 分析当前资料。'
         return False
@@ -312,7 +419,17 @@ def resume_research(p):
     """User-initiated continuation, preserving pending tools and completed work."""
     from engine import resume_run
     run = p.get('run') or {}
-    if run.get('status') != 'paused' or not _reconnect(p):
+    if run.get('status') != 'paused':
+        return False
+    if run.get('joint',{}).get('route') == 'cloud':
+        from joint_runtime import resumable
+        if run.get('async_request_outcome_unknown'):
+            p['workspace_error'] = '上次付费请求结果不明，已阻止重复发送。请核对用量后另开研究。'
+            return False
+        if not resumable(p):
+            p['workspace_error'] = '未能核对原来的云端授权和进度。已保留研究记录，请重新开始。'
+            return False
+    if not _reconnect(p):
         return False
     if not resume_run(run):
         p['workspace_error'] = run['error']
@@ -359,12 +476,19 @@ def confirm_research_entity(p, choice):
         return False
     study = study_for(p, run['question'], selected=selected)
     run['entity_choices'] = [company]
+    extra = [s['excerpt'] for s in run['sources'] if s.get('joint_upload')]
     confirm_entity(run, company)
     run.pop('entity_choices', None)
     run['identity'] = identifier
     p.update(company=company, identity=identifier)
     bind_study(p, run, study)
     _prepare_evidence(p, run, panel=run.get('panel_requested', False))
+    if run.get('joint'):
+        from joint_engine import initialize
+        publication = run['joint'].get('publication_version')
+        initialize(run, run['joint']['route'], supplements=extra)
+        if type(publication) is int and publication == 1:
+            run['joint']['publication_version'] = publication
     if run.get('offline_inference') or p['workspace_kind'] == 'local':
         run['local_call_pending'] = True
     run.pop('job_generation', None)
@@ -676,138 +800,152 @@ def advance_research(p, visitor_id):
     local=p['workspace_kind']=='local'
     if local and not p.get('material_consent'):
         run.update(status='paused',error='资料分析授权已撤销。'); return
+    if run.get('joint',{}).get('private') and not p.get('material_consent'):
+        run.update(status='paused', error='本轮资料授权已撤销。')
+        return
     if case and (case.get('updated_by_user') or case.get('imported_unverified')) and not p.get('material_consent'):
         run.update(status='paused',error='更新资料的分析授权已撤销。'); return
     from auto_service import get_service_runtime, make_research_services
     try:
-        purpose='local' if local or case else 'public'
-        runtime=get_service_runtime(purpose=purpose)
-        if not runtime.available: raise ServiceError('研究服务暂时不可用，已有内容已保留，请稍后重试。')
-        if service_binding(runtime.config)!=p['service_binding']:
-            raise ServiceError('研究服务已更新，请重新点击开始研究以确认当前处理方式。')
-        model,search=make_research_services(runtime,visitor_id,run['id'],purpose)
-        if run.get('panel_requested'):
-            from independent_panel import step
-            from local_model import LocalRuntime, panel_available
-            if not isinstance(runtime, LocalRuntime) or not panel_available() or case:
-                raise ServiceError('三模型服务已更改，未向外发送资料。', code='service_changed')
-            step(p, model)
-        elif local or case or run.get('offline_inference') or run.get('public_free_qa'):
-            cloud_qa = run.get('public_free_qa') is True
-            if cloud_qa and (local or case or not all(runtime.config.get(k) is True and
-                                                       run['config'].get(k) is True
-                                                       for k in ('public_free_v3', 'free_only'))):
-                raise ServiceError('免费问答授权已更改，请重新开始。', code='service_changed')
-            if not run.pop('public_qa_pending' if cloud_qa else 'local_call_pending',False): return
-            from engine import record_model_response
-            messages=_case_messages(p) if case else _local_messages(p) if local else _offline_messages(p)
-            task = None
-            if (cloud_qa or local and p.get('material_consent')) and not case:
-                from auto_service import ServiceRuntime
-                # The public-lookup flag is deliberately absent in a local
-                # run. Bind uploads to the active free runtime, consent and
-                # zero-cost run policy, without granting public search.
-                if (isinstance(runtime, ServiceRuntime) and runtime.config.get('public_free_v3')
-                        and runtime.config.get('free_only') and run['config'].get('free_only')
-                        and (cloud_qa or local and not run['config'].get('search_authorized'))):
-                    import site_inference
-                    task = site_inference.prepare(run, local)
-            check = run.get('table_check') if run.get('offline_inference') or task else None
-            with_sources = any(s.get('official_excerpt') for s in run.get('sources', []))
-            check_scope = cloud_qa or (run.get('offline_inference') and not case and not local and
-                           (with_sources or run.get('study', {}).get('scope', {}).get('kind') not in (None, 'topic')))
-            for attempt in range(2 if case or check or check_scope else 1):
-                if p.get('run') is not run or run.get('status')!='running': return
-                if run['metrics']['model_calls']>=run['config']['max_model_calls']:
-                    raise ServiceError('本次研究的模型请求已达到上限，未发送额外请求。',code='free_request_limit')
-                if case:
-                    from research_tasks import remaining_request_seconds
-                    remaining_request_seconds()  # Shared worker stop/deadline, including between calls.
-                    if (case.get('updated_by_user') or case.get('imported_unverified')) and not p.get('material_consent'):
-                        run.update(status='paused',error='更新资料的分析授权已撤销。'); return
-                    if attempt:
-                        current=get_service_runtime(purpose=purpose)
-                        if not current.available or service_binding(current.config)!=p['service_binding']:
-                            raise ServiceError('研究服务已暂停或更新，未发送引用修正请求。',code='service_changed')
-                        run['case_citation_repair_requested']=True
-                        run['stage']='核对并修正资料引用'
-                run['metrics']['model_calls']+=1
-                if task:
-                    from auto_service import site_chat
-                    if local and not p.get('material_consent'):
-                        run.update(status='paused',error='资料分析授权已撤销。')
-                        return
-                    try:
-                        result = site_chat(runtime, visitor_id, run['id'], purpose, task, retry=bool(attempt))
-                    except ServiceError as exc:
-                        if attempt or not check or exc.code != 'response_truncated':
-                            raise
-                        record_model_response(run, exc.diagnostics)
-                        run['stage'] = '核对表格并重新生成简短建议'
-                        continue
-                else:
-                    result=model.chat(messages)
-                record_model_response(run,result)
-                if p.get('run') is not run or run.get('status')!='running': return
-                answer=str(result.get('content') or '').strip()
-                if not answer: raise ServiceError('AI 未返回有效分析内容，请稍后重试。',code='empty_response')
-                issue = unsupported_claim(run, answer) if check_scope else ''
-                if task and not issue:
-                    issue = site_inference.issue(task, answer)
-                if cloud_qa and not with_sources and re.search(r'https?://|\[S\d+\]', answer, re.I):
-                    issue = '当前没有提供原文，不能给出链接或来源编号。'
-                if issue:
-                    if attempt:
-                        label = '云端' if cloud_qa else '本机'
-                        raise ServiceError(label+'回答超出资料范围，未采用本次解读。', code='scope_check_failed')
-                    run['stage'] = '重新核对回答范围'
-                    # Never feed a rejected assertion back into the evidence
-                    # window. Rephrase the task as a verification question.
-                    original = messages[-1]['content']
-                    if with_sources or cloud_qa:
-                        prompt = '请按原文重答。' if with_sources else '请只给出研究方案和待核实事项。'
-                        messages = [*messages[:-1], {'role':'user','content':issue + prompt + original}]
-                        continue
-                    messages = [messages[0], messages[1], {'role':'user', 'content': (
-                        '研究对象和要求以本轮范围为准。对以下问题，只给需要核对的材料、具体方法及待验证的假设。'
-                        '不得声称企业已经做过任何事。' + issue + '不写任何日期和具体数值。限120字。问题：' + original)}]
-                    continue
-                if check and not _mentions_table_result(check, answer):
-                    if attempt:
-                        raise ServiceError('回答缺少程序核对的项目或数值，未采用本次解读。', code='table_check_failed')
-                    messages = [*messages, {'role':'assistant', 'content':answer},
-                                {'role':'user','content':'请依据以下程序核对结果重答，保留完整项目名称。'+check['text']}]
-                    continue
-                if not case: break
-                checked=_check_case_citations(case,run,answer)
-                if checked['valid']: break
-                # Only a missing/unknown reference permits one correction. A
-                # secret-bearing or otherwise rejected answer is not retried.
-                if attempt or not (checked.get('invalid_refs') or not checked.get('refs')):
-                    raise ServiceError('AI 回答未通过档案引用校验，未作为有效解读保存；原始数据与报告仍可查看。',code='case_citation_invalid')
-                messages=_case_citation_repair_messages(messages,answer,run)
-            run.update(report=answer,status='completed',stage='分析完成',completed_at=now())
+        if run.get('joint'):
+            from joint_runtime import advance
+            advance(p, visitor_id)
         else:
-            from engine import step_run
-            from evidence import SourceReader
-            step_run(run,model,search=search,reader=SourceReader(timeout=run['config']['timeout']),expected_revision=run.get('revision',0))
-            if run.get('entity_resolution') or run.get('company')=='主题研究':
-                p['company']=run['company']; p['identity']=run['identity']
-                if (run.get('study', {}).get('scope', {}).get('kind') == 'topic'
-                        and run.get('entity_resolution') and run['company'] != '主题研究'):
-                    run['study'] = study_for(p, run['question'],
-                                             selected=company_scope(run['company'], confirmed=False))
+            purpose='local' if local or case else 'public'
+            runtime=get_service_runtime(purpose=purpose)
+            if not runtime.available: raise ServiceError('研究服务暂时不可用，已有内容已保留，请稍后重试。')
+            if service_binding(runtime.config)!=p['service_binding']:
+                raise ServiceError('研究服务已更新，请重新点击开始研究以确认当前处理方式。')
+            model,search=make_research_services(runtime,visitor_id,run['id'],purpose)
+            if run.get('panel_requested'):
+                from independent_panel import step
+                from local_model import LocalRuntime, panel_available
+                if not isinstance(runtime, LocalRuntime) or not panel_available() or case:
+                    raise ServiceError('三模型服务已更改，未向外发送资料。', code='service_changed')
+                step(p, model)
+            elif local or case or run.get('offline_inference') or run.get('public_free_qa'):
+                cloud_qa = run.get('public_free_qa') is True
+                if cloud_qa and (local or case or not all(runtime.config.get(k) is True and
+                                                           run['config'].get(k) is True
+                                                           for k in ('public_free_v3', 'free_only'))):
+                    raise ServiceError('免费问答授权已更改，请重新开始。', code='service_changed')
+                if not run.pop('public_qa_pending' if cloud_qa else 'local_call_pending',False): return
+                from engine import record_model_response
+                messages=_case_messages(p) if case else _local_messages(p) if local else _offline_messages(p)
+                task = None
+                if (cloud_qa or local and p.get('material_consent')) and not case:
+                    from auto_service import ServiceRuntime
+                    # The public-lookup flag is deliberately absent in a local
+                    # run. Bind uploads to the active free runtime, consent and
+                    # zero-cost run policy, without granting public search.
+                    if (isinstance(runtime, ServiceRuntime) and runtime.config.get('public_free_v3')
+                            and runtime.config.get('free_only') and run['config'].get('free_only')
+                            and (cloud_qa or local and not run['config'].get('search_authorized'))):
+                        import site_inference
+                        task = site_inference.prepare(run, local)
+                check = run.get('table_check') if run.get('offline_inference') or task else None
+                with_sources = any(s.get('official_excerpt') for s in run.get('sources', []))
+                check_scope = cloud_qa or (run.get('offline_inference') and not case and not local and
+                               (with_sources or run.get('study', {}).get('scope', {}).get('kind') not in (None, 'topic')))
+                for attempt in range(2 if case or check or check_scope else 1):
+                    if p.get('run') is not run or run.get('status')!='running': return
+                    if run['metrics']['model_calls']>=run['config']['max_model_calls']:
+                        raise ServiceError('本次研究的模型请求已达到上限，未发送额外请求。',code='free_request_limit')
+                    if case:
+                        from research_tasks import remaining_request_seconds
+                        remaining_request_seconds()  # Shared worker stop/deadline, including between calls.
+                        if (case.get('updated_by_user') or case.get('imported_unverified')) and not p.get('material_consent'):
+                            run.update(status='paused',error='更新资料的分析授权已撤销。'); return
+                        if attempt:
+                            current=get_service_runtime(purpose=purpose)
+                            if not current.available or service_binding(current.config)!=p['service_binding']:
+                                raise ServiceError('研究服务已暂停或更新，未发送引用修正请求。',code='service_changed')
+                            run['case_citation_repair_requested']=True
+                            run['stage']='核对并修正资料引用'
+                    run['metrics']['model_calls']+=1
+                    if task:
+                        from auto_service import site_chat
+                        if local and not p.get('material_consent'):
+                            run.update(status='paused',error='资料分析授权已撤销。')
+                            return
+                        try:
+                            result = site_chat(runtime, visitor_id, run['id'], purpose, task, retry=bool(attempt))
+                        except ServiceError as exc:
+                            if attempt or not check or exc.code != 'response_truncated':
+                                raise
+                            record_model_response(run, exc.diagnostics)
+                            run['stage'] = '核对表格并重新生成简短建议'
+                            continue
+                    else:
+                        result=model.chat(messages)
+                    record_model_response(run,result)
+                    if p.get('run') is not run or run.get('status')!='running': return
+                    answer=str(result.get('content') or '').strip()
+                    if not answer: raise ServiceError('AI 未返回有效分析内容，请稍后重试。',code='empty_response')
+                    issue = unsupported_claim(run, answer) if check_scope else ''
+                    if task and not issue:
+                        issue = site_inference.issue(task, answer)
+                    if cloud_qa and not with_sources and re.search(r'https?://|\[S\d+\]', answer, re.I):
+                        issue = '当前没有提供原文，不能给出链接或来源编号。'
+                    if issue:
+                        if attempt:
+                            label = '云端' if cloud_qa else '本机'
+                            raise ServiceError(label+'回答超出资料范围，未采用本次解读。', code='scope_check_failed')
+                        run['stage'] = '重新核对回答范围'
+                        # Never feed a rejected assertion back into the evidence
+                        # window. Rephrase the task as a verification question.
+                        original = messages[-1]['content']
+                        if with_sources or cloud_qa:
+                            prompt = '请按原文重答。' if with_sources else '请只给出研究方案和待核实事项。'
+                            messages = [*messages[:-1], {'role':'user','content':issue + prompt + original}]
+                            continue
+                        messages = [messages[0], messages[1], {'role':'user', 'content': (
+                            '研究对象和要求以本轮范围为准。对以下问题，只给需要核对的材料、具体方法及待验证的假设。'
+                            '不得声称企业已经做过任何事。' + issue + '不写任何日期和具体数值。限120字。问题：' + original)}]
+                        continue
+                    if check and not _mentions_table_result(check, answer):
+                        if attempt:
+                            raise ServiceError('回答缺少程序核对的项目或数值，未采用本次解读。', code='table_check_failed')
+                        messages = [*messages, {'role':'assistant', 'content':answer},
+                                    {'role':'user','content':'请依据以下程序核对结果重答，保留完整项目名称。'+check['text']}]
+                        continue
+                    if not case: break
+                    checked=_check_case_citations(case,run,answer)
+                    if checked['valid']: break
+                    # Only a missing/unknown reference permits one correction. A
+                    # secret-bearing or otherwise rejected answer is not retried.
+                    if attempt or not (checked.get('invalid_refs') or not checked.get('refs')):
+                        raise ServiceError('AI 回答未通过档案引用校验，未作为有效解读保存；原始数据与报告仍可查看。',code='case_citation_invalid')
+                    messages=_case_citation_repair_messages(messages,answer,run)
+                run.update(report=answer,status='completed',stage='分析完成',completed_at=now())
+            else:
+                from engine import step_run
+                from evidence import SourceReader
+                step_run(run,model,search=search,reader=SourceReader(timeout=run['config']['timeout']),expected_revision=run.get('revision',0))
+                if run.get('entity_resolution') or run.get('company')=='主题研究':
+                    p['company']=run['company']; p['identity']=run['identity']
+                    if (run.get('study', {}).get('scope', {}).get('kind') == 'topic'
+                            and run.get('entity_resolution') and run['company'] != '主题研究'):
+                        run['study'] = study_for(p, run['question'],
+                                                 selected=company_scope(run['company'], confirmed=False))
         if (run.get('status') in ('completed','complete') or run.get('report_supported') is True) and run.get('report') and not run.get('workspace_recorded'):
             run['workspace_recorded']=True
-            answer_record = {'role':'assistant','content':str(run['report']),'sensitive':local}
+            answer_record = {'role':'assistant','content':str(run['report']),'sensitive':local or bool(run.get('joint',{}).get('private'))}
             if brief := run.get('verified_brief'):
                 answer_record['content'] = ('独立复算\n' + brief['summary'] + '\n' + brief['detail']
                                             + '\nAI 核查建议\n' + run['report'])
+            if run.get('joint'):
+                from joint_ui import delivery, delivery_label, status as joint_status
+                if result := delivery(run):
+                    from reporting import public_text
+                    answer_record['content'] = delivery_label(run, result)+'\n'+public_text(result['summary'])
+                else:
+                    answer_record['content']=joint_status(run)+'\n'+answer_record['content']
             if case:
                 answer_record['case_version'] = run['case_version']
             p['chat'].append(answer_record)
             p['data_version']+=1
-            if not local and not case and not run.get('offline_inference') and not run.get('public_free_qa'):
+            if not local and not case and not run.get('joint') and not run.get('offline_inference') and not run.get('public_free_qa'):
                 from ui import ingest_verified
                 ingest_verified(p)
                 if run.get('facts'):
@@ -857,9 +995,31 @@ def workspace_report(p):
     title='本地资料研究报告' if p['workspace_kind']=='local' else 'AI 研究报告'
     sections=[{'title':'研究问题','text':redact(selected['question'])},
               {'title':'研究结果','text':text}]
+    delivery = None
+    manuscript = None
     if verified := run.get('verified_brief'):
         sections[-1]['title'] = 'AI 核查建议'
         sections.insert(1, {'title':'独立复算', 'text':redact(verified['summary']+'\n'+verified['detail'])})
+    if run.get('joint'):
+        from joint_ui import appendix as joint_appendix, delivery as joint_delivery, delivery_label, status as joint_status
+        from joint_engine import signed
+        delivery = joint_delivery(run)
+        if delivery:
+            from reporting import public_text
+            title = public_text(delivery['title'])
+            if run['joint'].get('publication_version') != 1:
+                manuscript = dict(title='附录 · 主笔审议稿', text=joint_status(run)+'\n\n'+text)
+            sections.pop()
+        else:
+            title='联合研究报告 · '+joint_status(run)
+            sections[-1]['title']='共同审议稿' if signed(run) else '模型草稿 · 未签发，请勿作为确定结论'
+            if not signed(run):
+                from joint_quality import overview
+                sections.insert(1,dict(title='证据核对摘要',text=redact(overview(run))))
+        if not delivery and run['joint'].get('professional_version') == 1:
+            from joint_professional import sections as professional_sections
+            sections[1:1] = professional_sections(run)
+        sections.extend(joint_appendix(run))
     if run.get('panel'):
         from independent_panel import appendix, reading_notes, verified_report
         if not verified_report(run) or redact(selected['question']).strip() != run['panel']['question']:
@@ -901,7 +1061,13 @@ def workspace_report(p):
         sections.insert(0,{'title':'资料范围与生成方式','text':
             '本解读由真实模型基于已归档研究资料生成，本次未重新联网检索。档案版本：'+str(run.get('case_version','未知'))+
             '。引用编号经过存在性校验，推断仍须结合原文核对；更新或导入的资料不代表已独立核验。'})
-    if run.get('status') not in ('completed','complete'):
+    if selected.get('interrupted_review'):
+        label = '修订稿' if run['joint']['review']['revised'] else '首稿'
+        sections.insert(0, dict(title='报告完成情况', text=f'复审中断，{label}尚未签发。'
+                               '仅供核查已取得的资料和表决记录，未返回的票不计为同意。'))
+    elif not delivery and run.get('joint') and run.get('status')!='completed':
+        sections.insert(0,dict(title='报告完成情况',text='本版尚未签发，请先复核逐席意见、证据与待核事项。'))
+    elif not delivery and run.get('status') not in ('completed','complete'):
         sections.insert(0,{'title':'报告完成情况','text':'本文件为有来源支持的部分结果，尚未完成全部研究；请结合报告中的待核实问题使用。'})
     if selected['retained']:
         sections.insert(0,{'title':'报告说明','text':'本文件保留此前成功生成的报告；当前追问尚未生成新报告，不能将此前结果视为对当前追问的回答。'})
@@ -918,6 +1084,8 @@ def workspace_report(p):
         if url:
             title_ref = redact(row.get('title','原始资料'))
             sources.append({'id':row['id'],'title':title_ref,'url':url})
+            if run.get('joint'):
+                sources[-1].update(location=row.get('location',''),excerpt=row.get('excerpt',''))
             references.append(f"[{row['id']}] {title_ref}\n{url}")
     if run.get('evidence_audit'):
         from audit_trail import appendix
@@ -937,10 +1105,33 @@ def workspace_report(p):
         if unknown:
             requests+=f"。另有 {unknown} 轮质询回执未确认。"
     sections.append({'title':'研究记录','text':f"实际响应模型：{actual}\n{requests}\n状态：{run.get('status','未完成')}\n分析推断需结合原始资料核对。"})
-    markdown='# '+title+'\n\n'+'\n\n'.join('## '+s['title']+'\n\n'+s['text'] for s in sections)
+    header='# '+title+'\n\n'
+    extra = {}
     summary = redact(verified['summary']) if verified else text
+    if delivery:
+        # Keep the original draft and its seal untouched. Appendices retain their
+        # original order, while the current question is already in the header.
+        summary = public_text(delivery['summary'])
+        label = delivery_label(run, delivery)
+        if selected['retained']:
+            label = '此前版本 · ' + label
+        body = [dict(title=public_text(x['title']), text=public_text(x['text'])) for x in delivery['sections']]
+        # The first submitted chapter is also the conversation summary.
+        # Display that chapter once, in its original place in the report.
+        summary_in_body = bool(run['joint'].get('publication_version') == 1 and body and body[0]['text'] == summary)
+        header += label+'\n\n'+public_text(selected['question'])+'\n\n'
+        if summary and not summary_in_body:
+            header += summary+'\n\n'
+        sections = body + ([manuscript] if manuscript else []) + [x for x in sections if x['title'] != '研究问题']
+        extra = dict(delivery_label=label, delivery_count=len(body))
+        if summary_in_body:
+            extra['summary_in_body'] = True
+    elif run.get('joint'):
+        from joint_quality import overview
+        summary=redact(overview(run))
+    markdown=header+'\n\n'.join('## '+s['title']+'\n\n'+s['text'] for s in sections)
     return dict(title=title,summary=summary,markdown=markdown,sections=sections,tables=[],sources=sources,
                 metadata={'project_id':p['id'],'run_id':run.get('id',''),'data_version':selected['data_version'],
                           'generated_at':datetime.now(ZoneInfo('Asia/Shanghai')).isoformat(),'mode':'live',
-                          'retained':selected['retained'],'stale':bool(run.get('data_stale'))},
+                          'retained':selected['retained'],'stale':bool(run.get('data_stale')),**extra},
                 scenario=None,chart_png=None)

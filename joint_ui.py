@@ -1,0 +1,724 @@
+"""Shared projections for the meeting, live research and downloadable report."""
+
+import re
+from collections import Counter
+
+from joint_engine import ROLES, parse_vote, _selection, digest, signed
+from reporting import redact
+
+
+_RULING_TITLE = "独立证据裁决与反馈"
+_VOTE_TITLE = "分项表决一览"
+_RECHECK_TITLE = "首轮意见与本机复审"
+WORKPAPER = "附录 · 主笔工作底稿"
+
+
+def _vote_table(decisions):
+    lines = [
+        "每个命题分开计票。缺票、格式无效或引用不符的意见列为待核。",
+        "",
+        "| 命题 | 支持 | 反对 | 保留 | 待核 | 结果 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for item in decisions:
+        votes = Counter(p["choice"] for p in item["positions"] if p["valid"])
+        counts = [votes[v] for v in ("支持", "反对", "保留")]
+        pending = 6 - sum(counts)
+        outcome = "一致" + item["consensus"] if item["consensus"] else "未决"
+        cells = [item["id"], *map(str, counts), str(pending), outcome]
+        lines.append("| " + " | ".join(cells) + " |")
+    return dict(title=_VOTE_TITLE, text="\n".join(lines))
+
+
+def status(run, report=None):
+    j = run["joint"]
+    review = j.get("review")
+    manuscript = ("修订稿 · " if review.get("revised") else "首稿 · ") if review else ""
+    if j.get("publication_version") == 1:
+        report = report or delivery(run)
+        label = "尚未签发"
+        if report:
+            valid, yes = report["valid_count"], report["yes_count"]
+            if valid == yes == 6 and report["approved"] and signed(run):
+                label = "六席已会签 · 6/6 同意"
+            elif valid == 6 and yes < 6:
+                label = f"六席审议完成 · {yes}/6 同意 · 存在分歧，尚未签发"
+            elif valid == 6:
+                label = "六席审议完成 · 签发条件待复核，尚未签发"
+            else:
+                label = f"有效票 {valid}/6 · 审议未齐，尚未签发"
+    else:
+        label = "六席已会签" if signed(run) else "尚未签发"
+    return f"第 {j['version']} 版 · {manuscript}{label}"
+
+
+def delivery(run):
+    """Project finished work only. An interrupted ballot is an audit record."""
+    if (
+        run.get("status") not in ("completed", "complete", "partial")
+        or not run.get("report")
+        or not run.get("joint")
+        or run.get("data_stale")
+    ):
+        return None
+    if "publication_version" in run["joint"]:
+        from joint_publication import delivery as publication
+
+        return publication(run)
+    from joint_delivery import build
+
+    report = build(run)
+    if not report or not report.get("decisions"):
+        return report
+    # Keep derived layout out of the sealed inputs and the shared decision objects.
+    sections = list(report["sections"])
+    from joint_continuation import reading_notes
+
+    if notes := reading_notes(run, report):
+        sections.insert(0, dict(title="阅读提示与口径核对", text="\n\n".join(notes)))
+    # Include a correction on re-export of a historical report without
+    # changing the underlying ballot, its seal, or its original vote count.
+    from joint_ballot_quality import amount_warnings
+
+    alerts = []
+    for decision in report["decisions"]:
+        for pos in decision["positions"]:
+            for note in amount_warnings(run["joint"], pos["seat"], pos.get("reason", ""), pos.get("refs", [])):
+                alerts.append(decision["id"] + "　" + note)
+    if alerts:
+        sections.insert(0, dict(title="金额复核提示", text="\n\n".join([
+            "下文保留各席原话。以下更正来自对照原文的复算，未改动原票。", *dict.fromkeys(alerts),
+        ])))
+    before = next((i for i, s in enumerate(sections) if s["title"] == "六席共同结论"), len(sections))
+    sections.insert(before, _vote_table(report["decisions"]))
+    from joint_ratios import sensitivities
+
+    if report.get("comparisons") and (examples := sensitivities(run)):
+        lines = ["以原表收入为基准，每次只改变一项比率。下列结果是单因素测算，不能相加，不代表预测或会签意见。"]
+        for x in examples:
+            lines.append(x["text"] + " [" + x["ids"][0] + "]\n" + x["method"])
+        idx = next((i for i, sec in enumerate(sections) if sec["title"] == "下一步核查"), len(sections))
+        sections.insert(idx, dict(title="经营与投资压力测试", text="\n\n".join(lines)))
+    return dict(report, sections=sections)
+
+
+def delivery_label(run, report):
+    if run["joint"].get("publication_version") == 1:
+        return status(run, report)
+    return redact(report["status"]) + "　｜　整稿审议 · " + status(run)
+
+
+def followup_context(previous):
+    """Short reader-facing context only, never the raw manuscript or the audit appendix."""
+    from joint_engine import clean
+    from reporting import public_text
+
+    report = delivery(previous)
+    if not report:
+        return ""
+
+    def excerpt(text, size):
+        value = clean(public_text(text), size + 1)
+        return value if len(value) <= size else value[:size - 1] + "…"
+
+    parts = [
+        "前问 " + excerpt(previous["question"], 100),
+        delivery_label(previous, report),
+        "上轮摘要 " + excerpt(report["summary"], 145),
+    ]
+    sections = [s for s in report["sections"] if s["title"] != _VOTE_TITLE]
+    if previous["joint"].get("publication_version") == 1:
+        from joint_quality import SOURCE_REF
+
+        j = previous["joint"]
+        # The old assumptions and objections can inform the new question, but
+        # the same source number may identify a different document this time.
+        for seat in j["roster"]:
+            name = seat["name"]
+            choice, reason = _ballot(j, name)
+            if choice in ("保留", "退回"):
+                parts.append(f"上轮{name}{choice} " + excerpt(reason, 55))
+        for item in j.get("publication", {}).get("sections", [])[:3]:
+            if item["text"] != report["summary"]:
+                parts.append(excerpt(item["title"] + " " + item["text"], 100))
+        return SOURCE_REF.sub(r"〔上轮来源\1〕", "　".join(parts))
+    if decisions := report.get("decisions"):
+        # Carry the direction of each vote, including consensus against a
+        # proposition. Missing seats must never become votes for or against.
+        if verified := report.get("verified"):
+            for item in verified[:3]:
+                parts.append(excerpt(item["text"], 50))
+        else:
+            for item in sections[:2]:
+                parts.append(excerpt(item["text"], 75))
+        for decision in decisions[:4]:
+            if decision["consensus"]:
+                label = "六席" + decision["consensus"]
+            else:
+                counts = Counter(vote["choice"] for vote in decision["positions"] if vote["valid"])
+                tally = "、".join(k + str(v) for k, v in counts.items())
+                label = "未决" + ("（" + tally + "）" if tally else "")
+            parts.append(decision["id"] + " " + label + " " + excerpt(decision["text"], 52))
+    else:
+        # A long first table must not displace later evidence boundaries.
+        size = max(1, 400 // max(len(sections), 1))
+        for item in sections:
+            parts.append(excerpt(item["title"] + " " + item["text"], size))
+    return "　".join(parts)
+
+
+def _receipt_matches(j, seat, phase, raw, seal=None):
+    """A request alone does not prove the named reviewer got the evidence and replied."""
+    from joint_provider import matches_model
+
+    records = [c for c in j["calls"] if c.get("phase") == phase and c.get("seat") == seat]
+    if len(records) != 1:
+        return False
+    call = records[0]
+    if (
+        call.get("code") != "ok"
+        or call.get("response_hash") != digest(raw)
+        or call.get("seal") != seal
+        or not matches_model(seat, call.get("actual"))
+        or not matches_model(seat, call.get("requested"))
+        or not call.get("response_id_hash")
+        or sum(c.get("response_id_hash") == call["response_id_hash"] for c in j["calls"]) != 1
+    ):
+        return False
+    if phase == "复审":
+        review = j["review"]
+        prompt = review.get("dispatch", {}).get(seat, review.get("ballot_prompt"))
+        return bool(prompt) and call.get("prompt_hash") == prompt
+    return True
+
+
+def _ballot(manuscript, seat, *, panel=None):
+    """The view, vote count and download all use the same manuscript-bound vote."""
+    votes = [v for v in manuscript["votes"] if v["seat"] == seat]
+    if not votes:
+        return "待表决", ""
+    if len(votes) != 1 or not manuscript["seal"] or votes[0].get("seal") != manuscript["seal"]:
+        return "无效", "投票重复或与本稿不符。"
+    raw = votes[0]["raw"]
+    j = panel or manuscript
+    choice, reason = parse_vote(raw, j, review=manuscript.get("review"))
+    review = j.get("review", {})
+    if raw and review.get("rulings"):
+        phase = "复审" if manuscript is j and review["revised"] else "表决"
+        if not _receipt_matches(j, seat, phase, raw, manuscript["seal"]):
+            return "无效", "无法核对该席位的稿件、请求或回执。"
+    if choice == "无效":
+        reason = "表决与理由不一致或格式不符，未计为同意。原回复　" + raw
+    return choice, reason or raw or "未收到完整投票"
+
+
+def _tally(j, manuscript, *, valid=False):
+    accepted = ("同意", "保留", "退回") if valid else ("同意",)
+    return sum(_ballot(manuscript, seat["name"], panel=j)[0] in accepted for seat in j["roster"])
+
+
+def _check_text(x):
+    return f"[{x['id']}] {x['label']}　{x['detail']}"
+
+
+def _comparisons(j):
+    review = j["review"]
+    for i, seat in enumerate(j["roster"]):
+        before, prior = _ballot(review["first"], seat["name"], panel=j)
+        choice, reason = _ballot(j, seat["name"])
+        if choice == "待表决" and review["stage"] in ("stopped", "done"):
+            choice = "缺票"
+        yield (
+            seat["name"] + " · " + ROLES[i][0],
+            f"首稿　{before}　{prior}",
+            f"修订稿　{choice}　{reason}",
+        )
+
+
+def _feedback(j, item, reread=None):
+    review, seat = j["review"], item["seat"]
+    origin = item.get("origin", "校验" if seat == "证据检查" else "首审")
+    if origin == "校验" or seat == "证据检查":
+        return "系统核验事项，无单独提问席位。"
+    if origin == "质询":
+        rows = [rec for rec in j["challenges"] if rec["seat"] == seat]
+        if len(rows) != 1 or not _receipt_matches(j, seat, "讨论", rows[0]["text"]):
+            return "原始质询回执无法核对。"
+        label = seat + " 提出质询"
+    else:
+        first, _ = _ballot(review["first"], seat, panel=j)
+        if first not in ("保留", "退回"):
+            return "未找到该席位有效的首审异议票。"
+        label = seat + " 首审" + first
+    if not review["revised"]:
+        return label + "，尚无修订稿回票。"
+    choice, reason = _ballot(j, seat)
+    if choice in ("缺票", "待表决"):
+        return label + "，尚无复审回票。"
+    if (reread and seat in reread):
+        rec = reread[seat]
+        detail = rec["reason"]
+        issue_id = item.get("id")
+        cited = re.findall(r"(?<![A-Za-z0-9])D[1-9]\d*(?![A-Za-z0-9])", detail)
+        marker = ("逐字列出该编号，具体意见见复审回票原文。" if issue_id in cited
+                  else "未逐字列出该编号，是否解决仍待确认。")
+        return label + "，整稿原计票为" + rec["original"] + "，回票原文复读为" + rec["choice"] + "。" + marker
+    if choice == "无效":
+        return label + "，复审无有效票。" + reason
+    verdict = label + "，复审回票为" + choice + "。" + reason
+    if issue_id := item.get("id"):
+        cited = re.findall(r"(?<![A-Za-z0-9])D[1-9]\d*(?![A-Za-z0-9])", reason)
+        if issue_id in cited:
+            return verdict + f"\n票面提及 {issue_id}，请按原话判断此项态度。"
+        return verdict + f"\n票面未点明 {issue_id}，无法据整稿回票推断此项态度。"
+    return verdict
+
+
+def _ruling_text(run):
+    """This projection never promotes a whole-draft ballot into a resolved objection."""
+    from joint_revision import _dispatch, _original_ok, _packet_hash
+    from providers import ServiceError
+
+    j = run["joint"]
+    review = j["review"]
+    if not _original_ok(run) or review.get("packet_hash") != _packet_hash(run):
+        return "首稿或核验材料与留档不一致，无法确认裁决及反馈。"
+    if review["revised"]:
+        if j["seal"] == review["first"]["seal"] or j["seal"] != digest(_selection(run)):
+            return "修订稿与核验材料不匹配，无法确认反馈。"
+        try:
+            if review.get("dispatch") != _dispatch(run):
+                return "无法核对本版材料与各席复审请求，反馈状态待核实。"
+        except (KeyError, ValueError, TypeError, ServiceError):
+            return "复审材料不完整，反馈状态待核实。"
+        count = _tally(j, j, valid=True)
+        lead = (
+            "六席复审使用同一份修订稿、核验结果与修订要求。"
+            f"已核对有效回票 {count}/6。回票只代表对整份稿件的意见，个别争议仍可能存在。"
+        )
+    elif review["stage"] == "stopped":
+        lead = "本轮已停止，未向六席发送修订稿。"
+    else:
+        lead = "核验材料已整理，尚未进入修订稿表决。"
+    from joint_delivery import readback
+    reread = {row["seat"]:row for row in readback(run)} if j.get("delivery_version") == 1 and review["revised"] else {}
+    if reread:
+        lead += " 原计票未识别部分回复格式。以下另列同批回执的原文复读结果，仅按逐字列出的争议编号标注，不将提及视作解决。"
+    blocks = [lead]
+    for n, item in enumerate(review["rulings"], 1):
+        ids = " ".join(f"[{sid}]" for sid in item["ids"]) or "暂无对应原文"
+        lines = [
+            f"{item.get('id', n)}　{item['category']}　·　{item['verdict']}",
+            f"待核问题　{item['concern']}",
+            f"核验依据　{ids}　{item['method']}",
+            f"核验结果　{item['finding']}",
+            f"修订要求　{item['action']}",
+            "反馈记录　" + _feedback(j, item, reread),
+        ]
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _review_sections(run):
+    j = run["joint"]
+    review = j["review"]
+    first = review["first"]
+    local = review.get("local_recheck") == 1
+    summary = [f"首稿 {_tally(j, first)}/6 同意。每份稿件独立表决，首稿票数不会转入修订稿。"]
+    if local:
+        summary.append("本轮沿用首稿资料，依据首轮意见修订，未另行检索。")
+    if review["stage"] == "stopped":
+        summary.append("本次自动修订已停止，请核对未完成事项。")
+    elif not review["revised"]:
+        summary.append("修订稿尚未生成。")
+    elif review["stage"] != "done":
+        summary.append("修订稿尚未完成表决。")
+    summary.extend("首稿待核　" + gap for gap in first["gaps"])
+    for i, task in enumerate(review["tasks"]):
+        title = f"{i + 1}. {task['topic']}"
+        if i >= len(review["log"]):
+            summary.append(title + "　未完成")
+            continue
+        row = review["log"][i]
+        if row.get("error"):
+            result = "未完成补查"
+        elif not row["ids"]:
+            result = "未取得可核对的原文"
+        elif row["new_ids"]:
+            result = "新增摘录 " + "、".join(row["new_ids"])
+        else:
+            result = "复核已有摘录 " + "、".join(row["ids"]) + "，未增加新摘录"
+        summary.append(title + "　" + result)
+    if review["new_checks"]:
+        summary.append("新增复算依据")
+        summary.extend(_check_text(x) for x in review["new_checks"])
+    elif not local and review["stage"] != "collect":
+        summary.append("本次补查未新增可复算指标。")
+    sections = [dict(title=_RECHECK_TITLE if local else "异议与补查结果", text="\n".join(summary))]
+    if review.get("rulings"):
+        sections.append(dict(title=_RULING_TITLE, text=_ruling_text(run)))
+    if review["revised"]:
+        original = ["首稿仅供对照，未经签发。", "首稿审议指纹 " + first["seal"], first["draft"]]
+        # Checks still present are printed below with the current source references.
+        old = [x for x in first["checks"] if x not in j["checks"]]
+        if old:
+            original.extend(["仅首稿使用的核对记录", *map(_check_text, old)])
+        sections.append(dict(title="首稿留档", text="\n\n".join(original)))
+    return sections
+
+
+def appendix(run):
+    j = run["joint"]
+    review = j.get("review")
+    revised = bool(review and review["revised"])
+    publication = j.get("publication_version") == 1
+    report = delivery(run) if publication else None
+    count = report["yes_count"] if report else _tally(j, j)
+    route = "六个本机模型" if j["route"] == "local" else "六家云端模型"
+    rows = [
+        status(run, report),
+        (f"{route} · 有效票 {report['valid_count']}/6 · {len(j['calls'])} 次模型请求"
+         if report else f"{route} · {count}/6 同意 · {len(j['calls'])} 次模型请求"),
+        "审议指纹 " + j["seal"],
+        ("会签范围仅限送审正文。专业测算、逐席意见与主笔工作底稿单独列出。"
+         if publication else "会签仅表示六席对同一版正文的意见。事实仍须核对原文。"),
+    ]
+    if j["parent"]:
+        rows.append(
+            "承接上轮 "
+            + j["parent"]
+            + ("，已提供上轮回答摘要。" if j["context"] else "，未转发上轮回答。")
+        )
+    if j["private"]:
+        rows.append("含本轮授权资料及其推断，请谨慎转发。")
+    from joint_quality import boundaries
+
+    rows.extend(run.get("gaps", []))
+    rows.extend(n for _, n in boundaries(run) if n not in rows)
+    sections = [dict(title="联合会签与版本", text="\n".join(rows))]
+    if j.get("decision_version") == 1:
+        from joint_review import records
+        if records_view := records(run):
+            sections.append(dict(title="审议质量复核", text="\n\n".join(records_view)))
+    if review:
+        sections.extend(_review_sections(run))
+    if j.get("checks"):
+        sections.append(
+            dict(
+                title="原文数字核对",
+                text="\n".join(map(_check_text, j["checks"])),
+            )
+        )
+    votes = ["\n".join(lines) for lines in _comparisons(j)] if revised else []
+    discussion = []
+    for i, seat in enumerate(j["roster"]):
+        label = seat["name"] + " · " + ROLES[i][0]
+        text = [label + "　" + seat["model"]]
+        if i < len(j["search_log"]):
+            log = j["search_log"][i]
+            text.append("检索　" + log["query"] + "　" + ("、".join(log["ids"]) or "未取到资料"))
+        for field in ("findings", "challenges"):
+            if i < len(j[field]):
+                item = j[field][i]
+                text.append(
+                    ("独立意见" if field == "findings" else "回应 " + item["target"])
+                    + "　"
+                    + (item["text"] or "没有完整答复")
+                    + ("（" + item["issue"] + "）" if item["issue"] else "")
+                )
+        discussion.append("\n".join(text))
+        if not revised:
+            choice, reason = _ballot(j, seat["name"])
+            if choice != "待表决":
+                votes.append(label + "　" + choice + "　" + reason)
+    sections.extend(
+        [
+            dict(title="逐席表决", text="\n\n".join(votes) or "尚无投票"),
+            dict(title="取证与交叉讨论", text="\n\n".join(discussion)),
+        ]
+    )
+    if publication and j.get("author_raw") and j["author_raw"] not in j["draft"]:
+        raw = j["author_raw"]
+        author = next((c for c in reversed(j["calls"]) if c["phase"] in ("修订", "主笔")), {})
+        if author.get("code") == "ok" and author.get("response_hash") == digest(raw):
+            sections.append(dict(
+                title=WORKPAPER,
+                text="以下是主笔提交的中间意见，仅供核对。会签范围以送审正文为准。\n\n" + raw,
+            ))
+    if j.get("delivery_version") == 1 and j["votes"]:
+        from joint_delivery import readback
+
+        normalized = readback(run)
+        if any(x["original"] != x["choice"] for x in normalized):
+            sections.append(dict(
+                title="整稿回票格式复核",
+                text="以下按回票原文复读，仅解释格式差异，保留原计票和签发状态。\n\n" +
+                "\n\n".join(x["seat"]+"　原计票 "+x["original"]+"　原文复读 "+x["choice"]+"　"+x["reason"] for x in normalized),
+            ))
+    if j.get("delivery_version") in (1, 2) and j["votes"]:
+        phase = "复审" if revised else "表决"
+        ballots = []
+        for seat in j["roster"]:
+            name = seat["name"]
+            raw = [v["raw"] for v in j["votes"] if v["seat"] == name and v.get("seal") == j["seal"]]
+            if len(raw) == 1 and raw[0] and _receipt_matches(j, name, phase, raw[0], j["seal"]):
+                ballots.append(name + "\n" + raw[0])
+            else:
+                ballots.append(name + "　无可核对的回票")
+        sections.append(dict(title=phase+"回票原文", text="\n\n".join(ballots)))
+    excerpts = []
+    for s in run.get("sources", []):
+        source = (
+            "用户选段"
+            if s.get("joint_upload")
+            else ("公开原文" if s.get("original_read") else "仅供背景")
+        )
+        if s.get("joint_archive"):
+            source = "前版留存原文 · 原读取时间 " + s["retrieved_at"]
+        excerpts.append(
+            "["
+            + s["id"]
+            + "] "
+            + source
+            + " · "
+            + s["title"]
+            + "　"
+            + s.get("location", "")
+            + "\n"
+            + s.get("excerpt", "")
+        )
+    sections.append(dict(title="本轮证据摘录", text="\n\n".join(excerpts)))
+    return [
+        dict(title=x["title"], text=redact(x["text"]), **({"literal": True} if x["title"] == WORKPAPER else {}))
+        for x in sections
+    ]
+
+
+def progress(run):
+    import streamlit as st
+
+    j = run["joint"]
+    n = len(j["calls"]) + len(j["search_log"])
+    total = 31
+    review = j.get("review")
+    if review:
+        n += len(review["log"])
+        total += len(review["tasks"]) + 7
+    st.progress(min(1, n / total), text=f"第 {j['version']} 版　{run['stage']}　·　{n}/{total}")
+    opinions = sum(bool(x["text"]) for x in j["findings"])
+    reviews = sum(bool(x["text"]) for x in j["challenges"])
+    ballots = _tally(j, j, valid=True)
+    if review:
+        first = _tally(j, review["first"], valid=True)
+        received = ballots if review["revised"] else 0
+        rulings = f"独立核验 {len(review['rulings'])} 项　" if review.get("rulings") else ""
+        if review.get("local_recheck") == 1:
+            updates = "本机复审沿用首稿资料"
+        else:
+            updates = f"补查 {len(review['log'])}/{len(review['tasks'])}　新增复算 {len(review['new_checks'])} 项"
+        st.caption(f"首稿有效票 {first}/6　{updates}　{rulings}复审有效票 {received}/6")
+    else:
+        st.caption(f"独立回复 {opinions}/6　讨论回复 {reviews}/6　有效表决 {ballots}/6")
+    if j["calls"]:
+        last = j["calls"][-1]
+        st.text(
+            "最近一次　"
+            + last["seat"]
+            + " · "
+            + last["phase"]
+            + " · "
+            + last.get("actual", last["code"])
+        )
+
+
+def _attachment(p):
+    import streamlit as st
+
+    import meeting_files as mf
+    from meeting_files_ui import _change, _show_file, _upload
+    from research_workspace import start_research
+    from visitor_session import checkpoint
+
+    run = p["run"]
+    j = run["joint"]
+    files = mf._entries(p)
+    st.subheader("补充资料")
+    st.caption(
+        "可以随时上传。先在服务器解析，只有下方确认的内容才会交给六席。新版本会重新审议，上一版的票不会沿用。"
+    )
+    if len(files) < mf.parser.MAX_FILES:
+        _upload(p, checkpoint, files)
+    if not files:
+        return
+    key = "joint_file_" + run["id"]
+    file_id = st.selectbox(
+        "用于下一版的资料",
+        [x["id"] for x in files],
+        key=key,
+        format_func=lambda fid: mf._get(p, fid)["name"],
+    )
+    item = mf._get(p, file_id)
+    if not mf._matches(p, item):
+        st.error("资料版本不一致，请重新上传。")
+        return
+    key += "_" + item["id"]
+    _show_file(item)
+    if st.checkbox("从项目移除源文件，已生成的历史稿件与摘录仍保留", key=key + "remove"):
+        if st.button("确认移除文件", key=key + "drop"):
+            _change(checkpoint, mf.remove, p, item["id"])
+        return
+    mode = st.radio("只分享以下内容", ["指定内容", "脱敏汇总"], horizontal=True, key=key + "mode")
+    try:
+        if mode == "脱敏汇总":
+            part = mf.preview(item, "summary")
+        elif item["rows"]:
+            cols = st.multiselect("选择要分享的列", item["columns"], key=key + "cols")
+            n = len(item["rows"])
+            a, b = st.columns(2)
+            first = a.number_input("起始行", 1, n, 1, key=key + "first")
+            last = b.number_input("结束行", first, n, min(n, first + 3), key=key + "last")
+            if not cols:
+                return
+            part = mf.preview(item, "selected", columns=cols, row_range=(first, last))
+        else:
+            excerpt = st.text_area(
+                "从上方原文复制需要分享的连续选段", max_chars=540, key=key + "excerpt"
+            )
+            if not excerpt:
+                return
+            part = mf.preview(item, "selected", selection=excerpt)
+        from joint_engine import validate_input
+
+        validate_input("", [part])
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    st.code(part, language=None)
+    q = st.text_input(
+        "补充后重点研究什么？",
+        "结合补充资料修订前文，列出新证据和仍未解决的分歧。",
+        key=key + "question",
+    )
+    recipients = "六家外部云端模型" if j["route"] == "cloud" else "六个本机模型"
+    st.caption("本轮选段与报告会保留在项目历史及下载文件中。请勿分享敏感信息。")
+    grant = st.checkbox("允许" + recipients + "仅在本轮使用上述选段", key=key + digest(part))
+    busy = run["status"] in ("running", "paused", "needs_clarification")
+    if busy:
+        st.caption("已保存上传资料。等当前轮结束或点击停止研究后，即可携带选段发起新一轮。")
+    if st.button(
+        "带上资料重新研究",
+        key=key + "submit",
+        disabled=busy or not grant or not q.strip(),
+        type="primary",
+    ):
+        if start_research(p, q, consent=True, joint_parts=(part,)):
+            st.rerun()
+        st.error(p["workspace_error"])
+
+
+def meeting(p):
+    import streamlit as st
+
+    run = p["run"]
+    history = [x for x in p.get("run_history", []) if x.get("joint")]
+    st.subheader("六席研究会议")
+    st.caption("各席独立取证，阅读彼此的意见后交叉质询。最终对同一份稿件分别表决。")
+    with st.expander("上传与补充资料", expanded=not bool(run["joint"]["findings"])):
+        _attachment(p)
+    choices = [run] + list(reversed(history))
+    index = st.selectbox(
+        "查看轮次",
+        list(range(len(choices))),
+        key="joint_version_" + run["id"],
+        format_func=lambda i: status(choices[i]) + " · " + choices[i]["question"][:46],
+    )
+    shown = choices[index]
+    if shown["joint"].get("cross_version") == 1:
+        from joint_cross import section
+        if cross := section(shown["joint"]):
+            with st.expander(cross["title"], expanded=any("数据冲突" in x["label"] for x in shown["joint"]["checks"])):
+                st.text(cross["text"])
+    if index and shown.get("report") and shown.get("report_supported"):
+        import deliver_document
+        from deliver_ui import _toolbar
+        from research_workspace import current_or_retained_report, workspace_report
+
+        # Render from this exact saved version, never include the current
+        # question, later materials or the current report's download cache.
+        historical = dict(
+            p,
+            run=shown,
+            submitted_question=shown["question"],
+            data_version=shown["input_version"] + 1,
+            materials=[],
+        )
+        doc = deliver_document.analysis(
+            historical, workspace_report(historical), current_or_retained_report(historical)
+        )
+        st.caption("以下为所选历史版本。下载包含当时的审议意见和授权摘录。")
+        _toolbar(p, doc, slot="joint_history", stamp=("joint_history", shown["id"]))
+    j = shown["joint"]
+    review = j.get("review")
+    revised = bool(review and review["revised"])
+    report = delivery(shown)
+    if not report and j.get("professional_version") == 1 and shown.get("sources"):
+        from joint_professional import sections
+        for part in sections(shown):
+            with st.expander(part["title"]):
+                st.text(part["text"])
+    if report:
+        from reporting import public_text
+
+        st.subheader(public_text(report["title"]))
+        st.caption(delivery_label(shown, report))
+        first_is_summary = bool(
+            report["sections"]
+            and public_text(report["sections"][0]["text"]).strip() == public_text(report["summary"]).strip()
+        )
+        if not first_is_summary:
+            st.text(public_text(report["summary"]))
+        for pos, part in enumerate(report["sections"]):
+            expanded = part["title"] == _VOTE_TITLE or (pos == 0 and first_is_summary)
+            with st.expander(public_text(part["title"]), expanded=expanded):
+                if part["title"] == _VOTE_TITLE:
+                    st.markdown(public_text(part["text"]))
+                else:
+                    st.text(public_text(part["text"]))
+    if j["draft"]:
+        if revised:
+            st.caption(
+                f"{status(shown)}　·　首稿 {_tally(j, review['first'])}/6 同意　"
+                f"修订稿 {_tally(j, j)}/6 同意"
+            )
+        elif not report:
+            st.caption(status(shown))
+        if report and not j.get("publication_version"):
+            with st.expander("附录 · 主笔审议稿"):
+                st.text(redact(j["draft"]))
+        elif not report:
+            st.text(redact(j["draft"]))
+    for section in appendix(shown):
+        with st.expander(
+            section["title"],
+            expanded=not report and section["title"] in (
+                "逐席表决", "异议与补查结果", _RECHECK_TITLE, _RULING_TITLE, "取证与交叉讨论"
+            ),
+        ):
+            if section["title"] == _RULING_TITLE:
+                lead, *items = section["text"].split("\n\n")
+                st.caption(lead)
+                for item in items:
+                    with st.container(border=True):
+                        st.text(item)
+            elif revised and section["title"] == "逐席表决":
+                for seat, first, current in _comparisons(j):
+                    st.text(redact(seat))
+                    left, right = st.columns(2)
+                    left.text(redact(first))
+                    right.text(redact(current))
+            else:
+                st.text(section["text"])
+    if not index:
+        from workspace_ui import _followup
+
+        _followup(p, run.get("status") in ("running", "paused"))

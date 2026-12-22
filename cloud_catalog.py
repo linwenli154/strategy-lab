@@ -10,6 +10,7 @@ from cloud_budget import MAX_COST as REQUEST_CAP, MAX_INPUT as INPUT_LIMIT, MAX_
 
 
 MODELS_URL = "https://openrouter.ai/api/v1/models"
+AUTHOR_OUTPUT = 1024
 _MILLION = 1_000_000
 _PARAMETERS = {"max_tokens", "response_format", "structured_outputs"}
 
@@ -135,6 +136,13 @@ def _inspect(get, models, spec):
                 max_cost_usd=float(estimate))
     if estimate > REQUEST_CAP:
         return "over_budget", "单次估算费用超过 0.05 美元。"
+    extended = prompt * INPUT_LIMIT + completion * AUTHOR_OUTPUT
+    if (family == "GPT" and extended <= REQUEST_CAP
+            and all(_enough(r.get("context_length"), INPUT_LIMIT + AUTHOR_OUTPUT) for r in (item, endpoint))
+            and _enough(endpoint.get("max_completion_tokens"), AUTHOR_OUTPUT)
+            and all(r.get("max_completion_tokens") is None or _enough(r["max_completion_tokens"], AUTHOR_OUTPUT)
+                    for r in (item, item.get("top_provider") or {}) if isinstance(r, dict))):
+        spec.update(author_max_tokens=AUTHOR_OUTPUT, author_max_cost_usd=float(extended))
     return "catalog_ok", "公开目录与端点报价通过，账户权限、隐私路由和真实响应需单独验证。"
 
 

@@ -35,20 +35,32 @@ DATA_TOOLS={'search','read','extract','calculate','simulate','compare'}
 
 
 def successful_report_snapshot(run):
-    """Keep the last completed answer distinct from a new or failed request."""
-    if not isinstance(run,dict) or run.get('status') not in ('completed','complete') or not run.get('report'):
+    """Retain the last delivery without promoting its manuscript to signed."""
+    if not isinstance(run,dict) or not run.get('report'):
         return None
+    publication = run.get('joint', {}).get('publication_version') == 1
+    if run.get('status') not in ('completed','complete') or publication:
+        if (run.get('status') not in ('partial', 'completed', 'complete')
+                or not run.get('joint') or not run.get('report_supported')):
+            return None
+        from joint_ui import delivery
+        if not delivery(run):
+            return None
     keys=('id','company','identity','question','report','status','completed_at',
           'actual_models','metrics','routing_events','data_stale','offline_inference','public_free_qa',
-          'table_check','study','evidence_audit','verified_brief','tool_exhibits','panel','reviews')
+          'table_check','study','evidence_audit','verified_brief','tool_exhibits','panel','reviews','joint')
     result={k:deepcopy(run[k]) for k in keys if k in run}
+    if publication or run.get('joint',{}).get('delivery_version') in (1, 2):
+        result['report_supported'] = run.get('report_supported') is True
+    if publication:
+        result['gaps'] = deepcopy(run.get('gaps', []))
     result['sensitive']=bool(run.get('workspace_kind')=='local' or
-                             run.get('config',{}).get('context_authorized'))
+                             run.get('config',{}).get('context_authorized') or run.get('joint',{}).get('private'))
     # Original evidence stays in the run; this report copy needs citation identity
     # and access time, not another full copy of every downloaded document.
     result['sources']=[{k:deepcopy(s[k]) for k in
         ('id','title','url','retrieved_at','published_at','original_read','cached',
-         'official_excerpt','page','location','excerpt','publisher','library_id','content_hash') if k in s}
+         'official_excerpt','page','location','excerpt','publisher','library_id','content_hash','original_hash','joint_upload','joint_archive','kind') if k in s}
         for s in run.get('sources',[]) if isinstance(s,dict)]
     return result
 
@@ -57,6 +69,13 @@ def prior_report_context(snapshot, limit=8000):
     """A bounded history anchor is an earlier AI answer, never new evidence."""
     if not isinstance(snapshot,dict) or not snapshot.get('report'): return None
     text=str(snapshot['report']); question=str(snapshot.get('question',''))
+    publication = snapshot.get('joint', {}).get('publication_version') == 1
+    if publication or snapshot.get('joint',{}).get('delivery_version') in (1, 2):
+        from joint_ui import followup_context
+        answer = followup_context(snapshot)
+        if not answer and (publication or snapshot.get('status') == 'partial'):
+            return None
+        text = answer or text
     truncated=len(text)>limit
     refs=[{k:str(s.get(k,''))[:(2500 if k=='url' else 200)] for k in ('id','title','url')}
           for s in snapshot.get('sources',[])[:8] if isinstance(s,dict)]
@@ -87,6 +106,9 @@ def prepare_run_config(config):
     cfg.update({k:config.get(k,'') for k in ('provider','model','endpoint','research_direction','research_depth')})
     for key in ('max_tools','max_rounds','max_model_calls'):
         cfg[key]=max(0,min(int(cfg[key]),100 if key!='max_rounds' else 10))
+    if (config.get('auto_review') is True and cfg['provider']=='JointCloud'
+            and cfg['max_model_calls']==32 and cfg['max_tools']>=9):
+        cfg['auto_review']=True
     for key in ('max_cost_usd','estimated_request_usd'):
         value=float(cfg[key])
         if not __import__('math').isfinite(value) or value<0: raise ValueError('预算必须为非负有限数值。')
@@ -356,7 +378,7 @@ def _auto_complete_task(task):
 
 
 def _final_report(run,args):
-    from decimal import Decimal, InvalidOperation
+    from decimal import Decimal
     from evidence import compact
     refs={s['id']:s.get('text','') for s in run['sources'] if s.get('original_read')}
     refs.update({f['id']:f.get('quote','') for f in run['facts'] if f.get('status')=='verified'})

@@ -11,7 +11,7 @@ import re
 import ssl
 
 from cloud_budget import MAX_COST, MAX_INPUT, MAX_OUTPUT, check_price, token_cost
-from cloud_catalog import matches_route
+from cloud_catalog import AUTHOR_OUTPUT, matches_route
 from official_transport import _OfficialDeadline
 from providers import ServiceError, _DeadlineHTTPSConnection, _read_bounded, diagnostic_id
 from reporting import redact
@@ -72,7 +72,21 @@ def _check_key(key):
         raise CloudError('key_invalid')
 
 
-def _exchange(path, key, body=None):
+def _step_seconds():
+    """Share a worker deadline across catalog GETs, account checks and generation."""
+    from research_tasks import remaining_request_seconds
+    try:
+        seconds = remaining_request_seconds()
+    except ServiceError as exc:
+        code = 'research_cancelled' if exc.code == 'research_cancelled' else 'background_timeout'
+        raise CloudError(code) from None
+    # Leave a small margin for receipt accounting before the worker is retired.
+    if seconds <= 0.1:
+        raise CloudError('background_timeout')
+    return seconds - 0.1
+
+
+def _exchange(path, key, body=None, *, on_send=None):
     """Connect only to the fixed TLS host. No cookies, proxy or redirect handlers."""
     headers = {'Accept': 'application/json', 'Accept-Encoding': 'identity',
                'User-Agent': 'StrategyLab/3.0 cloud review'}
@@ -81,10 +95,22 @@ def _exchange(path, key, body=None):
     if body is not None:
         headers['Content-Type'] = 'application/json'
         headers['X-OpenRouter-Metadata'] = 'enabled'
-    budget = _OfficialDeadline(45 if body is not None else 12)
+    # The two uncompressed model lists can each exceed a megabyte.
+    # Give those metadata reads time on slower links, but respect the
+    # caller's deadline and never change the budget for a model dispatch.
+    catalog_list = body is None and path in ("/api/v1/models", "/api/v1/models/user")
+    seconds = 60 if catalog_list else (45 if body is not None else 12)
+    budget = _OfficialDeadline(min(seconds, _step_seconds()))
     conn = None
     try:
         conn = _DeadlineHTTPSConnection(_HOST, budget=budget, context=ssl.create_default_context())
+        # DNS and the TLS handshake can outlive a pause or a task deadline.
+        # No HTTP headers or model input have crossed the connection yet.
+        conn.connect()
+        _step_seconds()
+        budget.remaining()
+        if on_send is not None:
+            on_send()
         conn.request('POST' if body is not None else 'GET', path, body=body, headers=headers)
         with conn.getresponse() as response:
             status = response.status
@@ -156,21 +182,18 @@ def _encode(obj):
         raise CloudError('input_invalid') from None
 
 
-def _payload(spec, messages, key):
+def _text_payload(spec, messages, key):
+    """Common request for a pinned text-only route. Caller chooses the output schema."""
+    _check_key(key)
     if not matches_route(spec):
         raise CloudError('spec_invalid')
     if (not check_price(spec, messages)
             or any(redact(m['content']) != m['content'] or key in m['content'] for m in messages)):
         raise CloudError('input_invalid')
     name = spec['provider']
-    schema = {'type': 'object', 'additionalProperties': False, 'required': ['choice', 'reason'],
-              'properties': {'choice': {'type': 'string', 'enum': list('ABCDEF')},
-                             'reason': {'type': 'string', 'description': '说明审阅依据，限 120 个汉字。'}}}
     payload = {
         'model': spec['model'], 'messages': messages, 'max_tokens': MAX_OUTPUT,
         'stream': False, 'plugins': [],
-        'response_format': {'type': 'json_schema', 'json_schema': {
-            'name': 'independent_vote', 'strict': True, 'schema': schema}},
         'provider': {'order': [name], 'only': [name], 'allow_fallbacks': False,
                      'require_parameters': True, 'data_collection': 'deny',
                      'max_price': {'prompt': str(spec['input_price']), 'completion': str(spec['output_price']),
@@ -179,18 +202,27 @@ def _payload(spec, messages, key):
     if spec['family'] != 'GPT':
         # The catalog checks this capability on each of the other five routes.
         payload['reasoning'] = {'enabled': False}
+    return payload
+
+
+def _payload(spec, messages, key):
+    payload = _text_payload(spec, messages, key)
+    schema = {'type': 'object', 'additionalProperties': False, 'required': ['choice', 'reason'],
+              'properties': {'choice': {'type': 'string', 'enum': list('ABCDEF')},
+                             'reason': {'type': 'string', 'description': '说明审阅依据，限 120 个汉字。'}}}
+    payload['response_format'] = {'type': 'json_schema', 'json_schema': {
+        'name': 'independent_vote', 'strict': True, 'schema': schema}}
     return _encode(payload)
 
 
-def request_vote(spec, messages, key):
-    """Return one verified decision. No retries, automatic repair or substitute votes."""
-    _check_key(key)
-    body = _payload(spec, messages, key)
-    result = _exchange('/api/v1/chat/completions', key, body)
+def _verified_message(spec, key, result, *, max_output=MAX_OUTPUT):
+    """Verify usage, cost, route, generation ID and completeness before parsing text."""
     receipt = _receipt(result, key)
     usage = receipt['usage']
-    if (not usage or not 0 < usage['prompt_tokens'] <= MAX_INPUT
-            or not 0 < usage['completion_tokens'] <= MAX_OUTPUT
+    if (type(max_output) is not int or (max_output != MAX_OUTPUT and not (
+            spec.get('family') == 'GPT' and max_output == AUTHOR_OUTPUT == spec.get('author_max_tokens')))
+            or not usage or not 0 < usage['prompt_tokens'] <= MAX_INPUT
+            or not 0 < usage['completion_tokens'] <= max_output
             or usage['total_tokens'] != usage['prompt_tokens'] + usage['completion_tokens']):
         raise CloudError('usage_invalid', **receipt)
     cost = Decimal(str(usage['cost']))
@@ -241,8 +273,16 @@ def request_vote(spec, messages, key):
             or message.get('tool_calls') or message.get('function_call') or message.get('refusal')
             or not isinstance(message.get('content'), str)):
         raise CloudError('incomplete', **receipt)
+    return message['content'], receipt, provider, response_id
+
+
+def request_vote(spec, messages, key):
+    """Return one verified decision. No retries, automatic repair or substitute votes."""
+    body = _payload(spec, messages, key)
+    result = _exchange('/api/v1/chat/completions', key, body)
+    content, receipt, provider, response_id = _verified_message(spec, key, result)
     try:
-        vote = _object(message['content'])
+        vote = _object(content)
     except CloudError:
         raise CloudError('vote_invalid', **receipt) from None
     reason = vote.get('reason')
