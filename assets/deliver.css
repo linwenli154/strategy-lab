@@ -28,3 +28,15 @@
  [class*="st-key-deliver_files_"] [data-testid=stHorizontalBlock]{gap:6px}
  .dl-ed{font-size:12px}
 }
+
+.dl-analysis {color:#182f4d;line-height:1.72;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.dl-analysis h3 {font-size:1.25rem;margin:1.1rem 0 .4rem;padding:0}
+.dl-analysis p {margin:.35rem 0;color:inherit}
+.dl-analysis article {border-top:1px solid #dbe4ef;padding:1rem 0}
+.dl-analysis header {display:flex;align-items:baseline;gap:.55rem;flex-wrap:wrap}
+.dl-analysis header b {font-size:1.05rem}
+.dl-analysis header a {color:#174db6;font-size:.87rem;font-weight:600;text-decoration:underline}
+.dl-analysis summary {cursor:pointer;color:#2356a6;font-size:.92rem;width:fit-content}
+.dl-analysis summary:focus-visible {outline:2px solid #2356a6;outline-offset:2px}
+.dl-analysis details p,.dl-analysis .intro {color:#4e657e;font-size:.94rem;margin:.5rem 0 1rem}
+.dl-analysis .gap {padding:.85rem 1rem;background:#f5f8fb;border-left:3px solid #89a6c4}
