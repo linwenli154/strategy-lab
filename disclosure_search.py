@@ -13,6 +13,7 @@ import unicodedata
 from urllib.parse import urlencode
 
 from official_transport import STOCK_DIRECTORY, official_request
+from filing_directory import FILINGS
 from providers import ServiceError
 
 
@@ -88,6 +89,28 @@ def search_by_listing(issuer, year, *, transport=None, timeout=10):
     issuer = normalize_issuer(issuer)
     if type(year) is not int or not 1990 <= year < datetime.now(_CST).year:
         raise ServiceError("请选择已结束的会计年度。")
+    # Some issuers have spaces in announcements but not in the stock directory.
+    # Use a verified organisation ID when available. This saves a large directory
+    # download; the live search still takes precedence over historical pointers.
+    known = [(key, values) for key, values in FILINGS.items()
+             if key[3] == year and issuer in key[:2]]
+    if len(known) == 1:
+        (code, name, org, _), files = known[0]
+        matches = _lookup_listing(code, name, org, year, transport, timeout)
+        if matches:
+            return matches
+        # A missing index hit cannot establish that there is no annual report.
+        # Only suggest exact previously located filings. Callers must download
+        # and verify the original again. Never bypass HTTP errors or denials.
+        records = []
+        for day, number, title, digest in files:
+            row = _candidate(dict(secName=name, secCode=code, announcementId=number,
+                    announcementTitle=title, adjunctUrl=f"finalpage/{day}/{number}.PDF",
+                    announcementTime=int(datetime.fromisoformat(day).replace(tzinfo=_CST).timestamp()*1000)),
+                    issuer, year, datetime.now(_CST).date())
+            if row and re.fullmatch('[a-f0-9]{64}', digest):
+                records.append(dict(row, expected_sha256=digest))
+        return records
     raw, _, final = (transport or official_request)(STOCK_DIRECTORY, timeout=timeout, max_bytes=2_000_000)
     if final != STOCK_DIRECTORY:
         raise ServiceError("证券目录地址发生变化。")
@@ -106,6 +129,10 @@ def search_by_listing(issuer, year, *, transport=None, timeout=10):
     if (not _NAME.fullmatch(name) or not isinstance(code, str) or not _CODE.fullmatch(code)
             or not isinstance(org, str) or not re.fullmatch("[A-Za-z0-9]{4,32}", org)):
         return []
+    return _lookup_listing(code, name, org, year, transport, timeout)
+
+
+def _lookup_listing(code, name, org, year, transport, timeout):
     matches = _reports(code, year, transport=transport, timeout=timeout, listing=code + "," + org)
     if any(m["issuer"] != name or m["code"] != code for m in matches):
         raise ServiceError("公告与证券目录中的简称及代码不一致。", code="issuer_mismatch")
@@ -113,7 +140,12 @@ def search_by_listing(issuer, year, *, transport=None, timeout=10):
 
 
 def search_reports(issuer, year, *, transport=None, timeout=10):
-    return _reports(issuer, year, transport=transport, timeout=timeout)
+    rows = _reports(issuer, year, transport=transport, timeout=timeout)
+    # Plain directory clients have a smaller request budget. They can retry
+    # an exact known listing without first fetching the whole stock directory.
+    if not rows and sum(k[3] == year and normalize_issuer(issuer) in k[:2] for k in FILINGS) == 1:
+        return search_by_listing(issuer, year, transport=transport, timeout=timeout)
+    return rows
 
 
 def _reports(issuer, year, *, transport, timeout, listing=""):

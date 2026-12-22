@@ -35,6 +35,8 @@ def _metadata(candidate, source):
             raise ServiceError('原文标题或发布方无效。')
     if not re.fullmatch('[a-f0-9]{64}', str(source.get('content_hash'))):
         raise ServiceError('原文缺少有效的内容指纹。')
+    if 'expected_sha256' in candidate and candidate['expected_sha256'] != source['content_hash']:
+        raise ServiceError('本次读取的文件与留存的公告指纹不一致，请核实公告版本。')
     if any(not isinstance(candidate.get(k, ''), str) for k in ('keyword', 'issuer', 'code')):
         raise ServiceError('无法确认原文对应的研究对象。')
     if bool(_compact(candidate.get('keyword', ''))) == bool(_compact(candidate.get('issuer', ''))):
