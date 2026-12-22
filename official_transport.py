@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from providers import ServiceError, _DeadlineHTTPSConnection, _RequestDeadline, _read_bounded
 
 
+STOCK_DIRECTORY = 'https://www.cninfo.com.cn/new/data/szse_stock.json'
 _QUERY = 'https://www.cninfo.com.cn/new/hisAnnouncement/query'
 _PDF = r'https://static\.cninfo\.com\.cn/finalpage/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]{1,20}\.(?:PDF|pdf)'
 _STATS = r'https://www\.stats\.gov\.cn/sj/(?:tjgb/ndtjgb/|zxfb/(?:[0-9]{6}/t[0-9]{8}_[0-9]+\.html)?)'
@@ -44,7 +45,7 @@ def official_request(url, data=None, headers=None, timeout=10, max_bytes=8_000_0
     """Fixed paths, no redirects/proxy headers/cookies, system trust and SNI."""
     if not isinstance(url, str) or not (
             (url == _QUERY and isinstance(data, bytes) and 0 < len(data) <= 4096) or
-            (data is None and (url == POSTAL_INDEX or postal_article(url)
+            (data is None and (url in (POSTAL_INDEX, STOCK_DIRECTORY) or postal_article(url)
                                or re.fullmatch(_PDF, url) or re.fullmatch(_STATS, url)))):
         raise ServiceError('仅支持指定的公开资料目录和原文。', code='official_url')
     dest = urlsplit(url)
@@ -75,3 +76,13 @@ def official_request(url, data=None, headers=None, timeout=10, max_bytes=8_000_0
         if conn:
             conn.close()
         budget.close()
+
+
+def research_original(url):
+    """Provenance for already-read joint research. Never widens official_request."""
+    if not isinstance(url, str):
+        return False
+    from industry_sources import accepts_url as energy
+    from sec_sources import accepts_url as sec
+    from world_indicators import accepts_url as wdi
+    return original_url(url) or energy(url) or sec(url) or wdi(url)

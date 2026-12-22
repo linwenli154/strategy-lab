@@ -7,9 +7,10 @@ import re
 import unicodedata
 
 from method_advisor import decision_text
+from subject_labels import REGION
 
 
-_YEAR = (r'(?:(?<!\d)(?:19|20)\d{2}(?:年[初末度]?|财年|(?!\d|元|万|亿))|今年|去年|明年)'
+_YEAR = (r'(?:(?<!\d)(?:FY\s*)?(?:19|20)\d{2}(?:年[初末度]?|财年|(?!\d|元|万|亿))|今年|去年|明年)'
          r'(?:第?[一二三四1-4]季度|[上下]半年|Q[1-4]|\d{1,2}月)?')
 _PERIOD = re.compile(
     rf'{_YEAR}(?:\s*[-—–~至到]\s*{_YEAR})?'
@@ -18,8 +19,7 @@ _PERIOD = re.compile(
     re.I,
 )
 _REGION = re.compile(
-    r'中国大陆|中国内地|大中华区|中国|全国|国内|全球|海外|境内|境外|国际市场|'
-    r'华[东西南北中]|西[南北]|东北|长三角|珠三角|大湾区|北美|东南亚|欧洲|美国|日本|'
+    REGION + '|'
     r'(?:北京|上海|深圳|广州|广东|四川|成都|浙江|江苏|山东|重庆)(?=省|市|地区|区域|市场|的?定制家居)'
 )
 _UNIT = re.compile(
@@ -27,6 +27,7 @@ _UNIT = re.compile(
     r'|(?:(?<=[\d一二三四五六七八九十两以按用为:])|(?<=单位))[元台吨件套]'
 )
 _BUSINESS = re.compile(
+    r'宠物食品|宠物用品|新型储能|电化学储能|新能源汽车|新能源储能|储能系统|工业机器人|智能制造|'
     r'全屋定制|定制家居|定制家具|家装|家电|电视|空调|冰箱|白电|黑电|新能源(?:汽车)?|汽车|'
     r'半导体|光伏|储能|锂电池|电池|手机|智能硬件|电商|零售|经销|直营|门店|跨境|出口|电梯|物流'
 )
@@ -151,7 +152,8 @@ def build_brief(question, scope, *, local=False, previous=None):
     if kind not in ('industry', 'materials', 'topic'):
         for subject in scope.get('subjects', []):
             if len(subject) >= 3 and not subject.endswith(('行业', '产业', '赛道')):
-                location = location.replace(subject, ' ')
+                name = unicodedata.normalize('NFKC', subject).split('(')[0]
+                location = location.replace(name, ' ')
     for key, pattern in (('period', _PERIOD), ('region', _REGION), ('business', _BUSINESS), ('unit', _UNIT)):
         source = location if key == 'region' else text
         brief[key] = _values(pattern, source) or previous.get(key) or ('未指定' if key == 'period' else '')

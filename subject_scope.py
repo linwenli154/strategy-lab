@@ -9,6 +9,8 @@ import re
 import unicodedata
 
 from research import COMPANIES
+from subject_labels import (bank_sector, code_label, english_label, exchange_conflict, is_sector_label, legal_label,
+                            normalise_codes, short_label)
 
 
 _GROUP = '四川长虹电子控股集团有限公司'
@@ -38,7 +40,8 @@ _INTRO = re.compile(
     r'^(?:请问|请你|请|能否|能帮我|可否|可以|帮我|从行业角度|帮忙|我们|一下|分别|重点|深入|详细|全面|继续|再|改为|换成|'
     r'如何|为什么|(?:是否|应否|能否|要不要|值得)?进入(?=.{1,14}(?:行业|市场|赛道))|给我一份|给我|希望|想|我|研究|分析|评估|调研|了解|解读|梳理|比较|比一比|对比|对照|对标|看看|关于|针对|'
     r'从(?:银行|制造企业|多元化集团|订阅软件)(?:的)?角度看|以(?=[\w·]{2,36}为例)|'
-    r'在|从|对|就|把|拿|将|看|尤其|关注|(?:两|2)家(?:企业|公司)|'
+    r'在|从|对|就|把|拿|将|看|尤其|关注|提取|查询|查找|查阅|查一下|查|检索|搜索|获取|核对|核实|知道|'
+    r'给出|列出|告诉我|A股(?=上市公司)|(?:两|2)家(?:企业|公司)|'
     r'结合|综合|回到|考虑|基于|制定|判断|(?:用|采用|通过|做个|做)?(?i:SWOT|TOWS|VRIO|PESTEL|波特五力)(?:模型)?(?=分析|评估|判断|\s)|'
     r'(?:过去|最近|未来|近)[一二三四五六七八九十\d]{1,3}年|20\d\d(?:年?[-—~至到]20\d\d)?年|用[^,。]{1,14}分析|\s)+')
 # A new target can be wrapped in a hypothetical. Strip only the switch
@@ -62,7 +65,7 @@ _CATEGORY = re.compile(
 _CODE = re.compile(r'(?<!\d)(?:SH\.?\s*)?600839(?!\d)', re.I)
 _CH = re.compile(r'长虹(?!美菱|华意|能源|佳华)')
 _TICKER = re.compile(
-    r'(?:上市公司)?(\*?[A-Za-z0-9\u3400-\u9fff·-]{2,36})\s*'
+    r'(?:上市公司)?(\*?[A-Za-z0-9\u3400-\u9fff·-]{2,36}(?:\([\u3400-\u9fff]{2,6}\)\w{1,16})?)\s*'
     r'\(\s*(?:证券代码\s*:?\s*)?(?:SH|SZ|BJ)?([0-9]{6})(?:\.(?:SH|SZ|BJ))?\s*\)', re.I)
 _ALIASES = set(COMPANIES) | {
     '美的集团', '海尔智家', '格力电器', '海信家电', '海信视像', 'TCL科技',
@@ -77,11 +80,17 @@ _SEPARATOR = re.compile(r'以及|[、与和及跟]|(?i:vs\.?)|对比|相比|对�
 _EXCLUDE = re.compile(r'(?:不要|不看|不混用|别把|并非|而非|不包括|排除|勿|不含|不是)'
                       r'[^,。!?;\n]*?(?=改看|换成|改为|而是|只看|[,。!?;\n]|$)')
 _PAIR = re.compile(r'(?:比较|对比|对照|对标|分析).{0,6}(?:两|2)家(?:企业|公司)|(?:两|2)家(?:企业|公司).{0,10}(?:比较|对比|对照|对标|差异)')
-_GENERIC = re.compile(r'^(?:该|其|本|它|这|那|同|两|多|上述|目标|其中|一家|另一|另|第一|第二|这些|'
+_GENERIC = re.compile(r'^(?:某家?|任意|一家非上市|非上市|未上市|该|其|本|它|这|那|同|两|多|上述|目标|其中|一家|另一|另|第一|第二|这些|'
                       r'这家|那家|两家|所在|所属|整个|相关|这个|那个|同名|上市|母|子|所属的|同行|龙头|创业|假设|'
                       r'该家|目前|上市子|分|核心|其他|同类|中小|小型|大型|主要|一家上市|按|仅看|重点|公开|多家|'
                       r'有哪些|同行业|本地|一种|一个|先写|先列|先列出|给出|说明)'
                       r'(?:公司|集团|企业|行业|产业|赛道|市场)$')
+_COHORT = re.compile(
+    r'^(?:一家|一个|某家?)?(?P<kind>非上市|未上市|民营|中小型|小型|大型|初创)的?'
+    r'(?P<sector>[\u3400-\u9fffA-Za-z]{0,12}?)(?:公司|企业)')
+_SECTOR_TERM = re.compile(
+    r'^[\u3400-\u9fffA-Za-z]{2,18}?(?=$|\s|的|近[\d一二三四五]|过去|未来|20\d{2}|'
+    r'产量|销量|出口额|进口额|竞争格局|市场规模|同比|发展趋势|发展前景|走势|投资机会|供需|增速)')
 
 
 def _changhong(text, previous):
@@ -112,7 +121,7 @@ def _listed(match, previous):
     return _scope('listed', f'{name}（{code}）')
 
 
-def _candidate(phrase, previous, *, paired):
+def _candidate(phrase, previous, *, paired, infer_short=True):
     text = _INTRO.sub('', _SWITCH.sub('', phrase.strip(' :“”「」"'))).strip()
     if not text:
         return None
@@ -120,6 +129,22 @@ def _candidate(phrase, previous, *, paired):
         return _listed(match, previous)
     if _CH.search(text) or _CODE.search(text):
         return _changhong(text, previous)
+    if label := code_label(text):
+        # A bare number does not by itself establish listed status.
+        return _scope('company' if label.isdigit() else 'listed', label)
+    # A caveat about uploaded assumptions is not the name of another business.
+    # Apply clause by clause so an explicit switch in a later clause still wins.
+    if re.match(r'^(?:这|此|本次|以上|上述|这些|该)?(?:仅为假设|假设|试算|测算|结果|数字|数据|项目)?'
+                r'(?:并不|不|未必|不能|无法)(?:代表|等于|等同于|视为|当作|说明|反映|证明)'
+                r'(?:这家|该|本|上述|上市)?(?:公司|企业|集团|行业)(?:的|实|真|已|业|经|当|财|整|项|收|利|$)', text):
+        return None
+    if bank := bank_sector(text):
+        return _scope('industry', bank[0])
+    if name := legal_label(text):
+        return _scope('company', name)
+    if cohort := _COHORT.match(text):
+        return _scope('industry', cohort['kind'] + cohort['sector'] + '企业',
+                      boundary='按同类企业分析，不预设某家公司的名称、业绩或报表。需要单家结论时请提供企业全称或授权资料。')
     if re.match(r'(?:公司|企业|集团)(?:所处|所在|所属|自身|本身)?的?(?:行业|市场|赛道)', text):
         return None
     if re.match(r'银行(?:贷款|借款|授信|账户|存款|融资|利率|流水|余额|支付|卡|客户)', text):
@@ -133,6 +158,11 @@ def _candidate(phrase, previous, *, paired):
                       boundary='按同类企业分析，先核对业务模式、地区和样本口径。未指定单家企业。')
     if _GENERIC.match(text) or re.match(r'(?:这|那|所在|所处|该|其|它|本|两家|同名|母|子|同一|整个|其他|上次|两者|假设|如果|注意|旗下)', text):
         return None
+    if name := english_label(text):
+        return _scope('listed' if '(' in name or name.isupper() else 'company', name)
+    if term := _SECTOR_TERM.match(text):
+        if is_sector_label(term[0]) and re.match(r'\s*(?:20\d\d|近|未来|过去|的)', text[term.end():]):
+            return _scope('industry', term[0])
     listed = text.startswith('上市公司')
     text = text.removeprefix('上市公司').strip()
     legal = _NAME.match(text)
@@ -153,6 +183,10 @@ def _candidate(phrase, previous, *, paired):
     else:
         name = alias
     if not name:
+        if (term := _SECTOR_TERM.match(text)) and is_sector_label(term[0]):
+            return _scope('industry', term[0])
+        if infer_short and (short := short_label(text)):
+            return _scope('listed' if listed else 'company', short, origin='inferred')
         return None
     kind = 'listed' if listed else 'group' if name.endswith(('集团', '集团公司')) else 'company'
     return _scope(kind, name)
@@ -181,6 +215,9 @@ def resolve_pair(first, second, previous=None):
     pair = []
     for raw in (first, second):
         name = unicodedata.normalize('NFKC', str(raw or '')).strip()
+        if exchange_conflict(name):
+            raise ValueError('股票代码与交易所标记不一致，请核对后重填。')
+        name = normalise_codes(name)
         if not re.fullmatch(r"[\w· &'().,\-]{1,80}", name) or not re.search(r'\w', name):
             raise ValueError('请分别填写两家企业名称，每个名称不超过 80 个字符。')
         if match := _TICKER.fullmatch(name):
@@ -249,6 +286,23 @@ def _short_pair(text, previous):
     return _compare(*pair, origin='inferred')
 
 
+def _phrases(clause, paired):
+    """Do not split a registered name at an internal conjunction such as 和."""
+    lead = _INTRO.sub('', clause.strip()).strip()
+    name = legal_label(lead)
+    if name:
+        if paired:
+            for separator in _SEPARATOR.finditer(name):
+                first = name[:separator.start()].strip()
+                if first in _ALIASES or _TRADE.fullmatch(first):
+                    return [first, lead[separator.end():]]
+        rest = lead[lead.index(name) + len(name):].strip()
+        if sep := _SEPARATOR.match(rest):
+            return [name, rest[sep.end():]]
+        return [clause]
+    return _SEPARATOR.split(clause)
+
+
 def resolve_scope(question, previous=None, *, local=False, case=None):
     """Return one serializable scope or a small set of explicit alternatives."""
     if case and case.get('entity'):
@@ -256,7 +310,16 @@ def resolve_scope(question, previous=None, *, local=False, case=None):
         scope = case.get('scope', '')
         kind = 'group' if '集团' in scope else 'listed' if '上市' in scope else 'company'
         return _scope(kind, entity, origin='case', boundary=f'按档案记录的{scope or "主体"}范围分析，仅使用本版档案。')
-    text = unicodedata.normalize('NFKC', str(question)[:4096]).strip()
+    original = unicodedata.normalize('NFKC', str(question)[:4096]).strip()
+    text = normalise_codes(original)
+    if text != original and exchange_conflict(_EXCLUDE.sub('', original)):
+        # Do not let stripping conflicting exchange markers silently authorize
+        # an otherwise valid directory lookup. Require the existing scope gate.
+        candidate = resolve_scope(text, local=local)
+        if candidate['subjects'] and not candidate.get('requires_pair'):
+            choices = candidate['options'] or [dict(candidate, origin='confirmed')]
+            return dict(candidate, options=choices,
+                        boundary='股票代码与交易所标记不一致。请核对原问题，确认是否按以下代码继续。')
     text = re.sub(r'(?<!\d)((?:19|20)\d{2})\s+年', r'\1年', text)
     previous = previous if previous and not (previous.get('options') or previous.get('requires_pair')) else {}
     if previous:
@@ -282,9 +345,12 @@ def resolve_scope(question, previous=None, *, local=False, case=None):
     if _CH.search(text) and not _TICKER.search(text) and not paired and not re.search(r'[与和跟、]', text):
         return _changhong(text, previous)
     candidates = []
-    for clause in re.split(r'[,。!?;:\n]', text):
-        for phrase in _SEPARATOR.split(clause):
-            match = _candidate(phrase, previous, paired=paired)
+    for i, clause in enumerate(re.split(r'[,。!?;:\n]', text)):
+        for phrase in _phrases(clause, paired):
+            # Never infer a trade name from an upload instruction or a
+            # local column label. Explicit names and codes remain available.
+            match = _candidate(phrase, previous, paired=paired,
+                               infer_short=not local and not i and (not candidates or paired))
             if match and not any(x['label'] == match['label'] for x in candidates):
                 candidates.append(match)
                 if len(candidates) == 2:

@@ -1,0 +1,623 @@
+"""Deliver independently verified rows and individually signed opinions.
+
+The manuscript, the public record and each reviewer's answer remain separate.
+Everything displayed here can be rebuilt from the run without another request.
+"""
+
+from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
+import re
+
+from joint_factcheck import facts
+from joint_ratios import ratios
+import joint_ballot_quality as quality
+
+_MARK = re.compile(r"^\s*(?:[-*]\s*)?\[?P([1-4])\]?(?!\d)[ 　:：|｜、.，-]*")
+_POS = re.compile(r"^(支持|反对|保留)(?=[\s,，.:：|｜、\[【（(。-]|$)")
+_REF = re.compile(r"(?<![A-Za-z0-9])S([1-9][0-9]*)(?![A-Za-z0-9])")
+
+
+def _refs(ids):
+    return "".join(f"[{i}]" for i in ids)
+
+
+def _usable(run):
+    rows = facts(run)
+    if run.get("joint", {}).get("cross_version") == 1:
+        from joint_cross import conflicts, facts_from_pairs
+        # Do not derive endorsements from conflicting annual statement totals.
+        if conflicts(run):
+            return
+        rows.extend(facts_from_pairs(run))
+    # Multiple incompatible observations with the same label are not interchangeable.
+    groups = defaultdict(set)
+    for row in rows:
+        if row["kind"] not in ("industry", "industry_values"):
+            groups[row["kind"]].add((row["text"], row["verified"]))
+    seen = set()
+    for row in rows:
+        key = (row["kind"], row["text"])
+        if row["verified"] and len(groups[row["kind"]]) <= 1 and key not in seen:
+            seen.add(key)
+            yield row
+
+
+def propositions(run, visible):
+    """Only pose claims grounded in the shared source packet, before sealing."""
+    eligible = [x for x in _usable(run) if set(x["ids"]) <= set(visible)]
+    by = {x["kind"]: x for x in eligible}
+    result = []
+
+    def add(text, kinds, *, factual=False):
+        ids = list(dict.fromkeys(i for k in kinds if k in by for i in by[k]["ids"]))
+        if ids and len(result) < 4:
+            result.append(
+                dict(id=f"P{len(result) + 1}", text=text, ids=ids, factual=factual)
+            )
+
+    from joint_continuation import investment, MARGIN_TEST
+
+    if investment(run.get("joint", {})) and "overseas_margin" in by:
+        add(MARGIN_TEST, ["overseas_margin"])
+        add("新增扩产应分期放行，先验证订单覆盖、爬坡进度和项目现金回报。",
+            ["overseas_margin", "cash", "overseas_share"])
+    elif (
+        "growth_gap" in {r["kind"] for r in ratios(run)}
+        and {"profit", "revenue"} <= by.keys()
+    ):
+        p, r = (Decimal(by[k]["percent"]) for k in ("profit", "revenue"))
+        if p != r:
+            add(
+                "归母净利润同比增速"
+                + ("高于" if p > r else "低于")
+                + "营业收入同比增速。",
+                ["profit", "revenue"],
+                factual=True,
+            )
+    if not investment(run.get("joint", {})) and {"overseas_share", "market_share"} <= by.keys():
+        add(
+            "境外收入占比与海外动力电池使用量市占率的分母不同，不能互相替代。",
+            ["overseas_share", "market_share"],
+            factual=True,
+        )
+    if {"cash", "revenue"} <= by.keys():
+        from joint_depth import focus, COLLECTIONS
+
+        if focus(run) == "collections":
+            add(COLLECTIONS, ["cash", "collections", "receivables", "adjust_ar", "inventory"])
+        add(
+            "制定下一年度经营预算时，宜以本年经营现金流净额占营收的比例为基准。",
+            ["cash", "collections", "cash_cause", "cash_delta"],
+        )
+    if "overseas_margin" in by:
+        add(
+            "根据现有境外业务表现，宜加快海外产能投资。",
+            ["overseas_margin", "overseas_share", "market_share", "hedge"],
+        )
+    sector = "industry" if "industry" in by else "industry_values"
+    if quality.active(run["joint"]):
+        # facts() yields industry comparisons newest first. The older
+        # denominator added on review must not replace the question year.
+        current = next((x for x in eligible if x["kind"] in ("industry", "industry_values")), None)
+        if current:
+            sector = current["kind"]
+            by[sector] = current
+    if sector in by and (sector == "industry" or quality.active(run["joint"])):
+        add(quality.INDUSTRY_TREND, [sector])
+        if quality.active(run["joint"]):
+            add(quality.INDUSTRY_ORDERS, [sector])
+            from joint_depth import focus, INVENTORY
+
+            if focus(run) == "inventory":
+                add(INVENTORY, [sector])
+            add(quality.INDUSTRY_FIRM, [sector])
+    if not result and by:
+        add("在下一期经营计划中，宜延续本期趋势作为基准假设。", list(by))
+    if investment(run.get("joint", {})):
+        from joint_continuation import investment_records, ACCELERATE
+
+        ids = list(investment_records(run, visible))
+        for prop in result:
+            if prop["text"] == ACCELERATE or prop["text"].startswith("新增扩产"):
+                prop["ids"] = list(dict.fromkeys(prop["ids"] + ids))
+    return result
+
+
+def ballot_prompt(j):
+    props = j["propositions"]
+    if j.get("research_depth_version") in (1, 2):
+        revised = j.get("review", {}).get("revised")
+        compact = ""
+        if j.get("research_depth_version") == 2:
+            compact = ("只允许下列格式。首行票后须紧跟理由，严格限50字，无空行，禁止长段或编号论述。"
+                       "分项考查命题本身，事实成立投支持，事实不成立投反对，证据不足投保留。"
+                       "稿件无需赞成每条待判命题。不要把稿件未采纳某命题作为退回理由。\n")
+        return (
+            "你只投自己的票。逐项核验口径、金额、建议和反例，重大错误退回，关键疑点保留，"
+            "稿件依据充分才可同意。待判命题独立于整稿，反对命题不必否决整稿。\n稿件指纹 " + j["seal"] + "\n稿件正文\n" + j["draft"]
+            + "\n待判命题（可能错误）\n"
+            + "\n".join(p["id"] + " " + p["text"] + " " + _refs(p["ids"]) for p in props)
+            + "\n" + compact + "只写纯文本，第一行必须以‘同意｜’‘保留｜’‘退回｜’之一直接开头，接整稿具体理由。"
+            + ("随后按系统指定编号逐项回应异议，每项独占一行，切勿回应他席编号。"
+               if revised else "初审没有异议编号，勿写任何D编号。")
+            + f"最后{len(props)}行，按顺序每个命题一行，行首用对应P编号。"
+            "每行格式为 P编号 支持或反对或保留 [S编号] 实质依据。三种立场只能写一个词。"
+            "支持即认同命题字面意义。每项只用所列来源，事实比较须引全部来源，"
+            "其他判断至少引一份。分别用方括号。理由限30字，说明对应机制或条件，"
+            "不能只复述命题。无需重复金额。不加标题、序号、项目符号或额外段落。"
+        )
+    message = (
+        "独立审议同一稿件。重大错误退回，重要疑点保留。整稿与分项独立投票，不替他席表态。\n"
+        "稿件指纹 "
+        + j["seal"]
+        + "\n稿件正文\n"
+        + j["draft"]
+        + "\n以下是待判断的独立命题，未必成立。请依据原文逐条判断。\n"
+        + "\n".join(x["id"] + " " + x["text"] + " " + _refs(x["ids"]) for x in props)
+        + f"\n仅输出{len(props) + 1}行。首行写整稿票，同意｜理由、保留｜理由、退回｜理由 三选一，"
+        "理由60字内，如有反馈请含自己的D编号。随后每个P编号各一行，格式为 P编号 立场 [S编号] 具体依据。"
+        "立场三选一 支持、反对、保留。引用该项对应的真实资料编号，逐个写方括号。依据限25字，说明判断原因或决策条件，不加标题。"
+    )
+
+    if j.get("delivery_version") == 2:
+        message = message.replace("首行写整稿票，", "首行直接以选择词开头，不写票名。")
+    if j.get("continuation"):
+        message += ("\n第一行仅写一个整稿选择及理由，若有自己的D编号就在该行写全。"
+                    "后续每项至少引该命题末尾所列的一条原文。不得仅引用授权选段。"
+                    "条件判断与实际结果分开，未核实的判断可以保留。")
+    if quality.active(j):
+        message += ("\n支持表示赞同命题原句，含否定词时不要反选。请自查立场与理由是否相符。"
+                    "事实比较须引用两边来源，判断须引所列来源之一。只能逐个写[S1][S2]形式。"
+                    "D编号仅列本人收到的全部异议，无则省略。")
+    if j.get("evidence_review_version") == 1:
+        message += ("\n首行只能以 同意｜ 或 保留｜ 或 退回｜ 开头，随后写理由。"
+                    "分项选择词不得用作整稿票。按原单位核实金额，先核对小数点。")
+        if not j.get("review", {}).get("revised"):
+            message += "本轮初审没有D编号，勿自行编造。"
+    return message
+
+
+def ballot_lines(raw, panel):
+    """Recover omitted newlines only for a complete, ordered set of explicit votes.
+
+    Never rewrite the receipt or infer a position from the overall vote. A
+    second overall choice or an ambiguous boundary invalidates the reading.
+    """
+    if panel.get("ballot_reader_version") != 2:
+        return raw
+    if len(re.findall(r"(?:同意|保留|退回)\s*[｜|:：]", raw)) > 1:
+        return ""
+    if not re.search(r"。[ \t]*[｜|]?[ \t]*P[1-4]", raw):
+        return raw
+    ids = [p["id"] for p in panel.get("propositions", [])]
+    if not ids or re.findall(r"P[0-9]+", raw) != ids:
+        return ""
+    split = re.sub(
+        r"(?<=。)[ \t]*[｜|]?[ \t]*(?=P[1-4]\s+(?:支持|反对|保留)\s*\[S[1-9]\d*\])",
+        "\n", raw,
+    )
+    if list(parse_positions(split)) != ids:
+        return ""
+    return split
+
+
+def normalized_line(raw):
+    """Accept a literal header or labelled issue notes, never a second ballot."""
+    lines = [s.strip() for s in raw.splitlines() if s.strip()]
+    if not lines:
+        return ""
+    header = re.sub(
+        r"^整稿(?:票)?[：: \t]*(?=(?:同意|保留|退回)\s*[|｜:：])", "", lines[0]
+    )
+    notes = []
+    for s in lines[1:]:
+        if _MARK.match(s):
+            continue
+        if re.fullmatch(r"D[1-9]\d*\s*[：:].+", s) and not re.search(
+            r"(?:同意|保留|退回)\s*[｜|]", s
+        ):
+            notes.append(s)
+        else:
+            return "不明确的多行回票"
+    if len(notes) != len({n.split("：")[0].split(":")[0].strip() for n in notes}):
+        return "重复的争议答复"
+    return " ".join([header, *notes])
+
+
+def main_line(raw):
+    lines = [s.strip() for s in raw.strip().splitlines() if s.strip()]
+    if len(lines) > 1 and all(_MARK.match(s) for s in lines[1:]):
+        return lines[0]
+    return raw
+
+
+def parse_positions(raw):
+    """No implicit assent from the main ballot. Ignore repeated claim identifiers."""
+    found = defaultdict(list)
+    for line in raw.splitlines():
+        line = line.strip().replace("**", "")
+        m = _MARK.match(line)
+        if not m:
+            continue
+        bucket = found["P" + m[1]]
+        body = line[m.end() :].strip()
+        vote = _POS.match(body)
+        if not vote or re.search(
+            r"(?:支持|反对|保留)\s*[、/或|｜]\s*(?:支持|反对|保留)|\bP[1-9]", body
+        ):
+            bucket.append(None)
+            continue
+        detail = body[vote.end() :].strip(" \t|｜:：、，,")
+        refs = list(dict.fromkeys("S" + i for i in _REF.findall(detail)))
+        reason = _REF.sub("", detail)
+        reason = re.sub(r"[\[【（(][,，、\s]*[\]】）)]", "", reason).strip(
+            " \t|｜:：、，,。."
+        )
+        if (
+            len(re.sub(r"\W", "", reason)) < 4
+            or reason in {"具体依据", "具体理由", "资料充分", "证据充分", "依据充分"}
+            or (
+                vote[1] == "支持"
+                and re.search(
+                    "不支持|不能支持|不足以支持|不应支持|明确反对|建议保留", reason
+                )
+            )
+        ):
+            bucket.append(None)
+        else:
+            bucket.append(dict(choice=vote[1], reason=detail, refs=refs))
+    return {k: vs[0] for k, vs in found.items() if len(vs) == 1 and vs[0]}
+
+
+def _verified_ballots(run):
+    import joint_engine as je
+    from joint_provider import matches_model
+
+    j = run["joint"]
+    revised = j.get("review", {}).get("revised")
+    phase = "复审" if revised else "表决"
+    calls = j["calls"][26 if revised else 19 :]
+    counts = Counter(c.get("response_id_hash") for c in j["calls"])
+    for i, seat in enumerate(j["roster"]):
+        name = seat["name"]
+        votes = [v for v in j["votes"] if v["seat"] == name]
+        receipts = [c for c in calls if c["seat"] == name]
+        if len(votes) != 1 or len(receipts) != 1:
+            continue
+        v, c = votes[0], receipts[0]
+        if not (
+            c.get("code") == "ok"
+            and c["phase"] == phase
+            and c["seal"] == v["seal"] == j["seal"]
+            and c.get("response_id_hash")
+            and counts[c["response_id_hash"]] == 1
+            and c.get("usage", {}).get("total_tokens", 0) > 0
+            and c["requested"] == seat["model"]
+            and matches_model(name, c["actual"])
+            and matches_model(name, c["requested"])
+            and c["response_hash"] == je.digest(v["raw"])
+        ):
+            continue
+        prompt, visible = je._prompt(run, phase, i)
+        if c["available"] == visible and c["prompt_hash"] == je.digest(prompt):
+            yield name, parse_positions(ballot_lines(v["raw"], j)), set(visible)
+
+
+def decisions(j, ballots):
+    output = []
+    for prop in j["propositions"]:
+        positions = []
+        for seat in j["roster"]:
+            name = seat["name"]
+            entries, visible = ballots.get(name, ({}, set()))
+            item = entries.get(prop["id"])
+            if not item:
+                positions.append(
+                    dict(
+                        seat=name,
+                        choice="未确认",
+                        reason="未取得唯一、完整且可核对的分项意见",
+                        refs=[],
+                        valid=False,
+                    )
+                )
+                continue
+            refs = set(item["refs"])
+            required = set(prop["ids"])
+            valid = refs <= visible and (
+                required <= refs if prop["factual"] else bool(required & refs)
+            )
+            if quality.active(j):
+                flag = quality.depth_issue(j, prop, item, visible, name)
+                positions.append(dict(seat=name, valid=not flag, **item, issue=flag))
+            else:
+                positions.append(dict(seat=name, valid=valid, **item))
+        valid = [p["choice"] for p in positions if p["valid"]]
+        same = valid[0] if len(valid) == 6 and len(set(valid)) == 1 else ""
+        # A contradiction of a verified comparison cannot overturn the underlying table.
+        consensus = (
+            same if same == "支持" or (same == "反对" and not prop["factual"]) else ""
+        )
+        output.append(dict(**prop, consensus=consensus, positions=positions))
+    return output
+
+
+def _render(run, rows, items):
+    data = {r["kind"]: r for r in rows}
+    sections = []
+
+    def section(title, lines):
+        if lines:
+            sections.append(dict(title=title, text="\n\n".join(lines)))
+
+    def line(x):
+        return f"{x['text']} {_refs(x['ids'])}\n{x['method']}"
+
+    quotes = {"market_share", "cash_cause", "hedge"}
+    numeric = [r for r in rows if r["kind"] not in quotes and not r["kind"].startswith("cross_")]
+    if run["joint"].get("cross_version") == 1:
+        from joint_cross import section as cross_section
+        if comparison := cross_section(run["joint"]):
+            sections.append(comparison)
+    order = (
+        "revenue",
+        "profit",
+        "other",
+        "cash",
+        "collections",
+        "cash_delta",
+        "overseas_share",
+        "overseas_margin",
+    )
+    numeric.sort(
+        key=lambda r: order.index(r["kind"]) if r["kind"] in order else len(order)
+    )
+    section(
+        "行业数据" if {"industry", "industry_values"} & data.keys() else "财务与经营数据",
+        [line(r) for r in numeric],
+    )
+    comparisons = [
+        x for x in ratios(run) if set(x["ids"]) <= {s for r in rows for s in r["ids"]}
+    ]
+    section(
+        "盈利能力与现金转化",
+        [r["title"] + "　" + line(r) + "\n" + r["boundary"] for r in comparisons],
+    )
+    bounds = [line(r) for r in rows if r["kind"] in quotes]
+    exceptions = [x for x in facts(run) if not x["verified"]]
+    bounds += ["原值核对有差异，单列待查　" + line(r) for r in exceptions]
+    if "market_share" in data and "overseas_share" in data:
+        bounds.append(
+            "境外收入占比以公司总营收为分母。海外动力电池使用量市占率以该海外市场的总使用量为分母，两者不能相减来衡量竞争力。"
+            + _refs(data["market_share"]["ids"] + data["overseas_share"]["ids"])
+        )
+    if {"collections", "revenue"} <= data.keys() and all(
+        data[k].get("percent") for k in ("collections", "revenue")
+    ):
+        diff = Decimal(data["collections"]["percent"]) - Decimal(
+            data["revenue"]["percent"]
+        )
+        if diff:
+            bounds.append(
+                f"销售收款增速比营收增速{'低' if diff < 0 else '高'} {abs(diff):.2f} 个百分点（按展示增速相减）。收款可能包含税款或跨期回款，不能据此断言账期变化。"
+                + _refs(data["collections"]["ids"] + data["revenue"]["ids"])
+            )
+    if "cash" in data and "hedge" in data:
+        bounds.append(
+            "套期损益是损益口径。归因到经营现金流还需逐笔结算时间、现金流分类及对应经营收付明细。现有金额不能直接当作经营现金流增量。"
+            + _refs(data["hedge"]["ids"] + data["cash"]["ids"])
+        )
+    section("原文解释与证据边界", bounds)
+
+    def position(p):
+        note = (
+            "（金额与复算结果冲突，待澄清，不计入共识）"
+            if p.get("issue") == "amount" else
+            "（票面与理由可能相反，待该席澄清，不计入共识）"
+            if p.get("issue") == "conflict" else
+            "（缺少实质依据，不计入共识）"
+            if p.get("issue") == "basis" else
+            "（引用未满足核对条件，不计入共识）"
+            if not p["valid"] and p["choice"] != "未确认"
+            else ""
+        )
+        return f"{p['seat']} · {p['choice']}{note}　{p['reason']}"
+
+    common = [i for i in items if i["consensus"]]
+    debates = [i for i in items if not i["consensus"]]
+    section(
+        "六席共同结论",
+        [
+            f"{i['id']}　六席一致{i['consensus']}以下命题　{i['text']} {_refs(i['ids'])}\n"
+            + "\n".join(position(p) for p in i["positions"])
+            for i in common
+        ]
+        or ["本轮没有达到六席逐项一致且引用齐全条件的命题。上列已核数据可独立使用。"],
+    )
+    for i in debates:
+        count = Counter(p["choice"] if p["valid"] else "待核" for p in i["positions"])
+        tally = "　".join(
+            f"{k} {count[k]} 席" for k in ("支持", "反对", "保留", "待核") if count[k]
+        )
+        section(
+            "分歧与未决判断 · " + i["id"],
+            [
+                "待判断命题　" + i["text"] + " " + _refs(i["ids"]),
+                tally,
+                *[position(p) for p in i["positions"]],
+            ],
+        )
+    next_steps = []
+    industry = next((x for x in rows if x["kind"] in ("industry", "industry_values")), None)
+    if quality.active(run["joint"]) and industry:
+        next_steps.append(
+            "核对公报指标的统计范围和可比基期，再结合订单、库存、成交价格及企业份额检验需求假设。"
+            + _refs(industry["ids"])
+        )
+    if "cash" in data:
+        next_steps.append(
+            "经营预算　把销售收款、采购付款和税费分别做月度预测，再与应收账款账龄及票据到期结构勾稽。若收款增速持续落后于收入，按账期延长重算资金缺口。"
+            + _refs(data["cash"]["ids"])
+        )
+    if "overseas_margin" in data:
+        next_steps.append(
+            "海外投资　按工厂核对锁定订单、投产节奏、单位物流成本和汇率敞口。用订单覆盖率下降及本币升值分别做压力测试，核实项目现金回报后再决定扩产节奏。"
+            + _refs(data["overseas_margin"]["ids"])
+        )
+    if next_steps:
+        section("下一步核查", ["以下为后续核查建议，未纳入会签。", *next_steps])
+    key = {r["kind"]: r for r in comparisons}
+    summary = " ".join(
+        key[k]["text"] + _refs(key[k]["ids"])
+        for k in ("growth_gap", "cash_share")
+        if k in key
+    )
+    if not summary:
+        summary = rows[0]["text"] + " " + _refs(rows[0]["ids"])
+    summary += (
+        f" 本轮有 {len(common)} 项六席共识，{len(debates)} 项未形成可引用的共识。"
+    )
+    if not items:
+        summary += " 本轮仅交付核实材料，未取得可逐项审议的命题。"
+    return dict(
+        title=run["joint"]["target"] + " · 研究报告",
+        status="分项研究报告已交付" if common else "仅交付可核对部分",
+        summary=summary,
+        sections=sections,
+        decisions=items,
+        verified=rows,
+        exceptions=exceptions,
+        comparisons=comparisons,
+    )
+
+
+def build(run):
+    """Do not promote a stale project, a partial checkpoint or unsealed drafts."""
+    import joint_engine as je
+    import joint_revision as jr
+    from providers import ServiceError
+
+    try:
+        j = run.get("joint") or {}
+        review = j.get("review") or {}
+        if (
+            j.get("delivery_version") == 2
+            and review.get("stage") == "stopped"
+            and not review["revised"]
+            and run.get("status") == "partial"
+            and jr._original_ok(run)
+            and j["votes"] == review["first"]["votes"]
+        ):
+            original = dict(j, **review["first"], calls=j["calls"][:25])
+            original.pop("review")
+            return build(
+                dict(
+                    run,
+                    joint=original,
+                    sources=run["sources"][: original["source_count"]],
+                )
+            )
+        if (
+            j.get("delivery_version") not in (1, 2)
+            or j["route"] != "cloud"
+            or run.get("data_stale")
+            or run.get("status") not in ("completed", "partial")
+            or not run.get("report")
+            or run["report"] != j["draft"]
+            or j["seal"] != je.digest(je._selection(run))
+            or len(j["roster"]) != 6
+            or len({s["name"] for s in j["roster"]}) != 6
+        ):
+            return None
+        review = j.get("review")
+        if review and (
+            not review["revised"]
+            or review["stage"] != "done"
+            or not jr._original_ok(run)
+            or review["packet_hash"] != jr._packet_hash(run)
+        ):
+            return None
+        if len(j["calls"]) != (32 if review else 25):
+            return None
+        if "cross_version" in j:
+            from joint_cross import for_run
+            if type(j["cross_version"]) is not int or j["cross_version"] != 1 or for_run(run) != j["checks"]:
+                return None
+        if "decision_version" in j:
+            from joint_decision import active as decisions_active
+            if not decisions_active(run) or "professional_version" not in j or not j.get("professional_basis"):
+                return None
+        if "professional_version" in j:
+            from joint_professional import active
+            if not active(run) or j.get("cross_version") != 1:
+                return None
+        rows = list(_usable(run))
+        if not rows:
+            return None
+        _, visible = je._prompt(run, "复审" if review else "表决", 0)
+        if j["propositions"] != propositions(run, visible):
+            return None
+        ballots = {
+            name: (entries, visible)
+            for name, entries, visible in _verified_ballots(run)
+        }
+        report = _render(run, rows, decisions(j, ballots))
+        if j.get("research_depth_version") in (1, 2):
+            from joint_depth import report_sections
+
+            report["sections"][:0] = report_sections(run, visible)
+        if quality.active(j):
+            first = quality.issues(j, first=True) if review else []
+            latest = quality.issues(j)
+            report["ballot_checks"] = dict(initial=first, current=latest)
+            lines = [f"{row['phase']}　{row['seat']} {row['proposition']}　{row['question']}"
+                     for row in first + latest]
+            if lines:
+                report["sections"].append(dict(title="票面核对与澄清", text="\n\n".join([
+                    "首轮原票保留备查。仅当本次立场、理由与资料编号均符合要求时，分项票才计入共识。",
+                    *lines,
+                ])))
+        if j.get("continuation"):
+            from joint_continuation import enrich
+
+            enrich(run, report, visible)
+        if j.get("professional_version") == 1:
+            from joint_professional import sections as professional_sections
+            report["sections"].extend(professional_sections(run))
+        return report
+    except (
+        KeyError,
+        IndexError,
+        TypeError,
+        ValueError,
+        InvalidOperation,
+        ServiceError,
+    ):
+        return None
+
+
+def readback(run):
+    """Read old responses again without amending any historical vote or seal."""
+    import joint_engine as je
+
+    j = run["joint"]
+    if (
+        j.get("delivery_version") != 1
+        or run.get("status") not in ("completed", "partial")
+        or run.get("data_stale")
+    ):
+        return []
+    if j["seal"] != je.digest(je._selection(run)) or not build(run):
+        return []
+    trusted = {name for name, _, _ in _verified_ballots(run)}
+    results = []
+    for vote in j["votes"]:
+        if vote["seat"] not in trusted:
+            continue
+        choice, reason = je._parse(vote["raw"], review=j.get("review"), version=2)
+        results.append(
+            dict(
+                seat=vote["seat"], original=vote["choice"], choice=choice, reason=reason
+            )
+        )
+    return results
