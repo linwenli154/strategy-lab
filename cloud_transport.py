@@ -22,8 +22,7 @@ _BASE = 'https://' + _HOST + '/api/v1'
 _SEGMENT = r'[a-z0-9][a-z0-9.-]{0,110}'
 _MODEL = _SEGMENT + '/' + _SEGMENT
 _KEY_FIELDS = {'limit', 'limit_remaining', 'limit_reset', 'include_byok_in_limit',
-               'is_free_tier', 'usage', 'usage_daily', 'usage_weekly', 'usage_monthly',
-               'byok_usage', 'byok_usage_daily',
+               'is_free_tier', 'usage', 'byok_usage', 'byok_usage_daily',
                'byok_usage_weekly', 'byok_usage_monthly', 'expires_at'}
 
 

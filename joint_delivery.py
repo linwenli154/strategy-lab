@@ -204,6 +204,29 @@ _CLAIM_LINE = re.compile(
 )
 
 
+def _cited_header(raw, panel):
+    """A standalone choice followed by source-led lines, before all P rows."""
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if not lines or lines[0] not in ("同意", "保留", "退回"):
+        return raw
+    ids = [p["id"] for p in panel.get("propositions", [])]
+    if not ids or len(lines) < len(ids) + 2:
+        return raw
+    notes, rows = lines[1:-len(ids)], lines[-len(ids):]
+    if not all(re.fullmatch(rf"{p}\s+(支持|反对|保留)\s+\[S[1-9][0-9]*\].+", row)
+               for p, row in zip(ids, rows)):
+        return raw
+    visible = set(panel["publication"].get("visible", []))
+    for note in notes:
+        if (not re.fullmatch(r"(?:\[S[1-9][0-9]*\])+\s*[^\s].+", note)
+                or not {"S" + n for n in _REF.findall(note)} <= visible
+                or re.search(r"同意|退回|保留|[｜|]|[DP][0-9]+",note)):
+            return raw
+    if any(re.search(r"同意|退回|[｜|]|[DP][0-9]+",row.split("]",1)[1]) for row in rows):
+        return raw
+    return "\n".join([lines[0] + "｜" + " ".join(notes), *rows])
+
+
 def ballot_lines(raw, panel):
     """Recover omitted newlines only for a complete, ordered set of explicit votes.
 
@@ -213,6 +236,8 @@ def ballot_lines(raw, panel):
     if panel.get("ballot_reader_version") != 2:
         return raw
     reader = panel.get("publication", {}).get("section_reader")
+    if panel.get("refresh") and panel.get("line_recount") == 1:
+        raw = _cited_header(raw, panel)
     if reader in ("first-1", "revision-1"):
         # Only normalize the *label* of an explicit, numbered secondary
         # response. Keep the header and all reasons subject to conflict checks.

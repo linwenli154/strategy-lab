@@ -483,6 +483,8 @@ def render_running(p):
 def downloads(p):
     report=workspace_report(p); selected=current_or_retained_report(p)
     stamp=(selected['run']['id'],selected['data_version'],selected['retained'])
+    if (selected["run"].get("joint") or {}).get("line_recount"):
+        stamp=(*stamp, "cited1")
     if reviews:=selected['run'].get('reviews'):
         stamp=(*stamp,reviews[-1]['digest'])
     report_downloads(p,report,stamp)
@@ -1115,6 +1117,14 @@ def _project_status(p):
 
 def _project(p):
     pid = p['id']
+    current = p.get('run') or {}
+    if (current.get('joint') or {}).get('refresh') and current.get('status') == 'partial':
+        from joint_publication import recount_refresh
+        counted = recount_refresh(current)
+        if counted and st.button('用原始回执复核分行票（不调用模型）', key='line_check_' + current['id']):
+            p['run'] = counted
+            checkpoint()
+            st.rerun()
     st.html(f'<div class="sl-project"><div class="sl-meta"><span>项目编号 {pid}</span>'
             f'<span class="sl-state">{escape(_project_status(p))}</span></div>'
             f'<h1>{escape(p["question"])}</h1></div>')
@@ -1192,7 +1202,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261223.40.5">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261223.40.6">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

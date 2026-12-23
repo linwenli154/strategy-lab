@@ -40,6 +40,8 @@ def freeze(run, memo, visible):
     # never changes the text, the prompt, or the identity of the manuscript.
     if j["route"] == "cloud" and j.get("delivery_version") == 2 and not j.get("review"):
         j["ballot_reader_version"] = 2
+        if j.get("refresh"):
+            j["line_recount"] = 1
     sections = compose(run, memo, visible)
     if "refresh" in j:
         # Send the exact authored answer to all six reviewers. Place it
@@ -321,6 +323,35 @@ def check(run):
         return None
 
 
+def recount_refresh(run):
+    """A derived ballot reading only. Check the immutable receipts before and after."""
+    from joint_engine import _finish, parse_vote
+    j = run.get("joint") or {}
+    if (not j.get("refresh") or j.get("line_recount") or run.get("status") != "partial"
+            or j.get("ballot_reader_version") != 2 or not check(run)):
+        return None
+    copy = deepcopy(run)
+    j = copy["joint"]
+    j["line_recount"] = 1
+    changed = False
+    for v in j["votes"]:
+        new, reason = parse_vote(v["raw"], j)
+        if new != v["choice"]:
+            if v["choice"] != "无效" or new not in ("同意","退回","保留"):
+                return None
+            v.update(choice=new, reason=reason)
+            changed = True
+    if not changed:
+        return None
+    j["gaps"] = [g for g in j["gaps"] if not g.startswith("票面待核")]
+    _finish(copy)
+    copy["completed_at"] = run["completed_at"]
+    if (not check(copy) or j["calls"] != run["joint"]["calls"] or j["seal"] != run["joint"]["seal"]
+            or copy["report"] != run["report"]):
+        return None
+    return copy
+
+
 def recount_original(run):
     """Re-read authenticated first-round receipts in a separate export copy.
 
@@ -365,7 +396,10 @@ def delivery(run):
         from joint_engine import parse_vote
 
         legacy = dict(j)
-        legacy.pop("ballot_reader_version")
+        if j.get("line_recount"):
+            legacy.pop("line_recount")
+        else:
+            legacy.pop("ballot_reader_version")
         for v in j["votes"]:
             old, _ = parse_vote(v["raw"], legacy, review=j.get("review"))
             if old != v["choice"]:
