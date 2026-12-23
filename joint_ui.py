@@ -506,6 +506,9 @@ def appendix(run):
         lines = [f"基于第 {a['base_version']} 版公开底稿。上版审议指纹 {a['parent_seal']}",
                  "本轮重新读取公开资料，结合本次选段修订。未重复上版的独立分析和讨论，不沿用旧票。",
                  "上版背景（不作本轮证据）　" + j["context"]]
+        if a.get("archive_sha256"):
+            lines[0] = (f"导入第 {a['base_version']} 版。原稿所列审议指纹 {a['parent_seal']}。"
+                        "仅作追溯，未核验历史回执。上版文件 SHA256 " + a["archive_sha256"])
         lines.extend(row["topic"] + "　" + ("、".join(row["ids"]) or "没有新增摘录") for row in a["log"])
         lines.extend(seat["name"] + "　" + seat["model"] for seat in j["roster"])
         sections.append(dict(title="上版依据与本轮补查", text="\n\n".join(lines)))

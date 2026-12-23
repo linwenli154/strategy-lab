@@ -50,7 +50,6 @@ def start(p, base, question, part):
     """Prepare a new job on a copy. Previous private texts and votes never transfer."""
     from research_workspace import start_research
     from joint_ui import followup_context
-    from joint_refresh_sources import tasks
     if not base or not part or candidate(p, question) is not base:
         p["workspace_error"] = "找不到同一主体可核对的公开底稿，请重新选择。"
         return False
@@ -73,18 +72,81 @@ def start(p, base, question, part):
     j.update(parent=base["id"], context=engine.clean(followup_context(base), 440),
              version=1 + max(h["joint"]["version"] for h in work["run_history"]
                              if h.get("joint", {}).get("target") == old["target"]), public_archive=[])
+    if not _prepare(work, old["version"], old["seal"]):
+        p["workspace_error"] = work["workspace_error"]
+        return False
+    p.update(work)
+    return True
+
+
+def archive_summary(blob):
+    """Extract a visible, bounded note, never executable state or vote receipts."""
+    import hashlib
+    invalid = "请使用从研究页导出的单家上市公司年度联合研究报告（Markdown）。"
+    if not isinstance(blob, bytes) or not 0 < len(blob) <= 1500000:
+        raise ValueError(invalid)
+    try:
+        text = blob.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeError:
+        raise ValueError(invalid) from None
+    title = re.match(r"^# ([^\n<>]{2,46}（[0-9]{6}） 20[0-9]{2}年) · 联合研究报告\n", text)
+    version = re.search(r"(?m)^数据版 [^\n]{1,90}?第 ([1-9][0-9]{0,3}) 版 · ", text[:350])
+    seals = re.findall(r"(?m)^审议指纹 ([0-9a-f]{64}) *$", text)
+    section = re.search(r"(?m)^## (?:核心结论与决策条件|补查后的判断与行动条件) *\n", text[:2200])
+    if not title or not version or len(seals) != 1 or not section or "## 联合会签与版本\n" not in text:
+        raise ValueError(invalid)
+    body = text[section.end():].split("\n## ", 1)[0].strip()
+    note = re.sub(r"\[S([0-9]+)\]", r"〔上版来源\1〕", body)
+    note = engine.clean(note, 420)
+    if not note or re.search(r"[\x00-\x1f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", note):
+        raise ValueError(invalid)
+    engine.validate_input(title[1], [note])
+    return dict(target=title[1], base_version=int(version[1]), parent_seal=seals[0],
+                archive_sha256=hashlib.sha256(blob).hexdigest(), context=note)
+
+
+def from_download(blob, question, text, selection, *, consent):
+    """An import starts a separate project with one explicit grant and fresh sources."""
+    from research_workspace import new_workspace_project, start_research
+    if consent is not True or not question.strip() or not selection.strip() or len(selection) > 540 or selection not in text:
+        raise ValueError("请确认问题、连续原文选段和本轮授权。")
+    history = archive_summary(blob)
+    part = "指定原文\n" + selection
+    engine.validate_input(question, [part])
+    p = new_workspace_project("ai", question)
+    if not start_research(p, question, consent=True, joint_parts=(part,)):
+        raise ValueError(p.get("workspace_error") or "暂时无法开始复审。")
+    run = p["run"]
+    j = run.get("joint", {})
+    if (run["status"] != "running" or j.get("route") != "cloud" or not j.get("auto_review")
+            or j.get("publication_version") != 1 or not j.get("private")
+            or j.get("target") != history["target"] or len(run["sources"]) != 1
+            or run["sources"][0].get("excerpt") != part or not run["sources"][0].get("joint_upload")):
+        raise ValueError("请在问题中写明与报告一致的企业、代码和年度。未发出请求。")
+    j.update(parent="导入稿 " + history["parent_seal"][:12], context=history["context"],
+             version=history["base_version"] + 1, public_archive=[])
+    if not _prepare(p, history["base_version"], history["parent_seal"], history["archive_sha256"]):
+        raise ValueError(p["workspace_error"])
+    return p
+
+
+def _prepare(p, version, seal, archive_sha256=None):
+    from joint_refresh_sources import tasks
+    run = p["run"]
+    j = run["joint"]
     plan = tasks(run)
     if not j["context"] or not 1 <= len(plan) <= 6:
         p["workspace_error"] = "请明确单一上市公司和年度，无法定位本轮公开原文。"
         return False
-    j["refresh"] = dict(protocol=1, parent_seal=old["seal"], base_version=old["version"],
+    j["refresh"] = dict(protocol=1, parent_seal=seal, base_version=version,
                         tasks=plan, log=[])
+    if archive_sha256:
+        j["refresh"]["archive_sha256"] = archive_sha256
     run.update(stage="补查公开原文 · " + plan[0]["topic"])
     # Tighten the existing policy. No extra tools or extra paid calls.
     for policy in (run["config"], run["resume_policy"]):
         policy["max_model_calls"] = min(7, policy["max_model_calls"])
         policy["max_tools"] = min(len(plan), policy["max_tools"])
-    p.update(work)
     return True
 
 
@@ -243,6 +305,8 @@ def valid_inputs(run):
         and j["context"] and "review" not in j and a["protocol"] == 1
         and not any(j[g] for g in ("findings", "queries", "challenges", "search_log"))
         and j["version"] > a["base_version"]
+        and ("archive_sha256" not in a or (re.fullmatch("[0-9a-f]{64}", a["archive_sha256"])
+             and j["parent"] == "导入稿 " + a["parent_seal"][:12] and j["version"] == a["base_version"] + 1))
         and re.fullmatch("[0-9a-f]{64}", a["parent_seal"]) and a["parent_seal"] != j["seal"]
         and len(a["log"]) == len(a["tasks"]) and 1 <= len(a["tasks"]) <= 6
         and sources[0].get("joint_upload") and sources[0].get("content_hash")==engine.digest(sources[0]["excerpt"])

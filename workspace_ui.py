@@ -180,6 +180,61 @@ def _research_from_originals(question, request, *, analyse):
     begin('ai', question, p=p, submit=analyse)
 
 
+def _download_review():
+    from joint_runtime import settings
+    import joint_refresh
+    if not (settings() or {}).get('auto_review'):
+        return
+    with st.expander('从已下载的报告继续研究'):
+        st.caption('单家上市公司年度报告。新项目只接续你确认的摘要，不继承历史核验与投票。')
+        md = st.file_uploader('上版联合研究报告（Markdown）', type=['md'], key='archive_markdown')
+        if not md:
+            return
+        try:
+            blob = md.getvalue()
+            history = joint_refresh.archive_summary(blob)
+        except ValueError as exc:
+            st.warning(str(exc))
+            return
+        st.caption(history['target'] + f" · 导入第 {history['base_version']} 版 · 以下摘要只作背景")
+        st.code(history['context'], language=None)
+        key = 'archive_' + history['archive_sha256']
+        extra = st.file_uploader('上传补充资料（TXT）', type=['txt'], key=key+'_extra')
+        if not extra:
+            return
+        if not 0 < extra.size <= 65536:
+            st.warning('请上传不超过 64 KB 的非空文本。')
+            return
+        try:
+            text = extra.getvalue().decode('utf-8-sig').replace('\r\n','\n')
+        except UnicodeError:
+            st.warning('请用 UTF-8 编码保存补充资料。')
+            return
+        key += hashlib.sha256(text.encode()).hexdigest()
+        st.code(text, language=None)
+        selection = st.text_area('本轮交给六席的连续选段', max_chars=540, key=key+'_selection').strip()
+        question = st.text_area('补查问题', value=history['target']+'，结合选段复核上版建议，哪些条件会改变判断？',
+                                key=key+'_question', max_chars=800).strip()
+        if not selection or not question:
+            return
+        if selection not in text:
+            st.warning('请从上方原文中选取连续的一段。')
+            return
+        from joint_engine import digest
+        st.caption('重新查公开原文，主笔修订一次，六席各复审一次。只发送上方摘要、所选片段和问题，选段随报告保存。')
+        grant = st.checkbox('允许六家云端模型仅本轮使用以上摘要和选段', key=key+digest([selection, question]))
+        if st.button('补查并复审上版报告', key=key+'_go', disabled=not grant):
+            try:
+                p = joint_refresh.from_download(blob, question, text, selection, consent=grant)
+            except ValueError as exc:
+                st.warning(str(exc))
+                return
+            save_project(p)
+            st.session_state.workspace_input_error = ''
+            checkpoint()
+            st.rerun()
+
+
 def public_input():
     ready, on_device = _inference_notice(public=True)
     question = _question('ai', '你想研究什么？', '例如，2025 年全国快递行业的快递业务量和同比增速是多少？')
@@ -883,6 +938,9 @@ def _launch(p, running):
     joint=not local and not p.get('research_case') and settings() and (run.get('joint') or not run)
     if run.get('joint') and run.get('status')=='partial':
         return
+    if (run.get('joint') or {}).get('refresh'):
+        st.caption('如需再次复审，请重新选择上版报告及本轮选段并授权。')
+        return
     if not joint and not inference_options('local' if local or p.get('research_case') else 'public')[0]:
         st.caption('AI 暂不可用。项目内计算、补充资料和现有报告仍可使用。')
         return
@@ -1134,7 +1192,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261223.40.4">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261223.40.5">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):
@@ -1198,6 +1256,7 @@ def render_workspace():
     elif kind == 'ai':
         from case_ui import home_entry
         from example_ui import home
+        _download_review()
         home()
         home_entry()
     checkpoint()
