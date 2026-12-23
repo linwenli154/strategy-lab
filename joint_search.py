@@ -410,6 +410,7 @@ class SearchSession:
         self._visitor = visitor_id
         self._cache = {}
         self._failures = {}
+        self._later_read = {}
         self._lock = Lock()
 
     def __call__(self, question, query, *, limit=3):
@@ -424,6 +425,7 @@ class SearchSession:
             query = joint_supplement.investment_focus(query)
         end = monotonic() + _MAX_SECONDS
         turn, calls, results = uuid4().hex, 0, []
+        document_reads = set()
 
         def remaining():
             left = end - monotonic()
@@ -447,6 +449,8 @@ class SearchSession:
                                 and original_url(url)) else 4_000_000
             kwargs['max_bytes'] = min(kwargs.get('max_bytes', 4_000_000), cap)
             try:
+                if kwargs.get('data') is None and original_url(url):
+                    document_reads.add(url)
                 return request(official_request, url, **kwargs)
             except ServiceError as exc:
                 # A single article's socket deadline is distinct from the
@@ -458,6 +462,17 @@ class SearchSession:
                 raise
 
         def cached(key, fetch):
+            # A short outage on the first seat must not poison every later
+            # seat. Only a known public original may get one further read on
+            # another lookup. No replay of a directory POST or access refusal.
+            if self._later_read.get(key) and self._later_read[key] != turn and key in self._failures:
+                self._later_read[key] = None
+                try:
+                    self._cache[key] = fetch()
+                    self._failures.pop(key)
+                except ServiceError as exc:
+                    self._failures[key] = exc.code
+                    raise
             if key in self._failures:
                 raise ServiceError('本轮无法取得该来源。', code=self._failures[key])
             if key not in self._cache:
@@ -470,6 +485,11 @@ class SearchSession:
                 except ServiceError as exc:
                     if not exc.code.startswith(('usage_', 'free_', 'lookup_')):
                         self._failures[key] = exc.code
+                        if (key in document_reads
+                                and exc.code in ('network_error', 'official_incomplete', 'timeout')
+                                and not exc.http_status and not any(exc.diagnostics.values())
+                                and len(self._later_read) < 2):
+                            self._later_read[key] = turn
                     raise
             return self._cache[key]
 
@@ -487,7 +507,7 @@ class SearchSession:
                 return SourceReader(timeout=remaining(), transport=transport).read(row['url'])
             from joint_recovery import managing_reads
 
-            if managing_reads():
+            if managing_reads() or row['url'] in self._later_read:
                 # The active recovery guard already covers this exact download.
                 return read()
             try:

@@ -204,6 +204,8 @@ def _receipt_matches(j, seat, phase, raw, seal=None):
 
 def _ballot(manuscript, seat, *, panel=None):
     """The view, vote count and download all use the same manuscript-bound vote."""
+    from joint_delivery import receipt_panel
+
     votes = [v for v in manuscript["votes"] if v["seat"] == seat]
     if not votes:
         return "待表决", ""
@@ -211,7 +213,7 @@ def _ballot(manuscript, seat, *, panel=None):
         return "无效", "投票重复或与本稿不符。"
     raw = votes[0]["raw"]
     j = panel or manuscript
-    choice, reason = parse_vote(raw, j, review=manuscript.get("review"))
+    choice, reason = parse_vote(raw, receipt_panel(j, seat), review=manuscript.get("review"))
     review = j.get("review", {})
     if raw and review.get("rulings"):
         phase = "复审" if manuscript is j and review["revised"] else "表决"
@@ -710,6 +712,9 @@ def _attachment(p):
     grant = st.checkbox("允许" + recipients + "仅在本轮使用上述选段", key=key + digest([part, j["route"]]))
     reuse = _reuse_choice(p, part)
     busy = run["status"] in ("running", "paused", "needs_clarification")
+    from joint_runtime import capacity_message
+    blocked = capacity_message() if not busy and j.get("route") == "cloud" else ""
+    short = None
     if not busy and not reuse and j.get("auto_review") and j.get("route") == "cloud":
         from joint_refresh import candidate, start
         base = candidate(p, q)
@@ -718,7 +723,10 @@ def _attachment(p):
             st.caption(f"可直接修订 {old['target']} 第 {old['version']} 版（{old['seal'][:10]}）。"
                        "重新补查公开原文，结合这次选段和上版公开报告修订一次，六席重新会签。"
                        "不重复讨论，不发送此前上传的资料，最多 7 次模型调用。")
-            if st.button("补查并复审上版报告", key=key+"refresh"+old["seal"], disabled=not grant):
+            short = capacity_message(refresh=True)
+            if short:
+                st.info(short)
+            if st.button("补查并复审上版报告", key=key+"refresh"+old["seal"], disabled=not grant or bool(short)):
                 if start(p, base, q, part):
                     st.rerun()
                 st.error(p["workspace_error"])
@@ -726,10 +734,12 @@ def _attachment(p):
             st.caption("需要六席从头研究并重新讨论时，选择下方按钮。")
     if busy:
         st.caption("已保存上传资料。等当前轮结束或点击停止研究后，即可携带选段发起新一轮。")
+    if blocked and blocked != short:
+        st.caption("从头研究暂不可用。" + blocked)
     if st.button(
         "带上资料重新研究",
         key=key + "submit",
-        disabled=busy or not grant or not q.strip(),
+        disabled=busy or bool(blocked) or not grant or not q.strip(),
         type="primary",
     ):
         if start_research(p, q, consent=True, joint_parts=(part,), reuse_private=reuse):

@@ -190,9 +190,19 @@ def current_or_retained_report(p):
             return dict(run=draft, question=draft['question'], retained=False, interrupted_review=True,
                         materials=[m['name'] for m in p.get('materials', [])], data_version=p.get('data_version', 0))
         return None
+    joint = run.get('joint') or {}
+    if (run.get('status') in ('failed', 'cancelled', 'paused') and joint.get('publication_version') == 1
+            and joint.get('route') == 'cloud' and 'review' not in joint):
+        # A supplemental ballot must never displace the last completed edition.
+        if previous := _remember_successful_report(p):
+            return {**previous, 'retained': True}
+        from joint_publication import interrupted_draft
+        if draft := interrupted_draft(run):
+            return dict(run=draft, question=draft['question'], retained=False, interrupted_ballot=True,
+                        materials=[m['name'] for m in p.get('materials', [])], data_version=p.get('data_version', 0))
+        return None
     if run.get('report') and (run.get('status') in ('completed','complete') or run.get('report_supported') is True):
         question = p.get('submitted_question',p['question'])
-        joint = run.get('joint') or {}
         if joint.get('delivery_version') in (1, 2) or joint.get('publication_version') == 1:
             question = run.get('question') or question
         return {'run':run,'question':question,
@@ -962,6 +972,11 @@ def advance_research(p, visitor_id):
         from engine import record_service_error
         record_service_error(run,error)
         run.update(status='failed',error=safe_error(error))
+        if run.get('joint'):
+            from joint_runtime import explain
+            if notice := explain(getattr(error, 'code', '')):
+                p['workspace_error'] = run['error'] = notice
+                return
         p['workspace_error']=run['error'] if run.get('error_code') in {
             'free_rate_limit', 'free_request_limit', 'usage_cost_limit','usage_blocked',
             'usage_unavailable', 'local_busy', 'local_runtime_error','input_limit',
@@ -1023,7 +1038,17 @@ def workspace_report(p):
         if not delivery and run['joint'].get('professional_version') == 1:
             from joint_professional import sections as professional_sections
             sections[1:1] = professional_sections(run)
-        sections.extend(joint_appendix(run))
+        appendix_sections = joint_appendix(run)
+        if selected.get('interrupted_ballot') and run['joint'].get('refresh'):
+            # The full-edition appendix requires all seven refresh calls. This
+            # path has independently checked every returned ballot in order.
+            receipts = {v['seat']: v['raw'] for v in run['joint']['votes'] if v['raw']}
+            for section in appendix_sections:
+                if section['title'] == '复审回票原文':
+                    section['text'] = redact('\n\n'.join(
+                        seat['name'] + '\n' + receipts.get(seat['name'], '无可核对的回票')
+                        for seat in run['joint']['roster']))
+        sections.extend(appendix_sections)
     if run.get('panel'):
         from independent_panel import appendix, reading_notes, verified_report
         if not verified_report(run) or redact(selected['question']).strip() != run['panel']['question']:
@@ -1069,6 +1094,11 @@ def workspace_report(p):
         label = '修订稿' if run['joint']['review']['revised'] else '首稿'
         sections.insert(0, dict(title='报告完成情况', text=f'复审中断，{label}尚未签发。'
                                '仅供核查已取得的资料和表决记录，未返回的票不计为同意。'))
+    elif selected.get('interrupted_ballot'):
+        label = '补充修订稿' if run['joint'].get('refresh') else '首稿'
+        received = sum(bool(v['raw']) for v in run['joint']['votes'])
+        sections.insert(0, dict(title='报告完成情况', text=f'会签中断，{label}尚未签发。'
+                               f'已收到 {received}/6 份完整回复，未返回或无效的票不计为同意。仅供核查。'))
     elif not delivery and run.get('joint') and run.get('status')!='completed':
         sections.insert(0,dict(title='报告完成情况',text='本版尚未签发，请先复核逐席意见、证据与待核事项。'))
     elif not delivery and run.get('status') not in ('completed','complete'):

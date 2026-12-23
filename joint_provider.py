@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import threading
+from time import monotonic
 
 import cloud_catalog as catalog
 import cloud_transport as wire
@@ -29,6 +30,16 @@ _INIT_LOCK = threading.Lock()
 _MAX_BYTES = 17_000
 _OVERHEAD = 1_000
 _REVIEW_INPUT = 20_000
+# Rounded input high water marks across the archived company and industry
+# turns. Claude/Gemini tokenized the same Chinese materials more expansively.
+# These are estimates of SETTLED requests; the next request always uses
+# the full per-call input ceiling when computing admission headroom.
+_PLAN_INPUTS = {
+    '检索': (512, 512), '分析': (3072, 3840), '讨论': (3584, 4608),
+    '主笔': (4352, 4352), '表决': (4096, 5120),
+    '修订': (5120, 5120), '复审': (5120, 6400),
+}
+_RECENT_PLAN = None
 _SENSITIVE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]')
 
 
@@ -179,10 +190,46 @@ def _account(config):
     return data
 
 
+def _scope(config):
+    return 'joint-v1-' + hashlib.sha256(config._key.encode()).hexdigest()
+
+
+def _limits(config):
+    return dict(global_daily_limit=100, visitor_daily_limit=100, max_model_calls=1_000_000,
+                max_cost_usd=config.budget_usd, daily_cost_usd=config.budget_usd)
+
+
+def _capacity_code(exc):
+    return {'free_rate_limit': 'turn_daily_limit', 'usage_cost_limit': 'turn_budget',
+            'turn_busy': 'turn_busy', 'turn_expired': 'turn_expired'}.get(exc.code, 'ledger_unavailable')
+
+
+def availability(config, slots):
+    """Local hint only. Do not create a ledger or contact a supplier on page view."""
+    if type(config) is not _Config or not config.allow_public:
+        return ''
+    path = service_usage.workspace_directory() / 'joint-usage.sqlite3'
+    marker = path.with_name('.' + path.name + '.initialized')
+    if not path.exists() and not marker.exists():
+        return ''
+    try:
+        scope = _scope(config)
+        recent = _RECENT_PLAN
+        planned = None
+        if recent and recent[0] == scope and monotonic() < recent[1]:
+            planned = recent[2].get(slots)
+        book = UsageLedger(path, create=False)
+        book.check_model_turn(scope, 'server', 'lifetime', _limits(config),
+                              calls=slots, planned_usd=planned)
+    except ServiceError as exc:
+        return _capacity_code(exc)
+    return ''
+
+
 def _ledger(config, account):
     # Reuse the ledger's non-resetting per-run cap across *all* visitors and
     # turns. A ticket lacking a verified receipt retains the full reservation.
-    scope = 'joint-v1-' + hashlib.sha256(config._key.encode()).hexdigest()
+    scope = _scope(config)
     path = service_usage.workspace_directory() / 'joint-usage.sqlite3'
     with _INIT_LOCK:
         try:
@@ -193,6 +240,78 @@ def _ledger(config, account):
     if previous['blocked'] or previous['charged_usd'] < account['usage']:
         raise CloudError('account_mismatch')
     return ledger, scope
+
+
+def _plan(rows, auto_review, refresh):
+    """Reserve peak simultaneous liability, not 32 simultaneous dispatches.
+
+    The engine runs one call at a time. Include earlier expected receipts
+    (with full output caps) plus the *entire* next per-call reservation.
+    Unusually large prior bills still meet the hard checks on every send.
+    """
+    if refresh and not auto_review:
+        raise CloudError('service_changed')
+    seats = {r['family']: r for r in rows}
+    phases = [] if refresh else ['检索', '分析', '讨论', '主笔', '表决']
+    if auto_review:
+        phases.extend(['修订', '复审'])
+    bound = _REVIEW_INPUT if auto_review else MAX_INPUT
+    settled = peak = Decimal(0)
+    count = 0
+    micro = Decimal('0.000001')
+    for phase in phases:
+        for family in (('GPT',) if phase in ('主笔', '修订') else _COUNTS):
+            row = seats[family]
+            extended, extra = _extension(row, auto_review)
+            output = extra if f'任务：{phase}\n' in extended else MAX_OUTPUT
+            inputs = _PLAN_INPUTS[phase][family in ('Claude', 'Gemini')]
+            reserve = token_cost(row, bound, output).quantize(micro, rounding=ROUND_CEILING)
+            peak = max(peak, settled + reserve)
+            settled += token_cost(row, inputs, output).quantize(micro, rounding=ROUND_CEILING)
+            count += 1
+    return count, peak
+
+
+def _cache_plans(scope, rows, auto_review):
+    """Cache only an expiring local price hint. Never authorize with it."""
+    global _RECENT_PLAN
+    amounts = {}
+    for refresh in ([False, True] if auto_review else [False]):
+        count, peak = _plan(rows, auto_review, refresh)
+        amounts[count] = float(peak)
+    _RECENT_PLAN = (scope, monotonic() + 300, amounts)
+
+
+def admit_turn(client, run):
+    """A lease belongs to a live in-memory client only, never to an imported project."""
+    if not isinstance(client, _Client):
+        return
+    with client._lock:
+        if client._hold or client._stopped or run['joint'].get('calls'):
+            raise CloudError('service_changed')
+        count, planned = _plan(client._rows.values(), client._config.auto_review, 'refresh' in run['joint'])
+        if run['config'].get('max_model_calls') != count:
+            raise CloudError('service_changed')
+        try:
+            client._hold = client._ledger.hold_model_turn(
+                client._scope, 'server', 'lifetime', _limits(client._config),
+                calls=count, planned_usd=float(planned))
+        except ServiceError as exc:
+            raise CloudError(_capacity_code(exc)) from None
+
+
+def release_turn(client):
+    """Release unused capacity only. On storage failure expiration is the backstop."""
+    if not isinstance(client, _Client):
+        return
+    with client._lock:
+        if client._hold:
+            client._stopped = True
+            try:
+                client._ledger.release_model_turn(client._hold)
+                client._hold = None
+            except ServiceError:
+                pass
 
 
 def make_client(config, *, operator=False):
@@ -210,6 +329,7 @@ def make_client(config, *, operator=False):
         ledger, scope = _ledger(config, _account(config))
         if _eligible(rows, config._key) != frozenset(_COUNTS):
             raise CloudError('model_access')
+        _cache_plans(scope, rows, config.auto_review)
         return _Client(config, rows, ledger, scope)
     except CloudError:
         raise
@@ -248,6 +368,7 @@ class _Client:
         self.models = {family: self._rows[family]['model'] for family in _COUNTS}
         self._ledger = ledger
         self._scope = scope
+        self._hold = None
         self._lock = threading.Lock()
         self._responses = set()
         self._dispatched_phases = set()
@@ -287,22 +408,30 @@ class _Client:
             raise CloudError('insufficient')
         # UsageLedger rounds reservations up to whole microdollars. The
         # provider cap remains authoritative across servers and restarts.
-        cfg = dict(global_daily_limit=100, visitor_daily_limit=100, max_model_calls=1_000_000,
-                   max_cost_usd=self._config.budget_usd, daily_cost_usd=self._config.budget_usd)
-        try:
-            ticket = self._ledger.reserve(self._scope, 'server', 'lifetime', 'model', cfg,
-                                          reserved_usd=float(reserve))
-        except Exception:
-            raise CloudError('joint_limit') from None
+        def reserve_request():
+            try:
+                return self._ledger.reserve(self._scope, 'server', 'lifetime', 'model',
+                                            _limits(self._config), reserved_usd=float(reserve),
+                                            hold=self._hold)
+            except ServiceError as exc:
+                raise CloudError(_capacity_code(exc) if self._hold else 'joint_limit') from None
+
+        # A handshake may be retried without any billable request. For
+        # admitted jobs convert one held slot into a ticket at the boundary
+        # *after* connection and *before* transmitting a model request.
+        ticket = None if self._hold else reserve_request()
         sent = False
         progress = None
         settlement = dict(error_code='joint_unavailable')
 
         def dispatch():
-            nonlocal sent, progress
+            nonlocal sent, progress, ticket
             if sent:
                 raise CloudError('duplicate')
             wire._step_seconds()
+            if ticket is None:
+                ticket = reserve_request()
+                wire._step_seconds()
             if on_send is not None:
                 try:
                     on_send()
@@ -361,7 +490,8 @@ class _Client:
             if not sent:
                 settlement['cost_usd'] = 0
             try:
-                self._ledger.finish(ticket, **settlement)
+                if ticket is not None:
+                    self._ledger.finish(ticket, **settlement)
             except Exception:
                 self._stopped = True
                 settlement['error_code'] = 'settlement_unavailable'

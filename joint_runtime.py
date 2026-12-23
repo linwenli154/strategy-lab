@@ -90,6 +90,46 @@ def _create(route, config, visitor):
     return client, SearchSession(visitor)
 
 
+_NOTICES = {
+    "turn_daily_limit": "今天剩余的调用次数不够完成这一轮。可先保存问题，北京时间次日零点后再试。",
+    "turn_busy": "有其他研究正在使用本轮所需的额度。请稍后再试，已有报告仍可下载。",
+    "turn_budget": "当前可用额度不足以完成这一轮。请联系网站维护者，已有报告仍可下载。",
+    "turn_expired": "本轮中断时间过长，未使用的额度已释放。请查看已保留的研究进度。",
+    "ledger_unavailable": "暂时无法核对研究额度，已暂停新的调用。请联系网站维护者。",
+    "account_mismatch": "研究额度需要重新核对，已暂停新的调用。请联系网站维护者。",
+    "insufficient": "研究服务余额不足，已停止调用。请联系网站维护者。",
+    "preflight_unavailable": "暂时无法连接研究服务，尚未发出研究请求。请稍后再试。",
+}
+
+
+def explain(code):
+    return _NOTICES.get(code, "")
+
+
+def capacity_message(*, refresh=False):
+    """Read-only hint. Admission on the worker remains authoritative."""
+    route, cfg = _resolve()
+    if route != "cloud":
+        return ""
+    from joint_provider import availability
+
+    slots = 7 if refresh else (32 if getattr(cfg, "auto_review", False) else 25)
+    return explain(availability(cfg, slots))
+
+
+def _release(services):
+    from joint_provider import release_turn
+    release_turn(services[0])
+
+
+def discard(run, visitor):
+    if (run.get("joint") or {}).get("route") == "cloud":
+        with _LOCK:
+            entry = _LIVE.pop((visitor, run["id"], "cloud"), None)
+        if entry:
+            _release(entry[2])
+
+
 def advance(p, visitor):
     from joint_engine import step
     from joint_recovery import advance_step, preflight
@@ -120,14 +160,18 @@ def advance(p, visitor):
     now = monotonic()
     # The existing task pool serializes steps for the same visitor. Do not
     # block other visitors while preflighting a cloud key or loading weights.
+    retired = []
     with _LOCK:
         for k, entry in list(_LIVE.items()):
             if now - entry[0] > 900 or (k[0] == visitor and k != key):
-                _LIVE.pop(k)
+                retired.append(_LIVE.pop(k)[2])
         active = _LIVE.get(key)
         if active and active[1] != epoch:
-            _LIVE.pop(key)
-            raise ServiceError("授权发生改变。", code="service_changed")
+            retired.append(_LIVE.pop(key)[2])
+    for old in retired:
+        _release(old)
+    if active and active[1] != epoch:
+        raise ServiceError("授权发生改变。", code="service_changed")
     cloud = route == "cloud"
     if cloud and active and active[3] != _checkpoint(p):
         raise ServiceError("当前资料或进度与已保存的研究不一致，请重新开始。", code="service_changed")
@@ -152,7 +196,12 @@ def advance(p, visitor):
     if active:
         services = active[2]
     elif cloud:
-        services = preflight(run, lambda: _create(route, config, visitor), validate=validate)
+        def create_turn():
+            from joint_provider import admit_turn
+            pair = _create(route, config, visitor)
+            admit_turn(pair[0], run)
+            return pair
+        services = preflight(run, create_turn, validate=validate)
     else:
         services = _create(route, config, visitor)
     try:
@@ -162,6 +211,7 @@ def advance(p, visitor):
             # otherwise unchanged checkpoint after the first provider reply.
             run["metrics"].setdefault("model_switches", 0)
             run["joint"]["preflight"] = True
+            run["joint"]["isolate_timeout"] = 1
             run["stage"] = "六席授权与费用核对完成"
             run["revision"] += 1
         elif cloud:
@@ -171,12 +221,17 @@ def advance(p, visitor):
     except Exception:
         with _LOCK:
             _LIVE.pop(key, None)
+        _release(services)
         raise
     pin = _checkpoint(p) if cloud and run["status"] == "running" else None
+    retired = []
     with _LOCK:
         if run["status"] == "running":
             while len(_LIVE) >= 32 and key not in _LIVE:
-                _LIVE.pop(next(iter(_LIVE)))
+                retired.append(_LIVE.pop(next(iter(_LIVE)))[2])
             _LIVE[key] = monotonic(), epoch, services, pin
         else:
             _LIVE.pop(key, None)
+            retired.append(services)
+    for old in retired:
+        _release(old)

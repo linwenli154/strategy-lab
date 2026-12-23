@@ -295,7 +295,7 @@ def advance(run, client, searcher):
         run["stage"] = "补充资料复审 · " + j["roster"][i+1]["name"]
 
 
-def valid_inputs(run):
+def valid_inputs(run, *, interrupted=False):
     from joint_cross import for_run
     j = run["joint"]
     a = j["refresh"]
@@ -316,7 +316,8 @@ def valid_inputs(run):
         and j["checks"] == for_run(run)
         and sources[0]["id"] in engine._ref_ids(j["draft"])
         and _originals(run).intersection(engine._ref_ids(j["draft"]))
-        and len(j["calls"]) == 7 and j["calls"][0].get("response_id_hash")
+        and (1 <= len(j["calls"]) <= 7 if interrupted else len(j["calls"]) == 7)
+        and j["calls"][0].get("response_id_hash")
         and j["calls"][0].get("prompt_hash") == engine.digest(prompt(run, "修订")[0])
         and all(c["code"] != "ok" or c.get("response_id_hash") for c in j["calls"])
     )

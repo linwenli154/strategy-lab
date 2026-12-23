@@ -158,6 +158,9 @@ class BackgroundJobs:
                     self.tasks.abandon(p, job.visitor)
                 job.stopped.set()
             self._retire(job)
+            if p['run'].get('joint') and p['run'].get('status') != 'paused':
+                from joint_runtime import discard
+                discard(p['run'], job.visitor)
 
     def detach(self, p, library):
         """Revoke/delete without accepting a worker result that raced the action."""

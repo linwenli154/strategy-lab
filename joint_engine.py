@@ -219,6 +219,18 @@ def scoped_study(p, text, study):
 
     scope = study["scope"]
     prior = (p.get("run") or {}).get("study", {}).get("scope", {})
+    # The short name or bare ticker of the same listed subject is a
+    # continuation. Never use substring matching or override a new entity,
+    # group, pair, explicit different ticker or exchange conflict.
+    named = re.fullmatch(r"(.+)（([0-9]{6})）", prior.get("label", ""))
+    if (named and prior.get("kind") == "listed" and not prior.get("options")
+            and not prior.get("requires_pair") and len(prior.get("subjects", [])) == 1
+            and scope.get("kind") in ("listed", "company") and not scope.get("options")
+            and not scope.get("requires_pair") and len(scope.get("subjects", [])) == 1
+            and scope["label"] in named.groups()
+            and not re.search("改为|改成|换成|切换|转向|换到|改看|比较|对比|集团口径", text)
+            and all(code == named[2] for code in re.findall(r"(?<!\d)\d{6}(?!\d)", text))):
+        return study_for(p, text, selected=dict(prior, origin="inherited"))
     # A business dimension or pronoun in a revision is not a new entity.
     if (
         prior.get("subjects")
@@ -855,11 +867,24 @@ def _call(run, client, i, phase):
                 metrics["actual_reported_usd"] = round(
                     metrics["actual_reported_usd"] + receipt["cost"], 10
                 )
+        # A single missing response must not erase the other five seats.
+        # This request stays charged at the reserved amount and is never replayed.
+        # The writer cannot be substituted and a second unknown result stops us.
+        from cloud_transport import CloudError
+        isolated = (
+            sent and j["route"] == "cloud" and j.get("preflight") is True
+            and j.get("isolate_timeout") == 1 and phase in ("检索", "分析", "讨论", "表决", "复审")
+            and isinstance(exc, CloudError) and code in ("timeout", "network_error")
+            and exc.usage is None and not exc.actual_model
+            and not any(c.get("unconfirmed") for c in j["calls"][:-1])
+        )
+        if isolated:
+            record["unconfirmed"] = True
         if (
             not sent
             or record["code"] in _FAIL
             or (
-                j["route"] == "cloud"
+                j["route"] == "cloud" and not isolated
                 and record["code"]
                 not in (
                     "http_429",

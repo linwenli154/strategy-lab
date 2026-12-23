@@ -244,7 +244,7 @@ def issues(j, *, first=False):
     """Return structured issues bound to the exact phase, seat and original claim."""
     if not active(j):
         return []
-    from joint_delivery import ballot_lines, parse_positions
+    from joint_delivery import ballot_lines, parse_positions, receipt_panel
 
     review = j.get("review") or {}
     prior = first and "first" in review
@@ -270,7 +270,7 @@ def issues(j, *, first=False):
     result = []
     for vote in panel["votes"]:
         seat, raw = vote["seat"], vote["raw"]
-        raw = ballot_lines(raw, dict(j, **panel) if prior else j)
+        raw = ballot_lines(raw, receipt_panel(dict(j, **panel) if prior else j, seat))
 
         def add(key, code, choice=""):
             result.append(
@@ -332,12 +332,12 @@ def address(j, seat):
     first = (j.get("review") or {}).get("first") or {}
     if not first.get("propositions"):
         return ""
-    from joint_delivery import ballot_lines, parse_positions
+    from joint_delivery import ballot_lines, parse_positions, receipt_panel
 
     old = next((v for v in first["votes"] if v["seat"] == seat), None)
     if not old:
         return ""
-    entries = parse_positions(ballot_lines(old["raw"], dict(j, **first)))
+    entries = parse_positions(ballot_lines(old["raw"], receipt_panel(dict(j, **first), seat)))
     previous = {p["text"]: p["id"] for p in first["propositions"]}
     current = {p["id"]: p for p in j.get("propositions", [])}
     mapped = {

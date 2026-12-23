@@ -335,6 +335,9 @@ def resolve_scope(question, previous=None, *, local=False, case=None):
     previous = previous if previous and not (previous.get('options') or previous.get('requires_pair')) else {}
     if previous:
         text = _PRIOR_REFERENCE.sub('', text).lstrip(' ,。;:')
+        # Follow-up verbs may otherwise become part of the issuer before
+        # a ticker ("沿用苏泊尔（002032）" would start an unrelated project).
+        text = re.sub(r'^(?:请|继续|仍然|还是|再|\s)*(?:沿用|延续|承接)\s*', '', text)
     if set(previous.get('subjects', [])) & {_GROUP, _LISTED}:
         if re.fullmatch(r'(?:那|再看|改为|换成|改看|看)?(?:上市公司|上市主体|集团)(?:合并)?(?:口径)?(?:呢)?[?。]?', text):
             return _scope('group', _GROUP) if '集团' in text else _scope('listed', _LISTED)

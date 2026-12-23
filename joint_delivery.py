@@ -227,6 +227,82 @@ def _cited_header(raw, panel):
     return "\n".join([lines[0] + "｜" + " ".join(notes), *rows])
 
 
+def receipt_panel(panel, seat):
+    """Scope a replay to its own seat, even for identical model output."""
+    if (panel.get("publication") or {}).get("section_reader") in ("first-2", "revision-2"):
+        return dict(panel, calls=[c for c in panel.get("calls", []) if c.get("seat") == seat])
+    return panel
+
+
+def _cited_sections(lines, panel, original):
+    """Read a split choice only for a complete, unambiguous, receipted ballot."""
+    from joint_engine import digest
+    from joint_review import ballot_problem, requests_return
+
+    pub = panel["publication"]
+    revised = pub["section_reader"] == "revision-2"
+    phase = "复审" if revised else "表决"
+    fingerprint = digest(original)
+    receipts = [
+        c for c in panel.get("calls", [])
+        if c.get("phase") == phase and c.get("code") == "ok"
+        and c.get("seal") == panel.get("seal") and c.get("response_hash") == fingerprint
+    ]
+    # The engine reads a reply before appending its vote. Two models can
+    # submit identical prose even though they received different D numbers.
+    pending = [r for r in receipts if not any(v["seat"] == r["seat"] for v in panel.get("votes", []))]
+    if len(pending) == 1:
+        receipts = pending
+    props = panel.get("propositions", [])
+    if not receipts or not props or len(lines) < len(props) + 2:
+        return ""
+    visible = set(pub.get("visible", [])).intersection(pub.get("citable", []))
+    for receipt in receipts:
+        visible.intersection_update(receipt.get("available", []))
+    # A first edition can be replayed with the second edition's review still
+    # in scope. Never import later sources, D numbers or instructions into it.
+    rulings = panel.get("review", {}).get("rulings", []) if revised else []
+    middle, rows = lines[1:-len(props)], lines[-len(props):]
+    start = next((i for i, row in enumerate(middle) if row.startswith("D")), len(middle))
+    notes, dispositions = middle[:start], middle[start:]
+    if not notes or not all(re.match(r"^\[S[1-9][0-9]*\]", note) for note in notes):
+        return ""
+    if not all(re.match(r"^D[1-9][0-9]*\s*[:：]", row) for row in dispositions):
+        return ""
+    for receipt in receipts:
+        expected = [r["id"] for r in rulings if r["seat"] == receipt["seat"]]
+        if re.findall(r"D[0-9]+", original) != expected or not quality._addressed(
+            "\n".join(dispositions), set(expected)
+        ):
+            return ""
+    ids = [p["id"] for p in props]
+    if ids != [f"P{i + 1}" for i in range(len(props))] or re.findall(r"P[0-9]+", original) != ids:
+        return ""
+    for row in lines[1:]:
+        refs = ["S" + m[1] for m in quality.SOURCE_REF.finditer(row)]
+        plain = re.sub(r"\s+", "", quality.SOURCE_REF.sub("", row))
+        if (len(refs) != len(set(refs)) or not set(refs) <= visible
+                or re.search(r"[\[\]｜|]|[Ss]\d|同意|退回|(?:拒绝|不予|无法|不能)通过", plain)
+                or lines[0] == "同意" and requests_return(plain)):
+            return ""
+    explanations = [quality.SOURCE_REF.sub("", note) for note in notes]
+    for plain in explanations:
+        if "保留" in plain or len(re.sub(r"\W", "", plain)) < 4:
+            return ""
+    if ballot_problem(" ".join(explanations)):
+        return ""
+    entries = parse_positions("\n".join(rows))
+    for prop, row in zip(props, rows):
+        if not re.fullmatch(rf"{prop['id']}\s+(支持|反对|保留)\s+\[S[1-9][0-9]*\].+", row):
+            return ""
+        item = entries.get(prop["id"])
+        if (not item or re.search(r"保留|明确反对|明确支持", item["reason"])
+                or not set(item["refs"]) <= set(prop["ids"])
+                or quality.depth_issue(panel, prop, item, visible, receipts[0]["seat"])):
+            return ""
+    return "\n".join([lines[0] + "｜" + " ".join(notes), *dispositions, *rows])
+
+
 def ballot_lines(raw, panel):
     """Recover omitted newlines only for a complete, ordered set of explicit votes.
 
@@ -238,13 +314,18 @@ def ballot_lines(raw, panel):
     reader = panel.get("publication", {}).get("section_reader")
     if panel.get("refresh") and panel.get("line_recount") == 1:
         raw = _cited_header(raw, panel)
-    if reader in ("first-1", "revision-1"):
+    if reader in ("first-1", "revision-1", "first-2", "revision-2"):
+        original = raw
         # Only normalize the *label* of an explicit, numbered secondary
         # response. Keep the header and all reasons subject to conflict checks.
         # Ownership, coverage and evidence are checked independently per seat.
-        if reader == "revision-1":
+        if reader in ("revision-1", "revision-2"):
             raw = _DISPOSITION.sub(r"\1：\2，", raw)
         raw = _CLAIM_LINE.sub(r"\1 \2 ", raw)
+        if reader in ("first-2", "revision-2"):
+            lines = [line.strip() for line in raw.splitlines() if line.strip()]
+            if lines and lines[0] in ("同意", "保留", "退回"):
+                return _cited_sections(lines, panel, original)
     if len(re.findall(r"(?:同意|保留|退回)\s*[｜|:：]", raw)) > 1:
         return ""
     if not re.search(r"。[ \t]*[｜|]?[ \t]*P[1-4]", raw):
@@ -360,7 +441,7 @@ def _verified_ballots(run):
             continue
         prompt, visible = je._prompt(run, phase, i)
         if c["available"] == visible and c["prompt_hash"] == je.digest(prompt):
-            yield name, parse_positions(ballot_lines(v["raw"], j)), set(visible)
+            yield name, parse_positions(ballot_lines(v["raw"], receipt_panel(j, name))), set(visible)
 
 
 def decisions(j, ballots):

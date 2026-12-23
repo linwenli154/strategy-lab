@@ -31,6 +31,14 @@ def _qualitative(memo):
     return sections or [dict(title="定性判断与依据", text=memo)]
 
 
+def _citable(run, visible):
+    """Only verified public excerpts in this edition, never a search snippet."""
+    from joint_professional import _sources
+
+    eligible = {row["id"] for row in _sources(run)}
+    return [sid for sid in visible if sid in eligible]
+
+
 def freeze(run, memo, visible):
     """Freeze once, before any vote. Store the model response separately."""
     from joint_manuscript import compose
@@ -79,7 +87,13 @@ def freeze(run, memo, visible):
         j["publication"]["ballot_protocol"] = 3
         # The reader is covered by the edition fingerprint. Never reinterpret
         # an archived receipt with newer rules when reopening a project.
-        j["publication"]["section_reader"] = "revision-1" if j.get("review", {}).get("revised") else "first-1"
+        edition = "revision" if j.get("review", {}).get("revised") else "first"
+        # A refresh has its own archived recount protocol. A new ordinary
+        # edition can read a separate source-led explanation of the vote.
+        version = 2 if "refresh" not in j and j.get("ballot_reader_version") == 2 else 1
+        j["publication"]["section_reader"] = f"{edition}-{version}"
+        if version == 2:
+            j["publication"]["citable"] = _citable(run, j["publication"]["visible"])
     if qualitative:
         j["publication"]["qualitative"] = True
     if j.get("context") and j["route"] == "local":
@@ -190,8 +204,9 @@ def _edition(run):
     return _first_run(run)
 
 
-def _check(run):
+def _check(run, *, interrupted=False):
     from joint_engine import digest, _selection, _prompt, parse_vote
+    from joint_delivery import receipt_panel
 
     j = run["joint"]
     pub = j["publication"]
@@ -208,20 +223,33 @@ def _check(run):
         or run.get("report") != j["draft"]
         or body(pub["sections"]) != j["draft"]
         or j["seal"] != digest(_selection(run))
+        or (pub.get("section_reader") in ("first-2", "revision-2")
+            and pub.get("citable") != _citable(run, pub["visible"]))
     ):
         return None
     review = j.get("review", {})
     revised = bool(review.get("revised"))
     refresh = "refresh" in j
+    # A paused ballot can be read only as a draft. Keep the ordinary publication
+    # and signing path strict, including for completed jobs from older releases.
+    if interrupted and (
+        run.get("status") not in ("failed", "cancelled", "paused")
+        or j["route"] != "cloud" or "review" in j or j.get("signed") or run.get("report_supported")
+        or j["phase"] != (7 if refresh else 5) or j["pos"] != len(j["votes"])
+        or len(j["votes"]) >= 6
+    ):
+        return None
     if refresh:
         from joint_refresh import valid_inputs
-        if not valid_inputs(run):
+        if not valid_inputs(run, interrupted=interrupted):
             return None
     n = 7 if refresh else 32 if revised else 25
     calls = j["calls"]
+    # A request can fail after dispatch, before a ballot record is appended.
+    expected = n - 6 + len(j["votes"])
     if (
-        len(calls) != n
-        or len(j["votes"]) != 6
+        (not interrupted and (len(calls) != n or len(j["votes"]) != 6))
+        or (interrupted and len(calls) not in (expected, expected + 1))
         or len(j["roster"]) != 6
         or len({s["model"] for s in j["roster"]}) != 6
         or len({s["name"] for s in j["roster"]}) != 6
@@ -274,25 +302,38 @@ def _check(run):
                 item = j[group][i]
                 if item["seat"] != name or (
                     rec["code"] == "ok" and rec["response_hash"] != digest(item["text"])
-                ):
+                ) or (interrupted and rec["code"] != "ok" and item["text"]):
                     return None
-        vote = j["votes"][i]
+        if interrupted and n - 6 + i >= len(calls):
+            continue
         rec = calls[n - 6 + i]
         phase = "复审" if revised or refresh else "表决"
         if (
-            vote["seat"] != name
-            or rec["phase"] != phase
+            rec["phase"] != phase
             or not _credentials(j, rec, name, model)
-            or vote["seal"] != j["seal"]
             or rec["seal"] != j["seal"]
         ):
+            return None
+        if interrupted and i == len(j["votes"]):
+            messages, refs = _prompt(run, phase, i)
+            if (not rec["code"] or rec["code"] == "ok" or rec["prompt_hash"] != digest(messages)
+                    or rec["available"] != refs):
+                return None
+            continue
+        vote = j["votes"][i]
+        if vote["seat"] != name or vote["seal"] != j["seal"]:
             return None
         if rec["code"] != "ok":
             if vote["raw"] or vote["choice"] != "缺票":
                 return None
+            if interrupted:
+                messages, refs = _prompt(run, phase, i)
+                if (rec["prompt_hash"] != digest(messages) or rec["available"] != refs
+                        or parse_vote("", receipt_panel(j, name), review=review) != (vote["choice"], vote["reason"])):
+                    return None
             continue
         messages, refs = _prompt(run, phase, i)
-        choice, reason = parse_vote(vote["raw"], j, review=review)
+        choice, reason = parse_vote(vote["raw"], receipt_panel(j, name), review=review)
         if (
             j["draft"] not in messages[1]["content"]
             or rec["response_hash"] != digest(vote["raw"])
@@ -304,6 +345,11 @@ def _check(run):
         valid += choice in ("同意", "保留", "退回")
         agree += choice == "同意"
     author = calls[n - 7]
+    if interrupted:
+        messages, refs = _prompt(run, "修订" if refresh else "主笔", 0)
+        if (not j["author_raw"].strip() or author["prompt_hash"] != digest(messages)
+                or author["available"] != refs):
+            return None
     if (
         author["phase"] != ("修订" if revised or refresh else "主笔")
         or not _credentials(j, author, j["roster"][0]["name"], j["roster"][0]["model"])
@@ -313,6 +359,18 @@ def _check(run):
     ):
         return None
     return dict(approved=agree == 6, valid_count=valid, yes_count=agree)
+
+
+def interrupted_draft(run):
+    """Verify the sealed manuscript and every existing receipt without creating votes."""
+    try:
+        draft = run["joint"]["draft"]
+        if run.get("report") and run["report"] != draft:
+            return None
+        shown = dict(run, report=draft)
+        return shown if _check(shown, interrupted=True) else None
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, ServiceError):
+        return None
 
 
 def check(run):

@@ -223,7 +223,11 @@ def _download_review():
         from joint_engine import digest
         st.caption('重新查公开原文，主笔修订一次，六席各复审一次。只发送上方摘要、所选片段和问题，选段随报告保存。')
         grant = st.checkbox('允许六家云端模型仅本轮使用以上摘要和选段', key=key+digest([selection, question]))
-        if st.button('补查并复审上版报告', key=key+'_go', disabled=not grant):
+        from joint_runtime import capacity_message
+        blocked = capacity_message(refresh=True)
+        if blocked:
+            st.info(blocked)
+        if st.button('补查并复审上版报告', key=key+'_go', disabled=not grant or bool(blocked)):
             try:
                 p = joint_refresh.from_download(blob, question, text, selection, consent=grant)
             except ValueError as exc:
@@ -238,9 +242,12 @@ def _download_review():
 def public_input():
     ready, on_device = _inference_notice(public=True)
     question = _question('ai', '你想研究什么？', '例如，2025 年全国快递行业的快递业务量和同比增速是多少？')
+    from joint_runtime import settings, capacity_message
+    joint = settings()
+    blocked = capacity_message() if joint else ''
+    if blocked:
+        st.info(blocked)
     with st.container(horizontal=True, vertical_alignment='center', key='ai_actions'):
-        from joint_runtime import settings
-        joint=settings()
         lookup = None if joint else _quick_lookup(question)
         if lookup:
             kind, terms, year = lookup
@@ -257,7 +264,7 @@ def public_input():
                                 type='primary', icon=':material/search:'):
             _research_from_originals(question, lookup, analyse=ready)
         if (ready or not lookup) and st.button('仅用本机模型' if lookup and on_device else '开始研究', key='ai_start',
-                     disabled=not ready, type='secondary' if lookup else 'primary', icon=':material/arrow_forward:'):
+                     disabled=not ready or bool(blocked), type='secondary' if lookup else 'primary', icon=':material/arrow_forward:'):
             begin('ai', question)
 
 
@@ -949,7 +956,11 @@ def _launch(p, running):
     label = '重试研究' if run or p.get('workspace_error') else ('开始分析' if local else '开始研究')
     if run.get('panel_requested'):
         label = '改用单模型研究'
-    if st.button(label, key='retry_' + p['id'], type='primary', disabled=local and not p['material_consent']):
+    from joint_runtime import capacity_message
+    blocked = capacity_message() if joint else ''
+    if blocked and not run.get('joint'):
+        st.info(blocked)
+    if st.button(label, key='retry_' + p['id'], type='primary', disabled=bool(blocked) or (local and not p['material_consent'])):
         start_research(p, p.get('submitted_question'), consent=p.get('material_consent', False))
         st.rerun()
 
@@ -960,6 +971,10 @@ def _followup(p, running):
     local = p['workspace_kind'] == 'local'
     j=(p.get('run') or {}).get('joint') or {}
     reuse=False
+    from joint_runtime import capacity_message
+    blocked = capacity_message() if not running and not local and not p.get('research_case') else ''
+    if blocked and j:
+        st.info(blocked)
     if j and not running:
         if j['private']:
             from joint_ui import _reuse_choice
@@ -978,7 +993,7 @@ def _followup(p, running):
         if mode=='更新报告':
             st.caption('答复会加入待审稿。未重新通过会签前，正式版保持不变。')
     question = st.chat_input('继续追问这个研究…', key='followup_' + p['id'],
-                             disabled=running or (local and not p.get('material_consent')))
+                             disabled=running or bool(blocked) or (local and not p.get('material_consent')))
     if question:
         if linked:
             try:

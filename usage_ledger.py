@@ -20,6 +20,9 @@ from providers import ServiceError
 
 _KINDS = ('model', 'search', 'catalog')
 _SCALE = 1_000_000
+# Longer than the 15 minute resumable-client window. A crashed worker can
+# lose its unused plan, never a ticket already committed before dispatch.
+_HOLD_TTL = 1200
 _SECRET = re.compile(r'(?i)sk-|sk_|tvly-|bearer|password|api[_-]?key|secret|access[_-]?token')
 _UNAVAILABLE = '暂时无法核对调用额度，已停止后续请求。'
 
@@ -157,15 +160,51 @@ class UsageLedger:
                   FROM usage WHERE scope=? AND day=?)
         """, (owner, scope, scope, day)).fetchone()
 
-    def reserve(self, scope, visitor, run, kind, cfg, *, reserved_usd=0):
+    def hold_model_turn(self, scope, visitor, run, cfg, *, calls, planned_usd):
+        """Admit a whole model turn without creating any billable tickets."""
+        if not _count(calls) or not _amount(planned_usd):
+            raise _invalid()
+        return self._reserve(scope, visitor, run, 'model', cfg, planned_usd,
+                             write=True, plan=calls)
+
+    def check_model_turn(self, scope, visitor, run, cfg, *, calls, planned_usd=None):
+        """Read the local headroom before fetching provider quotes."""
+        amount = 0.000001 if planned_usd is None else planned_usd
+        if not _count(calls) or not _amount(amount):
+            raise _invalid()
+        self._reserve(scope, visitor, run, 'model', cfg, amount, write=False, plan=calls)
+
+    def release_model_turn(self, hold):
+        """Free only unused capacity. Settled and in-flight attempts survive."""
+        if not isinstance(hold, str) or not re.fullmatch('[a-f0-9]{32}', hold):
+            raise _invalid()
+        with self._connection(write=True) as db:
+            db.execute('DELETE FROM model_holds WHERE token=?', (hold,))
+
+    @staticmethod
+    def _holds(db, scope, now):
+        # The optional table is created on the first successful admission,
+        # so opening older paid ledgers and read-only checks need no migration.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_holds'").fetchone():
+            return []
+        # The last ticket is already counted in usage. Deduct its provisional
+        # charge here; settlement then restores the unspent estimate atomically.
+        return db.execute("""
+            SELECT h.*, MAX(0, h.planned-COALESCE(u.charged,0)) AS remainder,
+                   u.pending AS pending
+            FROM model_holds h LEFT JOIN usage u ON u.ticket=h.last_ticket
+            WHERE h.scope=? AND h.expires>? AND h.calls>0
+        """, (scope, now)).fetchall()
+
+    def reserve(self, scope, visitor, run, kind, cfg, *, reserved_usd=0, hold=None):
         """Check all caps and commit one attempt before sending anything."""
-        return self._reserve(scope, visitor, run, kind, cfg, reserved_usd, write=True)
+        return self._reserve(scope, visitor, run, kind, cfg, reserved_usd, write=True, hold=hold)
 
     def check(self, scope, visitor, run, kind, cfg, *, reserved_usd=0):
         """Read-only preflight. Always reserve atomically before actual dispatch."""
         self._reserve(scope, visitor, run, kind, cfg, reserved_usd, write=False)
 
-    def _reserve(self, scope, visitor, run, kind, cfg, reserved_usd, *, write):
+    def _reserve(self, scope, visitor, run, kind, cfg, reserved_usd, *, write, plan=None, hold=None):
         if kind not in _KINDS or not isinstance(cfg, dict):
             raise _invalid()
         scope, owner, run = _digest('scope', scope), _digest('owner', visitor), _digest('run', run)
@@ -177,24 +216,61 @@ class UsageLedger:
         daily_budget = _amount(cfg.get('daily_cost_usd', 0), limit=True)
         with self._connection(write=write) as db:
             day = self._day()
+            now = self.clock()
             today = self._today(db, scope, owner, day)
             if today['blocked']:
                 raise ServiceError('费用回执异常，已暂停该服务。', code='usage_blocked')
-            if today['calls'] >= daily or today['visitor_calls'] >= personal:
+            need = plan or 1
+            if today['calls'] + need > daily or today['visitor_calls'] + need > personal:
                 raise ServiceError('今日调用次数已达上限，请明天再试。', code='free_rate_limit')
             # A paused research job crossing midnight still has its original cap.
             calls, charged = db.execute("""
                 SELECT COALESCE(SUM(kind=?), 0), COALESCE(SUM(charged), 0)
                   FROM usage WHERE scope=? AND owner=? AND research=?
             """, (kind, scope, owner, run)).fetchone()
-            if calls >= per_run:
+            if calls + need > per_run:
                 raise ServiceError('本次研究的调用次数已达上限。', code='free_request_limit')
             for used, cap in ((charged, budget), (today['charged'], daily_budget)):
                 if used + amount > cap or (used and used == cap):
                     raise ServiceError('本次研究或今日剩余额度不足，未发送新请求。', code='usage_cost_limit')
+            active = self._holds(db, scope, now)
+            if hold is not None:
+                own = next((h for h in active if h['token'] == hold), None)
+                if (not own or kind != 'model' or own['owner'] != owner
+                        or own['research'] != run or own['pending']):
+                    raise ServiceError('本轮预留已失效，未继续请求。', code='turn_expired')
+                active.remove(own)
+            if active:
+                # A plan crossing midnight still owns its unused capacity.
+                # Run limits apply only to matching owner and research digests.
+                personal_holds = [h for h in active if h['owner'] == owner]
+                run_holds = [h for h in personal_holds if h['research'] == run]
+                if (today['calls'] + need + sum(h['calls'] for h in active) > daily
+                        or today['visitor_calls'] + need + sum(h['calls'] for h in personal_holds) > personal
+                        or (kind == 'model' and calls + need + sum(h['calls'] for h in run_holds) > per_run)
+                        or today['charged'] + amount + sum(h['remainder'] for h in active) > daily_budget
+                        or charged + amount + sum(h['remainder'] for h in run_holds) > budget):
+                    raise ServiceError('其他研究已预留本轮所需额度，请稍后再试。', code='turn_busy')
             if not write:
                 return
             ticket = secrets.token_hex(16)
+            if plan is not None:
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS model_holds (
+                        token TEXT PRIMARY KEY NOT NULL, scope BLOB NOT NULL,
+                        owner BLOB NOT NULL, research BLOB NOT NULL, expires REAL NOT NULL,
+                        calls INTEGER NOT NULL CHECK(calls>=0),
+                        planned INTEGER NOT NULL CHECK(planned>=0), last_ticket TEXT
+                    )
+                """)
+                db.execute('DELETE FROM model_holds WHERE expires<=? OR calls=0', (now,))
+                db.execute("""INSERT INTO model_holds(token,scope,owner,research,expires,calls,planned)
+                              VALUES(?,?,?,?,?,?,?)""",
+                           (ticket, scope, owner, run, now + _HOLD_TTL, plan, amount))
+                return ticket
+            if hold is not None:
+                db.execute("""UPDATE model_holds SET calls=calls-1,planned=?,last_ticket=?,expires=?
+                              WHERE token=?""", (own['remainder'], ticket, now + _HOLD_TTL, hold))
             db.execute("""
                 INSERT INTO usage(ticket, scope, owner, research, day, kind, reserved, charged)
                 VALUES(?,?,?,?,?,?,?,?)
