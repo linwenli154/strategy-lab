@@ -240,8 +240,14 @@ class UsageLedger:
                 SELECT kind, actual_model, error_code, receipt, reserved, charged, pending
                 FROM usage WHERE scope=? AND owner=? AND research=? ORDER BY rowid
             """, (scope, owner, run)).fetchall()
-        amounts = [Decimal(r['receipt']) for r in rows if r['receipt'] is not None]
+        # A verified opening balance counts against the non-resetting cap.
+        # It is not a request, a per-request receipt or a model response.
+        opening = [r for r in rows if r['kind'] == 'opening']
+        attempts = [r for r in rows if r['kind'] != 'opening']
+        amounts = [Decimal(r['receipt']) for r in attempts if r['receipt'] is not None]
         return {
+            **({'opening_billed_usd': float(Decimal(opening[0]['receipt'])),
+                'opening_reserved_usd': opening[0]['charged'] / _SCALE} if opening else {}),
             **{kind + '_calls': sum(r['kind'] == kind for r in rows) for kind in _KINDS},
             'daily_calls': today['calls'], 'visitor_daily_calls': today['visitor_calls'],
             'reserved_usd': sum(r['reserved'] for r in rows) / _SCALE,
@@ -254,5 +260,5 @@ class UsageLedger:
             'attempts': [dict(kind=r['kind'], actual_model=r['actual_model'],
                               error_code=r['error_code'], reserved_usd=r['reserved'] / _SCALE,
                               cost_usd=float(r['receipt']) if r['receipt'] is not None else None,
-                              pending=bool(r['pending'])) for r in rows],
+                              pending=bool(r['pending'])) for r in attempts],
         }

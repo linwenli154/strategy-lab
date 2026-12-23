@@ -111,6 +111,7 @@ def delivery_label(run, report):
 def followup_context(previous):
     """Short reader-facing context only, never the raw manuscript or the audit appendix."""
     from joint_engine import clean
+    from joint_quality import SOURCE_REF
     from reporting import public_text
 
     report = delivery(previous)
@@ -118,7 +119,12 @@ def followup_context(previous):
         return ""
 
     def excerpt(text, size):
-        value = clean(public_text(text), size + 1)
+        value = public_text(text)
+        if previous["joint"].get("publication_version") == 1:
+            # Replace historical references before clipping a section. Otherwise
+            # a source at the cutoff can look like a current, incomplete [S1.
+            value = SOURCE_REF.sub(r"〔上轮来源\1〕", value)
+        value = clean(value, size + 1)
         return value if len(value) <= size else value[:size - 1] + "…"
 
     parts = [
@@ -128,8 +134,6 @@ def followup_context(previous):
     ]
     sections = [s for s in report["sections"] if s["title"] != _VOTE_TITLE]
     if previous["joint"].get("publication_version") == 1:
-        from joint_quality import SOURCE_REF
-
         j = previous["joint"]
         # The old assumptions and objections can inform the new question, but
         # the same source number may identify a different document this time.
@@ -367,6 +371,54 @@ def _review_sections(run):
     return sections
 
 
+def _supplement_receipts(run):
+    """Separate inclusion in a request from citation in a submitted manuscript."""
+    from joint_engine import _ref_ids
+
+    j = run["joint"]
+    items = [s for s in run.get("sources", []) if s.get("joint_upload")]
+    if not items:
+        return None
+    roster = {s["name"]: s["model"] for s in j["roster"]}
+    calls = j["calls"]
+    replies = Counter(c.get("response_id_hash") for c in calls)
+
+    def complete(c):
+        if (c.get("code") != "ok" or not c.get("response_hash") or not c.get("prompt_hash")
+                or c.get("seat") not in roster or c.get("requested") != roster[c["seat"]]):
+            return False
+        if j["route"] == "local":
+            return c.get("actual") == c["requested"]
+        from joint_provider import matches_model
+
+        return (c.get("response_id_hash") and replies[c["response_id_hash"]] == 1
+                and matches_model(c["seat"], c.get("actual")))
+
+    receipts = [c for c in calls if complete(c)]
+    phases = [("分析", 6), ("讨论", 6), ("主笔", 1), ("表决", 6)]
+    if j.get("review"):
+        phases.extend([("修订", 1), ("复审", 6)])
+    lines = ["按请求记录统计收到选段且返回完整答复的席位。引用仅表示正文列出该编号，选段仍需独立核实。"]
+    for s in items:
+        sid = s["id"]
+        if s.get("content_hash") != digest(s.get("excerpt")):
+            lines.append(f"[{sid}] 选段内容有变化，无法核对。")
+            continue
+        stages = []
+        for phase, total in phases:
+            names = {c["seat"] for c in receipts if c["phase"] == phase and sid in c.get("available", [])}
+            stages.append(f"{phase} {len(names)}/{total}")
+        lines.append(f"[{sid}] " + " · ".join(stages))
+        if j.get("draft"):
+            versions = [("送审正文", j["draft"])]
+            if j.get("review", {}).get("revised"):
+                versions = [("首稿", j["review"]["first"]["draft"]), ("修订稿", j["draft"])]
+            lines.append(" · ".join(
+                label + ("已引用" if sid in _ref_ids(body) else "未直接引用") for label, body in versions
+            ))
+    return dict(title="补充资料的使用记录", text="\n".join(lines))
+
+
 def appendix(run):
     j = run["joint"]
     review = j.get("review")
@@ -396,6 +448,8 @@ def appendix(run):
     rows.extend(run.get("gaps", []))
     rows.extend(n for _, n in boundaries(run) if n not in rows)
     sections = [dict(title="联合会签与版本", text="\n".join(rows))]
+    if receipts := _supplement_receipts(run):
+        sections.append(receipts)
     if j.get("decision_version") == 1:
         from joint_review import records
         if records_view := records(run):
@@ -531,6 +585,29 @@ def progress(run):
         )
 
 
+def _reuse_choice(p, part=None):
+    """A fresh, scoped grant for this exact project, turn, and set of excerpts."""
+    import streamlit as st
+    from joint_engine import merged_supplements
+
+    run = p["run"]
+    j = run["joint"]
+    if not j["private"]:
+        return False
+    try:
+        parts = merged_supplements(run, (part,) if part is not None else ())
+    except ValueError as exc:
+        st.caption(f"{exc} 本轮不会沿用上一轮资料或回答。")
+        return False
+    recipients = "六家外部云端模型" if j["route"] == "cloud" else "六个本机模型"
+    scope = [p["id"], run["id"], j["route"], j.get("seal"), part, parts]
+    return st.checkbox(
+        "允许" + recipients + "本轮再次使用上一轮的授权选段和回答",
+        key="joint_reuse_" + digest(scope),
+        help="未勾选时仍可继续研究同一对象，但不会发送上一轮私有选段或回答。",
+    )
+
+
 def _attachment(p):
     import streamlit as st
 
@@ -550,7 +627,7 @@ def _attachment(p):
         _upload(p, checkpoint, files)
     if not files:
         return
-    key = "joint_file_" + run["id"]
+    key = "joint_file_" + p["id"] + "_" + run["id"]
     file_id = st.selectbox(
         "用于下一版的资料",
         [x["id"] for x in files],
@@ -601,7 +678,8 @@ def _attachment(p):
     )
     recipients = "六家外部云端模型" if j["route"] == "cloud" else "六个本机模型"
     st.caption("本轮选段与报告会保留在项目历史及下载文件中。请勿分享敏感信息。")
-    grant = st.checkbox("允许" + recipients + "仅在本轮使用上述选段", key=key + digest(part))
+    grant = st.checkbox("允许" + recipients + "仅在本轮使用上述选段", key=key + digest([part, j["route"]]))
+    reuse = _reuse_choice(p, part)
     busy = run["status"] in ("running", "paused", "needs_clarification")
     if busy:
         st.caption("已保存上传资料。等当前轮结束或点击停止研究后，即可携带选段发起新一轮。")
@@ -611,7 +689,7 @@ def _attachment(p):
         disabled=busy or not grant or not q.strip(),
         type="primary",
     ):
-        if start_research(p, q, consent=True, joint_parts=(part,)):
+        if start_research(p, q, consent=True, joint_parts=(part,), reuse_private=reuse):
             st.rerun()
         st.error(p["workspace_error"])
 
@@ -629,7 +707,7 @@ def meeting(p):
     index = st.selectbox(
         "查看轮次",
         list(range(len(choices))),
-        key="joint_version_" + run["id"],
+        key="joint_version_" + p["id"] + "_" + run["id"],
         format_func=lambda i: status(choices[i]) + " · " + choices[i]["question"][:46],
     )
     shown = choices[index]

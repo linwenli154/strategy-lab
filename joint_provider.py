@@ -165,12 +165,76 @@ def _account(config):
     return data
 
 
+def _open_20261223(config, account, path, scope):
+    """One release only. Remove this function and its call after reconciliation.
+
+    Operator checked 50 settled requests, no pending work, former host stopped,
+    unchanged dedicated configuration and authority to use the balance only.
+    This is NOT a general rule for inferring settlement from idle counters.
+    """
+    import os
+    from pathlib import Path
+    import stat
+    from usage_ledger import _digest
+
+    def today():
+        return datetime.now(timezone.utc).date().isoformat() == '2026-12-23'
+
+    marker = path.with_name('.' + path.name + '.initialized')
+    if (not today() or Path(__file__).resolve() != Path('/mount/src/strategy-lab/joint_provider.py')
+            or type(config) is not _Config or not config.allow_public or not config.auto_review
+            or Decimal(str(config.budget_usd)) != TOTAL
+            or os.path.lexists(path) or os.path.lexists(marker)):
+        return
+    if (not check_account({'data': account}, required_usd='0.000001')['ok']
+            or Decimal(str(account['limit'])) != TOTAL or account['is_free_tier'] is not False):
+        return
+    prior = Decimal(str(account['usage']))
+    if (not Decimal('0.03850') <= prior < Decimal('0.03900')
+            or any(type(account.get(k)) not in (int, float) or account[k] != 0 for k in
+                   ('usage_daily', 'byok_usage', 'byok_usage_daily', 'byok_usage_weekly', 'byok_usage_monthly'))
+            or any(type(account.get(k)) not in (int, float) or account[k] != account['usage']
+                   for k in ('usage_weekly', 'usage_monthly'))):
+        return
+
+    root = path.parent
+    root.mkdir(mode=0o700, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise CloudError('account_mismatch')
+    # Visitor storage shares this directory, but any existing paid ledger,
+    # journal, marker, or failed opening must block another opening.
+    if any('joint' in entry.name.lower() for entry in root.iterdir()):
+        raise CloudError('account_mismatch')
+    if json.dumps(_account(config), sort_keys=True) != json.dumps(account, sort_keys=True) or not today():
+        raise CloudError('account_mismatch')
+    # O_EXCL also serializes independent workers. Never clear a failed claim.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    os.close(os.open(root / '.joint-opening-20261223.used', flags, 0o600))
+    if os.path.lexists(marker):
+        raise CloudError('account_mismatch')
+    os.close(os.open(path, flags, 0o600))
+    book = UsageLedger(path)
+    with book._connection(write=True) as db:
+        if db.execute('SELECT 1 FROM usage LIMIT 1').fetchone() or not today():
+            raise CloudError('account_mismatch')
+        # A verified aggregate, never a model call or a new allowance.
+        # USD 0.040 includes a margin above the observed prior debit.
+        day = (datetime(2026, 12, 22) - datetime(1970, 1, 1)).days
+        db.execute("""INSERT INTO usage(ticket, scope, owner, research, day, kind, reserved,
+                      charged, receipt, pending) VALUES(?, ?, ?, ?, ?, 'opening', 40000, 40000, ?, 0)""",
+                   ('opening', _digest('scope', scope), _digest('owner', 'server'),
+                    _digest('run', 'lifetime'), day, str(prior)))
+
+
 def _ledger(config, account):
     # Reuse the ledger's non-resetting per-run cap across *all* visitors and
     # turns. A ticket lacking a verified receipt retains the full reservation.
     scope = 'joint-v1-' + hashlib.sha256(config._key.encode()).hexdigest()
     path = service_usage.workspace_directory() / 'joint-usage.sqlite3'
     with _INIT_LOCK:
+        if account['usage'] > 0:
+            _open_20261223(config, account, path, scope)
         ledger = UsageLedger(path, create=account['usage'] == 0)
     previous = ledger.summary(scope, 'server', 'lifetime')
     if previous['blocked'] or previous['charged_usd'] < account['usage']:

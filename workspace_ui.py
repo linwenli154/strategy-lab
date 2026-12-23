@@ -840,7 +840,8 @@ def _followup(p, running):
     reuse=False
     if j and not running:
         if j['private']:
-            reuse=st.checkbox('允许本轮再次使用上一轮的授权选段和回答',key='joint_reuse_'+p['run']['id'])
+            from joint_ui import _reuse_choice
+            reuse = _reuse_choice(p)
         st.caption('追问将重新取证和会签。请在「专家会议」上传补充资料。')
     linked=not j and any((p.get('council') or {}).get(k) for k in ('files','turns','rounds'))
     if st.session_state.pop('held_followup_'+p['id'],False):
@@ -1071,7 +1072,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261222.39.2">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261223.40.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

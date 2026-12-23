@@ -579,6 +579,10 @@ class SearchSession:
                 for row in rows[:2]:
                     if len(results) >= min(limit, 3) or not original_url(row['url']):
                         continue
+                    # Additional statement topics are exact, full-report-only.
+                    # A summary or a generic introduction cannot fill this gap.
+                    if query in joint_supplement.FULL_REPORT_QUERIES and row.get('summary') is not False:
+                        continue
                     try:
                         source = cached(row['url'], lambda: read_official(row))
                         if row.get('issuer') and row.get('summary') is False:

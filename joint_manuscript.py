@@ -113,6 +113,40 @@ def _voices(j, author, visible):
     return result
 
 
+def _supplement_view(run, author, eligible, visible):
+    """Quote one bounded, attributed judgment. An upload cannot anchor public figures."""
+    from joint_engine import digest, _ref_ids, _REF
+
+    j = run["joint"]
+    if not j.get("private") or j.get("supplement_context_version") != 1:
+        return ""
+    phase = "修订" if j.get("review", {}).get("revised") else "主笔"
+    replies = [c for c in j.get("calls", ()) if c.get("phase") == phase]
+    if len(replies) != 1 or replies[0].get("code") != "ok" or replies[0].get("response_hash") != digest(author):
+        return ""
+    sent = set(replies[0].get("available", ())).intersection(visible)
+    uploads = {
+        s["id"] for s in run["sources"]
+        if s.get("joint_upload") and not s.get("original_read") and s["id"] in sent
+        and s.get("content_hash") == digest(s.get("excerpt"))
+    }
+    if not uploads:
+        return ""
+    for raw in re.findall(r"[^。！？\n]+。", author):
+        raw = raw.strip()
+        ids = set(_ref_ids(raw))
+        if not ids & uploads or not ids <= (eligible | uploads) & sent or len(raw) > 98:
+            continue
+        # Use the same qualitative filter as other analyst judgments. Check
+        # the entire sentence before quoting it, with all its references intact.
+        statement = _REF.sub("", raw).strip()
+        if not re.fullmatch(r"[\u3400-\u9fff，、；（） ]{12,80}。", statement):
+            continue
+        if _voices({}, statement, set()):
+            return f"主笔对用户选段的待核意见　「{raw}」"
+    return ""
+
+
 def _compact(title, lines, limit):
     """Keep complete statements and their citations together."""
     parts = []
@@ -347,7 +381,10 @@ def compose(run, author_text, visible):
     else:
         risk.append("用下一期订单兑现率、实际收现和资金占用复盘。若贡献下降或回款推迟，缩小试点并重新测算。")
     if j.get("private") and not case:
-        risk.append("用户补充资料须与同一主体、期间的原文分别核对，未纳入公开指标复算。")
+        risk[:0] = [
+            _supplement_view(run, author_text, eligible, visible),
+            "用户补充资料须与同一主体、期间的原文分别核对，未纳入公开指标复算。",
+        ]
 
     sections = [
         _compact("核心结论与决策条件", summary, 255),

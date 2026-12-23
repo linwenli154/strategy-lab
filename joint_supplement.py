@@ -23,6 +23,25 @@ _DEPTH = (
     ('期末应收账款与存货', _BALANCE),
     ('营运资金对经营现金流的调节', _WORKING),
 )
+_EXPENSES = '年报全文 合并利润表 期间费用'
+_PURCHASES = '年报全文 合并现金流量表 购建长期资产支付的现金'
+_CASH_REASON = '年报全文 经营现金流变动原因原句'
+_EXPENSE_ROWS = ('销售费用', '管理费用', '研发费用', '财务费用')
+_PURCHASE_ROW = '购建固定资产、无形资产和其他长期资产支付的现金'
+# These are directions within the same annual filing. The paired operational
+# tables use the same typed readers and reconciliations as the opening round.
+_ADDITIONAL = (
+    ('合并利润表期间费用', _EXPENSES, '盈利|费用|利润|杜邦|经营成本', {'expenses'}),
+    ('购建长期资产支付的现金', _PURCHASES,
+     '购建|固定资产|资本开支|资本支出|设备投资|投资活动|扩产(?:投资|投入|预算|资金|支出|决策)|资金约束|现金预算', {'purchases'}),
+    ('产品与地区收入构成', '年报全文 专项组合',
+     '产品|品类|收入结构|销售增长|销售增速|地区|区域收入|外销|内销|出口代工|需求疲软', {'product_mix', 'region_mix'}),
+    ('实物产销存与分行业收入', '年报全文 专项量价', '实物|产销|销量|库存|量价', {'quantity', 'business_mix'}),
+    ('销售模式收入与毛利', '年报全文 专项渠道', '渠道|销售模式|直销|经销|分销', {'channel_mix', 'margin'}),
+    ('经营现金流变动的公司解释', _CASH_REASON,
+     '现金流.{0,18}(?:归因|原因|源于|解释|回款|驱动|带动)|(?:回款|归因).{0,12}现金流', {'cash_reason'}),
+)
+FULL_REPORT_QUERIES = frozenset(q for _, q, _, _ in _ADDITIONAL)
 _HEDGE = '年报全文 套期业务实际损益金额'
 _RISK = '年报全文 风险因素 汇率波动'
 _CLIENTS = '年报全文 海外客户定点'
@@ -34,7 +53,7 @@ _BASELINE = '营业收入 归母净利润 海外投资年度基准'
 _INVESTMENT = (_CLIENTS, '年报全文 分地区 境外收入', _CAPACITY, _BASELINE, _PROJECT, _RIVALS)
 _STRATEGY_SHARE = _SHARE + ' 海外产能建设战略'
 EXACT_QUERIES = frozenset((_MIX, _SHARE, _MARKET, _CASH, _COLLECTIONS, _HEDGE, _RISK,
-                          _CLIENTS, _CAPACITY, _PROJECT, _RIVALS, _STRATEGY, _BRIDGE, _BALANCE, _WORKING))
+                          _CLIENTS, _CAPACITY, _PROJECT, _RIVALS, _STRATEGY, _BRIDGE, _BALANCE, _WORKING)) | FULL_REPORT_QUERIES
 # Only these fixed pairs may share one retrieval. Both passages must come
 # from the same filing. Nothing supplied by the panel becomes a URL.
 _WITH_HEDGE = {_SHARE: _SHARE + ' 套期损益', _MARKET: _MARKET + ' 套期损益'}
@@ -84,6 +103,61 @@ def _investment_tasks(target):
 
 def _depth_tasks(target):
     return [dict(topic=topic, query=query, target=target) for topic, query in _DEPTH]
+
+
+def _additional_tasks(run, tables=()):
+    """No generic filler. A question can break ties but never manufacture a dispute."""
+    from joint_rulings import _DISAGREE
+
+    j = run['joint']
+    concerns = ' '.join([str(v.get('reason', '')) for v in j.get('votes', ())
+                         if v.get('choice') in ('保留', '退回')] + list(j.get('gaps', ())))
+    challenges = ' '.join(text for row in j.get('challenges', ()) if (text := str(row.get('text', '')))
+                          and (_DISAGREE.search(text) or re.search('待核|需核|尚未核|未能证实', text)))
+    choices = []
+    for topic, query, pattern, kinds in _ADDITIONAL:
+        if not kinds.difference(tables):
+            continue
+        score = 8 * bool(re.search(pattern, concerns)) + 2 * bool(re.search(pattern, challenges))
+        if score:
+            score += bool(re.search(pattern, run.get('question', '')))
+            choices.append((score, dict(topic=topic, query=query, target=j['target'])))
+    choices.sort(key=lambda item: -item[0])
+    return [task for _, task in choices]
+
+
+def _uncovered_topics(run, topics, year):
+    """Spend covered depth slots on different statements, without adding calls."""
+    from joint_factcheck import _source, _cash_rows
+    from joint_operations import _table
+    from joint_professional import _sources, active
+
+    if not active(run):
+        return topics
+    target = run['joint']['target']
+    covered, tables = set(), set()
+    for source in _sources(run):
+        data = _source(source, normalize('NFKC', target))
+        if not data or data[:2] != ('composition', year) or source['title'].endswith('摘要'):
+            continue
+        text = data[2]
+        rows = depth_rows(text, year)
+        if '存货' in rows:
+            covered.add(_BALANCE)
+        elif '经营性应收项目的减少' in rows:
+            covered.add(_WORKING)
+        elif any(r['kind'] == 'cash_bridge' and r['verified'] for r in _cash_rows(source['id'], year, text)):
+            covered.add(_BRIDGE)
+        elif item := _table(text, year):
+            tables.add(item[0])
+        elif text.startswith('合并利润表 ') and all(k in text for k in _EXPENSE_ROWS):
+            tables.add('expenses')
+        elif text.startswith('合并现金流量表 ') and _PURCHASE_ROW in text:
+            tables.add('purchases')
+    kept = [t for t in topics if t['query'] not in covered]
+    if len(kept) == len(topics):
+        return topics
+    return (kept + _additional_tasks(run, tables))[:3]
 
 
 def _company_topics(target, ranked, question):
@@ -207,6 +281,8 @@ def plan(run):
         elif not pairs and any(s.get('publisher') == '巨潮资讯网' and s.get('original_read')
                                and s.get('title','').endswith('年度报告摘要') for s in run.get('sources', [])):
             topics = [baseline] + [t for t in topics if t['query'] != _FINANCE]
+    if j.get('research_depth_version') == 2:
+        return _uncovered_topics(run, topics[:3], scope[3])
     return topics[:3]
 
 
@@ -227,6 +303,9 @@ def lookup(run, task, searcher):
         allowed += _investment_tasks(target)
     elif not scope[2] and run['joint'].get('research_depth_version') in (1, 2):
         allowed += _depth_tasks(target)
+        from joint_professional import active
+        if run['joint']['research_depth_version'] == 2 and active(run):
+            allowed += _additional_tasks(run)
     selected = next((t for t in allowed if all(task.get(k) == v for k, v in t.items())), None)
     if not selected:
         return []
@@ -411,6 +490,48 @@ def _depth_passage(pages, query, year):
         return candidates[0]
 
 
+def _statement_passage(pages, query, year):
+    """A two-period consolidated statement, optionally across one verified folio."""
+    from joint_checks import _NUMBER
+
+    if not pages or type(year) is not int:
+        return
+    expenses = query == _EXPENSES
+    title = '合并利润表' if expenses else '合并现金流量表'
+    labels = _EXPENSE_ROWS if expenses else (_PURCHASE_ROW,)
+    header = re.compile(r'(?m)^[ \t]*(?:\d+[、.．][ \t]*)?(' + title + r'\s+' + _LOCAL_UNIT
+                        + rf'\s+项目\s+{year}\s*年度\s+{year-1}\s*年度)[ \t]*$')
+    hits = [(i, m) for i, p in enumerate(pages) for m in header.finditer(p['text'])]
+    if len(hits) != 1:
+        return
+    i, head = hits[0]
+    n = pages[i]['page']
+    body = pages[i]['text'][head.end():]
+    boundary = len(body)
+    if i + 1 < len(pages) and pages[i+1]['page'] == n + 1:
+        running = pages[i]['text'].splitlines()[0].strip()
+        nxt = pages[i+1]['text'].splitlines()
+        if (len(nxt) > 2 and nxt[0].strip() == running and nxt[1].strip() == str(n + 1)
+                and re.fullmatch(rf'[\u3400-\u9fffA-Za-z]{{2,46}}股份有限公司 *{year} *年年度报告全文', running)
+                and running.split(str(year))[0].strip() in pages[0]['text'][:1200]):
+            body += '\n' + '\n'.join(nxt[2:])
+    body = re.split(r'单位\s*[:：]|调整[前后]|追溯|重述|母公司|合并(?:利润表|现金流量表|资产负债表)|季度|半年度',
+                    body, maxsplit=1)[0]
+    value = ('-?' if expenses else '') + _NUMBER
+    pair = rf'[ \t]+{value}[ \t]+{value}[ \t]*'
+    block = r'\n[ \t]*'.join(label + pair for label in labels)
+    matched = re.search(r'(?m)^[ \t]*' + block + '$', body)
+    if not matched or any(len(re.findall(r'(?m)^[ \t]*' + label, body)) != 1 for label in labels):
+        return
+    if not expenses:
+        sections = re.findall(r'(?m)^[ \t]*([一二三四五六]、[^\n：:]+)[：:]', body[:matched.start()])
+        if not sections or sections[-1] != '二、投资活动产生的现金流量':
+            return
+    place = f'{n}–{n+1}' if matched.end() > boundary else str(n)
+    excerpt = ' '.join((head[1] + _OMIT + matched[0]).split())
+    return n, f'第 {place} 页（节选）', excerpt
+
+
 def _projects(pages):
     """Extract named projects only under the original unit and exact column order."""
     from joint_checks import _NUMBER
@@ -470,6 +591,10 @@ def _capacity(pages):
 
 def passage(pages, query, year):
     """Narrow to an actual filing statement without splicing unrelated data."""
+    if query == _CASH_REASON:
+        # The sales row is a subset of the existing cash bridge. A new
+        # management explanation is required; another crop is not evidence.
+        query = _CASH
     if query == _MIX:
         return _composition(pages, year)
     if query == _COLLECTIONS:
@@ -478,6 +603,8 @@ def passage(pages, query, year):
         return _collections(pages, year, continuation=True)
     if query in (_BALANCE, _WORKING):
         return _depth_passage(pages, query, year)
+    if query in (_EXPENSES, _PURCHASES):
+        return _statement_passage(pages, query, year)
     if query == _PROJECT:
         return _projects(pages)
     if query == _CAPACITY:

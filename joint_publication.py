@@ -54,6 +54,12 @@ def freeze(run, memo, visible):
         from joint_recheck import amend
 
         amend(run, sections, visible)
+    elif j.get("review", {}).get("supplement_protocol") == 1 and not qualitative:
+        from joint_revision import amendments
+
+        rows = amendments(run, visible)
+        if rows:
+            sections.append(dict(title="补查依据与判断边界", text="\n".join(rows)))
     j["author_raw"] = memo
     j["publication"] = dict(sections=sections, visible=list(visible), protocol=2)
     if qualitative:
@@ -215,6 +221,23 @@ def _check(run):
             or review["visible"] != pub["visible"]
         ):
             return None
+        if review.get("supplement_protocol") == 1:
+            from joint_revision import _new_ids, _packet, _dispatch, _reassessment, prompt
+            from joint_rulings import decide
+
+            added = run["sources"][review["first"]["source_count"]:]
+            if (not j.get("auto_review") or not 1 <= len(review["tasks"]) <= 3
+                    or len(review["tasks"]) != len(review["log"])
+                    or _new_ids(review) != [s["id"] for s in added]
+                    or any(not s.get("original_read") or s.get("joint_upload") or s.get("joint_archive")
+                           for s in added)
+                    or not added and not _reassessment(run)
+                    or review["visible"] != _packet(run)[1]
+                    or review["rulings"] != decide(run, review["visible"])
+                    or review["author_prompt"] != digest(prompt(run, "修订")[0])
+                    or review["ballot_prompt"] != digest(prompt(run, "复审")[0])
+                    or review["dispatch"] != _dispatch(run)):
+                return None
     valid, agree = 0, 0
     for i, seat in enumerate(j["roster"]):
         name, model = seat["name"], seat["model"]

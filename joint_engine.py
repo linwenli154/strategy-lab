@@ -252,6 +252,19 @@ def scoped_study(p, text, study):
     return study
 
 
+def merged_supplements(previous, supplements=()):
+    """Validate the entire opt-in selection. Never silently drop an older excerpt."""
+    prior = [s for s in previous.get("sources", []) if s.get("joint_upload")]
+    if not prior or any(
+        not isinstance(s.get("excerpt"), str) or s.get("content_hash") != digest(s["excerpt"])
+        for s in prior
+    ):
+        raise ValueError("上一轮选段缺失或已变更，请重新选择并授权。")
+    merged = tuple(dict.fromkeys((*supplements, *(s["excerpt"] for s in prior))))
+    validate_input("", merged)
+    return merged
+
+
 def initialize(run, route, *, previous=None, supplements=(), reuse_private=False):
     validate_input(run["question"], supplements)
     for key in (
@@ -268,6 +281,12 @@ def initialize(run, route, *, previous=None, supplements=(), reuse_private=False
         target += " " + year
     context = ""
     parent = ""
+    if previous and previous.get("joint"):
+        before = previous.get("study", {}).get("scope", {})
+        if before.get("subjects") and scope.get("subjects") and any(
+            scope.get(k) != before.get(k) for k in ("subjects", "kind")
+        ):
+            previous = None
     if previous and previous.get("joint"):
         old = previous["joint"]
         if old["route"] != route:
@@ -300,16 +319,11 @@ def initialize(run, route, *, previous=None, supplements=(), reuse_private=False
                 context += " 上轮需回应的异议 " + clean("、".join(dissent), 140)
             from joint_ui import followup_context
 
-            context = followup_context(previous) or context
+            delivered = followup_context(previous)
+            if delivered or old.get("publication_version") == 1:
+                context = delivered
         if old["private"] and reuse_private:
-            supplements = tuple(
-                dict.fromkeys(
-                    [
-                        *supplements,
-                        *(s["excerpt"] for s in previous["sources"] if s.get("joint_upload")),
-                    ]
-                )
-            )[:3]
+            supplements = merged_supplements(previous, supplements)
     # Only operator-approved documents from the ordinary public library. Never
     # re-use material grants, evidence numbers or votes from a different run.
     run["sources"] = [s for s in run["sources"] if s.get("official_excerpt")]
@@ -359,6 +373,8 @@ def initialize(run, route, *, previous=None, supplements=(), reuse_private=False
         professional_basis=basis(run.get("study") or {}),
         public_archive=_public_archive(previous, clean(target, 160)),
     )
+    if supplements and route == "cloud":
+        j["supplement_context_version"] = 1
     if route == "cloud" and run.get("config", {}).get("auto_review") is True:
         j["auto_review"] = True
         j["delivery_version"] = 2
@@ -430,6 +446,8 @@ def _selection(run):
     revision = {}
     if j.get("scenario_only"):
         revision["scenario_only"] = True
+    if "supplement_context_version" in j:
+        revision["supplement_context_version"] = j["supplement_context_version"]
     if "publication_version" in j:
         revision["publication_version"] = j["publication_version"]
         revision["publication"] = j.get("publication")
@@ -465,6 +483,8 @@ def _selection(run):
         revision.update(delivery_version=j["delivery_version"], propositions=j["propositions"])
     if j.get("review", {}).get("revised"):
         revision["review"] = {k: j["review"][k] for k in ("first", "tasks", "log", "new_checks")}
+        if j["review"].get("supplement_protocol") == 1:
+            revision["review"]["supplement_protocol"] = 1
         if "rulings" in j["review"]:
             revision["review"]["rulings"] = j["review"]["rulings"]
         if "ruling_version" in j["review"]:
@@ -515,6 +535,22 @@ def _writing_scope(run):
                          "两期对照同时引两份公报。勿臆测差异原因。区分供给、实际需求和单家企业业绩。")
     return shared + ("列明题目涉及的经营指标及同比，能确认的原因请注明是公司解释。"
                      "比较各项变化，据此说明经营约束和决策条件，不得把推断当作已发生的事实。")
+
+
+def supplement_guidance(run, phase, visible):
+    """Only new work on the authorized text. Never change a historical vote prompt."""
+    if phase not in ("分析", "讨论", "主笔", "修订") or run["joint"].get("supplement_context_version") != 1:
+        return ""
+    refs = "".join(f"[{s['id']}]" for s in run["sources"] if s.get("joint_upload") and s["id"] in visible)
+    if not refs:
+        return ""
+    note = (
+        f"\n用户选段{refs}仅作待核材料。结合原文说明其对判断的影响或局限，引用相应选段编号。"
+        "不得当作已核实的公开事实。"
+    )
+    if phase in ("主笔", "修订"):
+        note += "针对选段单独写一句不含数值的条件性建议，说明它如何限制决策，句号前保留选段编号。"
+    return note
 
 
 def _prompt(run, phase, i):
@@ -662,7 +698,9 @@ def _prompt(run, phase, i):
             request += ("只用[S数字]引证，不能把席位当作引文。"
                         "讨论须检验对方一个关键假设，说明什么事实会改变结论。" if phase == "讨论"
                         else "以一个可复核指标支撑建议，指出最关键的限制。")
-    request += instructions(j, phase, run, re.findall(r"(?m)^\[(S[1-9]\d*)\] ", packet))
+    visible = re.findall(r"(?m)^\[(S[1-9]\d*)\] ", packet)
+    request += instructions(j, phase, run, visible)
+    request += supplement_guidance(run, phase, visible)
     pairs = [x for x in j.get("checks", []) if "两期公报原值对照" in x["label"]]
     if pairs and phase in ("分析", "讨论", "主笔"):
         pair = pairs[0]

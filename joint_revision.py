@@ -43,6 +43,10 @@ def begin(run):
     j["review"] = dict(
         first=first, tasks=tasks, log=[], new_checks=[], stage="collect", revised=False, ruling_version=2
     )
+    if (j.get("publication_version") == 1 and j.get("professional_version") == 1
+            and j.get("route") == "cloud"
+            and (j.get("continuation") or {}).get("action") != "overseas_investment"):
+        j["review"]["supplement_protocol"] = 1
     j["pos"] = 0
     run.pop("completed_at", None)
     run.update(status="running", stage="异议补查 · " + tasks[0]["topic"], report_supported=False)
@@ -70,6 +74,25 @@ def _original_ok(run):
 
 def _new_ids(r):
     return list(dict.fromkeys(sid for row in r["log"] for sid in row["new_ids"]))
+
+
+def _reassessment(run):
+    """A new, consented follow-up can narrow a disputed conclusion without new filings."""
+    j = run["joint"]
+    r = j["review"]
+    if (r.get("supplement_protocol") != 1 or not j.get("continuation")
+            or not any(v["choice"] in ("退回", "保留") for v in r["first"]["votes"])):
+        return False
+    from joint_professional import _sources
+
+    visible = set(_packet(run)[1])
+    originals = {s["id"] for s in _sources(run)} & visible
+    return bool(originals and (
+        any(x["ids"] and set(x["ids"]) <= originals and x["verdict"] != "证据不足"
+            for x in r.get("rulings", []))
+        or any(x.get("joint_upload") and x["id"] in visible
+               and x.get("content_hash") == engine.digest(x["excerpt"]) for x in run["sources"])
+    ))
 
 
 def _collect(run, searcher):
@@ -116,7 +139,7 @@ def _collect(run, searcher):
 
     review["rulings"] = decide(run, _packet(run)[1])
     review["packet_hash"] = _packet_hash(run)
-    if not _new_ids(review):
+    if not _new_ids(review) and not _reassessment(run):
         review["stage"] = "stopped"
         j["gaps"].append("本轮没有取得新增原文，已保留首稿及原票，未发起修订与复审。")
         engine._finish(run)
@@ -133,13 +156,15 @@ def _packet_hash(run):
         parts.append(r["rulings"])
     if "ruling_version" in r:
         parts.append(r["ruling_version"])
+    if "supplement_protocol" in r:
+        parts.append(["supplement_protocol", r["supplement_protocol"]])
     return engine.digest(parts)
 
 
 def _packet(run):
     """Expose new primary evidence first. Never truncate a table or a calculation."""
     j = run["joint"]
-    if j.get("continuation"):
+    if j.get("continuation") and not j["review"].get("supplement_protocol"):
         from joint_continuation import packet
 
         return packet(run, review=True)
@@ -150,16 +175,23 @@ def _packet(run):
         engine._evidence(run),
         key=lambda x: (not x["upload"], not x["original"], x["id"] not in new, x["id"] not in checked),
     )
+    enhanced = r.get("supplement_protocol") == 1
+    if enhanced:
+        relied_on = set(engine._ref_ids(r["first"]["draft"]))
+        order.sort(key=lambda x: (not x["upload"], bool(x.get("archive")), x["id"] not in new,
+                                  x["id"] not in checked, x["id"] not in relied_on))
     lines, visible = [], []
     for s in order:
         sid = s["id"]
         if not (s["original"] or s["upload"]):
             continue
         tag = "授权选段，未核验" if s["upload"] else "补查原文" if sid in new else "原文"
+        if enhanced and s.get("archive"):
+            tag = "前版留存原文 " + s["archive"]
         title = engine.clean(s["title"], 32)
         body = MALFORMED_SOURCE_REF.sub("〔材料内编号〕", title + " " + s["excerpt"])
         line = f"[{sid}] {tag} {body}"
-        if sum(map(len, lines)) + len(line) <= 2700:
+        if sum(map(len, lines)) + len(line) <= (2800 if enhanced else 2700):
             lines.append(line)
             visible.append(sid)
     checks = []
@@ -168,10 +200,63 @@ def _packet(run):
         if (
             item["id"] in visible
             and set(engine._ref_ids(line)) <= set(visible)
-            and sum(map(len, checks)) + len(line) <= 1100
+            and sum(map(len, checks)) + len(line) <= (330 if enhanced else 1100)
         ):
             checks.append(line)
     return "\n".join(lines + ["复算记录"] + checks), visible
+
+
+def _official_note(source):
+    """Report individual consolidated amounts without deriving a project return."""
+    from joint_supplement import _PURCHASE_ROW
+
+    text = source["excerpt"]
+    header = re.match(r"合并(利润表|现金流量表) 单位[:：]元 项目 (20\d\d) 年度 (20\d\d) 年度 ", text)
+    if not header or int(header[2]) != int(header[3]) + 1:
+        return ""
+    purchase = header[1] == "现金流量表"
+    label = _PURCHASE_ROW if purchase else "销售费用"
+    amount = r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2})"
+    matches = re.findall(r" " + label + " " + amount + " " + amount + r"(?= |$)", text)
+    if len(matches) != 1:
+        return ""
+    current, previous = matches[0]
+    meaning = ("这是公司历史支出，不能代替拟投项目的预算。" if purchase else
+               "单项费用的变化不足以解释全部利润变动。")
+    return f"{label}由{header[3]}年的{previous}元变为{header[2]}年的{current}元。{meaning}"
+
+
+def amendments(run, visible):
+    """An evidence addendum is inside the manuscript, never appended after voting."""
+    from joint_professional import _sources, numeric_rows, refs
+    from joint_depth import evidence_rows
+    from joint_cross import conflicts
+
+    r = run["joint"]["review"]
+    fresh = _new_ids(r)
+    sources = {x["id"]: x for x in _sources(run)}
+    if not fresh or conflicts(dict(run, sources=list(sources.values()))):
+        return []
+    professional = numeric_rows(run, visible)
+    verified = {x["id"]: x for x in evidence_rows(run, visible)
+                if x["kind"] not in ("excerpt", "unavailable")}
+    out = []
+    for sid in fresh:
+        if sid not in sources or sid not in visible:
+            continue
+        row = next((x for x in professional if sid in x["ids"] and set(x["ids"]) <= sources.keys()
+                    and len(x.get("text", "")) <= 140), None)
+        if row:
+            line = refs(row) + " " + row["text"]
+        elif note := _official_note(sources[sid]):
+            line = f"[{sid}] {note}"
+        elif sid in verified and set(verified[sid]["refs"]) <= sources.keys():
+            line = "".join(f"[{x}]" for x in verified[sid]["refs"]) + " " + verified[sid]["text"]
+        else:
+            continue
+        if line not in out and sum(map(len, out)) + len(line) <= 385:
+            out.append(line)
+    return out
 
 
 def prompt(run, phase, index=None):
@@ -193,7 +278,11 @@ def prompt(run, phase, index=None):
         head += cross_guidance(run)
     from joint_continuation import guide, docket, instructions
 
-    if j.get("continuation"):
+    enhanced = r.get("supplement_protocol") == 1
+    if enhanced and j.get("context"):
+        context = engine._REF.sub("〔上轮引文〕", engine.clean(j["context"], 255))
+        head += "上轮背景，仅供理解提问：" + context + "\n" + guide(j)
+    elif j.get("continuation"):
         head += "上轮对话（仅供参考）" + j["context"] + "\n" + guide(j)
     elif j["context"]:
         head += "上轮对话（不是证据）" + engine.clean(j["context"], 230) + "\n"
@@ -328,6 +417,16 @@ def prompt(run, phase, index=None):
         elif phase == "复审" and index is not None:
             system += voting_rules(j, ids)
     body += instructions(j, phase, run, visible)
+    body += engine.supplement_guidance(run, phase, visible)
+    if enhanced and phase == "修订":
+        if not _new_ids(r):
+            body = ("待核首稿\n" + first["draft"] +
+                    "\n本次未取得新公开原文。只按原文、核验反馈及已授权的待核选段，"
+                    "修正过强的判断，写明证据缺口。保留引用，不得声称找到了新事实。"
+                    "重写完整正文，约300字。" + engine.supplement_guidance(run, phase, visible))
+        else:
+            body += ("\n单写一句有条件的行动建议，点明补查如何影响决策，句末带对应的新引文。"
+                     "实际购建支出不代表新项目预算，分部收入不代表订单承诺。")
     if j.get("evidence_review_version") == 1 and not depth:
         # Enumerate actual new sources, never all search hits. No model text
         # or user material is copied to a privileged instruction.
@@ -346,6 +445,16 @@ def prompt(run, phase, index=None):
                 system += "\n首行理由中逐个回应下列编号，标明已解决或未解决，不能合写范围或省略。" + "、".join(ids)
             else:
                 system += "\n你没有待回应的异议编号，整稿票不写任何D编号。"
+    if enhanced and len((system + head + body).encode()) > 16400:
+        # Keep the complete manuscript, evidence, decision IDs and ballot rules.
+        # Only compact duplicated background and the ruling explanations.
+        compact = ["独立核验反馈（D为异议编号）"]
+        for row in r["rulings"]:
+            links = "".join("[" + sid + "]" for sid in row["ids"])
+            compact.append(f"{row['id']} {row['seat']} {row['category']} {row['verdict']} {links}")
+        head = (f"任务：{phase}\n研究对象：{j['target']}\n研究问题：{run['question']}\n"
+                + ("上轮背景，非证据 " + engine.clean(j["context"], 125) + "\n" if j["context"] else "")
+                + packet + "\n" + "\n".join(compact) + "\n")
     if j.get("professional_version") == 1:
         from joint_professional import guide as professional_guide
 
@@ -363,9 +472,9 @@ def _integrity_issues(run):
     issues = []
     if any(v["choice"] not in ("同意", "保留", "退回") for v in r["first"]["votes"]):
         issues.append("首轮存在缺票或无效票，复审不能代替原票")
-    if not _new_ids(r):
+    if not _new_ids(r) and not _reassessment(run):
         issues.append("本轮没有取得新增原文，保留待核事项")
-    elif not set(_new_ids(r)).intersection(engine._ref_ids(j["draft"])):
+    elif _new_ids(r) and not set(_new_ids(r)).intersection(engine._ref_ids(j["draft"])):
         issues.append("修订稿没有引用新增原文，需核对异议是否解决")
     if j["draft"].strip() == r["first"]["draft"].strip():
         issues.append("修订稿与首稿相同")
@@ -457,7 +566,10 @@ def advance(run, client, searcher):
             raise ServiceError("原文或独立核验结果已变化。", code="service_changed")
     if r["stage"] == "revise" and len(j["calls"]) == 25:
         body, visible = engine._call(run, client, 0, "修订")
-        if not body or len(body) > 1600:
+        if not body or len(body) > 1600 or (
+            r.get("supplement_protocol") == 1 and
+            (len(body.strip()) < 45 or body.strip() == r["first"]["author_raw"].strip())
+        ):
             r["stage"] = "stopped"
             j["gaps"].append("未取得完整修订稿，保留首稿及原始投票。")
             engine._finish(run)

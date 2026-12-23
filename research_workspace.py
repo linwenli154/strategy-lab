@@ -247,6 +247,10 @@ def _start_configured(p, text, cfg, *, consent=False, panel=False, joint_parts=(
         from joint_engine import validate_input
         try:
             validate_input(text, joint_parts)
+            if reuse_private and (p.get('run') or {}).get('joint', {}).get('private'):
+                from joint_engine import merged_supplements
+
+                merged_supplements(p['run'], joint_parts)
         except ValueError as exc:
             p['workspace_error'] = str(exc)
             return False

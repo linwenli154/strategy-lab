@@ -67,7 +67,15 @@ def prepare(run, previous, reuse_private):
         and not reuse_private
     ):
         return
-    report = build(previous)
+    published = old.get("publication_version") == 1
+    if published:
+        # Follow the report the visitor actually received, including the
+        # delivered first edition if a later revision did not finish.
+        from joint_publication import delivery
+
+        report = delivery(previous)
+    else:
+        report = build(previous)
     if not report or not report.get("decisions"):
         return
     items = report["decisions"]
@@ -84,10 +92,15 @@ def prepare(run, previous, reuse_private):
         methods=methods,
         three_years=bool(re.search("三年|3年|三阶段", run["question"])),
     )
-    lines = [
-        "上版结论仅供比较，旧票不沿用。前问 " + clean(previous["question"], 95),
-        _REF.sub("", clean(report["summary"], 145)),
-    ]
+    if published and j.get("context"):
+        # Keep the delivered summary and dissent ahead of the old section
+        # excerpts. Reserve space for the disposition of *each* proposition.
+        lines = ["上版结论仅供比较，旧票不沿用。", clean(j["context"], 630)]
+    else:
+        lines = [
+            "上版结论仅供比较，旧票不沿用。前问 " + clean(previous["question"], 95),
+            _REF.sub("", clean(report["summary"], 145)),
+        ]
     for p in decisions:
         lines.append(
             f"上轮{p['id']} {p['text']} {tally(p['tally'])}"
