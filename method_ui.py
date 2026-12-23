@@ -127,7 +127,11 @@ def _send_scenario(project, key, cost, flows, years, rate, unit):
     st.caption("仅提交上方试算输入和追问。研究会重新检索与表决，资料会保留在新版报告和项目历史中。请勿提交敏感信息。")
     stamp = sha256(repr((target, run["id"], route, excerpt, question)).encode()).hexdigest()
     grant = st.checkbox("允许" + recipient + "在下一轮使用本次假设", key=key + stamp)
-    if st.button("用这组假设重新研究", key=key + "submit", disabled=not grant or not question.strip()):
+    from joint_runtime import capacity_message
+    blocked = capacity_message() if route == "cloud" else ""
+    if blocked:
+        st.info(blocked)
+    if st.button("用这组假设重新研究", key=key + "submit", disabled=bool(blocked) or not grant or not question.strip()):
         if start_research(project, question, consent=True, joint_parts=(excerpt,)):
             st.rerun()
         st.error(project["workspace_error"])

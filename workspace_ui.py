@@ -438,6 +438,9 @@ def render_running(p):
                 st.rerun()
             if right.button('结束本次任务', key='end_' + run['id'], width='stretch'):
                 stop_research(p)
+                if run.get('joint'):
+                    from joint_runtime import discard
+                    discard(run, st.session_state.workspace_visitor)
                 p['workspace_error'] = ''
                 st.rerun()
     if run.get('status') != 'running':
@@ -972,7 +975,7 @@ def _followup(p, running):
     j=(p.get('run') or {}).get('joint') or {}
     reuse=False
     from joint_runtime import capacity_message
-    blocked = capacity_message() if not running and not local and not p.get('research_case') else ''
+    blocked = capacity_message() if not running and j.get('route') == 'cloud' else ''
     if blocked and j:
         st.info(blocked)
     if j and not running:
@@ -1217,7 +1220,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261223.40.6">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261223.41.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

@@ -133,13 +133,19 @@ def render_lookup(project, busy=False):
     if (study['scope']['kind'] == 'comparison'
             and len({r.get('code') for r in current if r.get('issuer')}) < 2):
         st.warning('尚未取得两家企业在当前范围内的年报，暂不能根据单方资料排名。')
+    blocked = ''
+    if current and not run and not project.get('study_example'):
+        from joint_runtime import capacity_message
+        blocked = capacity_message()
+        if blocked:
+            st.info('已读取的原文可以查看和下载。' + blocked)
     with st.container(horizontal=True, vertical_alignment='center'):
         st.markdown(f"**已读取 {len(library['items'])} 份原文**")
         if current and not run:
             from auto_service import inference_options
             if inference_options('public')[0]:
                 st.button('用原文开始研究', key='use_originals_' + pid, type='primary',
-                          on_click=_start_from_library, args=(pid,))
+                          on_click=_start_from_library, args=(pid,), disabled=bool(blocked))
             else:
                 st.caption('AI 暂不可用。回到「研究报告」可查看已定位的数字和计算依据。')
             from local_model import panel_available
