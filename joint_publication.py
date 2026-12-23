@@ -66,6 +66,9 @@ def freeze(run, memo, visible):
         # A new prompt is bound to this edition. Archived votes must replay
         # the exact prompt their reviewers saw, including the older protocol.
         j["publication"]["ballot_protocol"] = 3
+        # The reader is covered by the edition fingerprint. Never reinterpret
+        # an archived receipt with newer rules when reopening a project.
+        j["publication"]["section_reader"] = "revision-1" if j.get("review", {}).get("revised") else "first-1"
     if qualitative:
         j["publication"]["qualitative"] = True
     if j.get("context") and j["route"] == "local":

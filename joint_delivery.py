@@ -194,6 +194,16 @@ def ballot_prompt(j):
     return message
 
 
+_DISPOSITION = re.compile(
+    r"(?m)^([ \t　]*D[1-9][0-9]{0,2})(?:[ \t　]*[:：][ \t　]*|[ \t　]+)"
+    r"(已解决|部分解决|保留)[ \t　]*[，,：:｜|][ \t　]*(?=[^\s｜|：:，,])"
+)
+_CLAIM_LINE = re.compile(
+    r"(?m)^([ \t　]*P[1-4])(?:[ \t　]*[:：][ \t　]*|[ \t　]+)"
+    r"(支持|反对|保留)[ \t　]*[：:｜|][ \t　]*(?=\[S[1-9][0-9]*\])"
+)
+
+
 def ballot_lines(raw, panel):
     """Recover omitted newlines only for a complete, ordered set of explicit votes.
 
@@ -202,6 +212,14 @@ def ballot_lines(raw, panel):
     """
     if panel.get("ballot_reader_version") != 2:
         return raw
+    reader = panel.get("publication", {}).get("section_reader")
+    if reader in ("first-1", "revision-1"):
+        # Only normalize the *label* of an explicit, numbered secondary
+        # response. Keep the header and all reasons subject to conflict checks.
+        # Ownership, coverage and evidence are checked independently per seat.
+        if reader == "revision-1":
+            raw = _DISPOSITION.sub(r"\1：\2，", raw)
+        raw = _CLAIM_LINE.sub(r"\1 \2 ", raw)
     if len(re.findall(r"(?:同意|保留|退回)\s*[｜|:：]", raw)) > 1:
         return ""
     if not re.search(r"。[ \t]*[｜|]?[ \t]*P[1-4]", raw):
