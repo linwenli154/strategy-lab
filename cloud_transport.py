@@ -11,7 +11,7 @@ import re
 import ssl
 
 from cloud_budget import MAX_COST, MAX_INPUT, MAX_OUTPUT, check_price, token_cost
-from cloud_catalog import AUTHOR_OUTPUT, matches_route
+from cloud_catalog import AUTHOR_OUTPUT, BALLOT_OUTPUT, matches_route
 from official_transport import _OfficialDeadline
 from providers import ServiceError, _DeadlineHTTPSConnection, _read_bounded, diagnostic_id
 from reporting import redact
@@ -22,8 +22,7 @@ _BASE = 'https://' + _HOST + '/api/v1'
 _SEGMENT = r'[a-z0-9][a-z0-9.-]{0,110}'
 _MODEL = _SEGMENT + '/' + _SEGMENT
 _KEY_FIELDS = {'limit', 'limit_remaining', 'limit_reset', 'include_byok_in_limit',
-               'is_free_tier', 'usage', 'usage_daily', 'usage_weekly', 'usage_monthly',
-               'byok_usage', 'byok_usage_daily',
+               'is_free_tier', 'usage', 'byok_usage', 'byok_usage_daily',
                'byok_usage_weekly', 'byok_usage_monthly', 'expires_at'}
 
 
@@ -221,7 +220,8 @@ def _verified_message(spec, key, result, *, max_output=MAX_OUTPUT):
     receipt = _receipt(result, key)
     usage = receipt['usage']
     if (type(max_output) is not int or (max_output != MAX_OUTPUT and not (
-            spec.get('family') == 'GPT' and max_output == AUTHOR_OUTPUT == spec.get('author_max_tokens')))
+            (spec.get('family') == 'GPT' and max_output == AUTHOR_OUTPUT == spec.get('author_max_tokens'))
+            or (spec.get('family') == 'Claude' and max_output == BALLOT_OUTPUT == spec.get('ballot_max_tokens'))))
             or not usage or not 0 < usage['prompt_tokens'] <= MAX_INPUT
             or not 0 < usage['completion_tokens'] <= max_output
             or usage['total_tokens'] != usage['prompt_tokens'] + usage['completion_tokens']):

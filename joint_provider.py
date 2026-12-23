@@ -93,12 +93,26 @@ def _extended(row):
             and token_cost(row, MAX_INPUT, catalog.AUTHOR_OUTPUT) <= MAX_COST)
 
 
+_BALLOT_PHASES = ('任务：表决\n', '任务：复审\n')
+
+
+def _extension(row, auto_review):
+    if auto_review:
+        if _extended(row):
+            return _AUTHOR_PHASES, catalog.AUTHOR_OUTPUT
+        if (row['family'] == 'Claude' and type(row.get('ballot_max_tokens')) is int
+                and row['ballot_max_tokens'] == catalog.BALLOT_OUTPUT
+                and token_cost(row, MAX_INPUT, catalog.BALLOT_OUTPUT) <= MAX_COST):
+            return _BALLOT_PHASES, catalog.BALLOT_OUTPUT
+    return (), MAX_OUTPUT
+
+
 def _turn_cost(rows, prompt, output, auto_review, *, reserve=False):
     counts = _REVIEW_COUNTS if auto_review else _COUNTS
     total = Decimal(0)
     for row in rows:
-        authors = len(_AUTHOR_PHASES) if auto_review and _extended(row) else 0
-        for n, cap in ((counts[row['family']] - authors, output), (authors, catalog.AUTHOR_OUTPUT)):
+        phases, extra_cap = _extension(row, auto_review)
+        for n, cap in ((counts[row['family']] - len(phases), output), (len(phases), extra_cap)):
             if n:
                 cost = token_cost(row, prompt, cap)
                 if reserve:
@@ -165,76 +179,12 @@ def _account(config):
     return data
 
 
-def _open_20261223(config, account, path, scope):
-    """One release only. Remove this function and its call after reconciliation.
-
-    Operator checked 50 settled requests, no pending work, former host stopped,
-    unchanged dedicated configuration and authority to use the balance only.
-    This is NOT a general rule for inferring settlement from idle counters.
-    """
-    import os
-    from pathlib import Path
-    import stat
-    from usage_ledger import _digest
-
-    def today():
-        return datetime.now(timezone.utc).date().isoformat() == '2026-12-23'
-
-    marker = path.with_name('.' + path.name + '.initialized')
-    if (not today() or Path(__file__).resolve() != Path('/mount/src/strategy-lab/joint_provider.py')
-            or type(config) is not _Config or not config.allow_public or not config.auto_review
-            or Decimal(str(config.budget_usd)) != TOTAL
-            or os.path.lexists(path) or os.path.lexists(marker)):
-        return
-    if (not check_account({'data': account}, required_usd='0.000001')['ok']
-            or Decimal(str(account['limit'])) != TOTAL or account['is_free_tier'] is not False):
-        return
-    prior = Decimal(str(account['usage']))
-    if (not Decimal('0.03850') <= prior < Decimal('0.03900')
-            or any(type(account.get(k)) not in (int, float) or account[k] != 0 for k in
-                   ('usage_daily', 'byok_usage', 'byok_usage_daily', 'byok_usage_weekly', 'byok_usage_monthly'))
-            or any(type(account.get(k)) not in (int, float) or account[k] != account['usage']
-                   for k in ('usage_weekly', 'usage_monthly'))):
-        return
-
-    root = path.parent
-    root.mkdir(mode=0o700, exist_ok=True)
-    info = root.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise CloudError('account_mismatch')
-    # Visitor storage shares this directory, but any existing paid ledger,
-    # journal, marker, or failed opening must block another opening.
-    if any('joint' in entry.name.lower() for entry in root.iterdir()):
-        raise CloudError('account_mismatch')
-    if json.dumps(_account(config), sort_keys=True) != json.dumps(account, sort_keys=True) or not today():
-        raise CloudError('account_mismatch')
-    # O_EXCL also serializes independent workers. Never clear a failed claim.
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
-    os.close(os.open(root / '.joint-opening-20261223.used', flags, 0o600))
-    if os.path.lexists(marker):
-        raise CloudError('account_mismatch')
-    os.close(os.open(path, flags, 0o600))
-    book = UsageLedger(path)
-    with book._connection(write=True) as db:
-        if db.execute('SELECT 1 FROM usage LIMIT 1').fetchone() or not today():
-            raise CloudError('account_mismatch')
-        # A verified aggregate, never a model call or a new allowance.
-        # USD 0.040 includes a margin above the observed prior debit.
-        day = (datetime(2026, 12, 22) - datetime(1970, 1, 1)).days
-        db.execute("""INSERT INTO usage(ticket, scope, owner, research, day, kind, reserved,
-                      charged, receipt, pending) VALUES(?, ?, ?, ?, ?, 'opening', 40000, 40000, ?, 0)""",
-                   ('opening', _digest('scope', scope), _digest('owner', 'server'),
-                    _digest('run', 'lifetime'), day, str(prior)))
-
-
 def _ledger(config, account):
     # Reuse the ledger's non-resetting per-run cap across *all* visitors and
     # turns. A ticket lacking a verified receipt retains the full reservation.
     scope = 'joint-v1-' + hashlib.sha256(config._key.encode()).hexdigest()
     path = service_usage.workspace_directory() / 'joint-usage.sqlite3'
     with _INIT_LOCK:
-        if account['usage'] > 0:
-            _open_20261223(config, account, path, scope)
         ledger = UsageLedger(path, create=account['usage'] == 0)
     previous = ledger.summary(scope, 'server', 'lifetime')
     if previous['blocked'] or previous['charged_usd'] < account['usage']:
@@ -275,8 +225,9 @@ def _request(spec, messages, key, *, auto_review=False):
     if sum(len(m['content'].encode()) for m in messages) > _MAX_BYTES:
         raise CloudError('input_invalid')
     payload = wire._text_payload(spec, messages, key)
-    if auto_review and _extended(spec) and messages[1]['content'].startswith(_AUTHOR_PHASES):
-        payload['max_tokens'] = catalog.AUTHOR_OUTPUT
+    phases, cap = _extension(spec, auto_review)
+    if messages[1]['content'].startswith(phases):
+        payload['max_tokens'] = cap
     body = wire._encode(payload)
     estimate_tokens = min(MAX_INPUT, len(wire._encode(messages)) + _OVERHEAD)
     if auto_review and estimate_tokens > _REVIEW_INPUT:
@@ -296,7 +247,7 @@ class _Client:
         self._scope = scope
         self._lock = threading.Lock()
         self._responses = set()
-        self._authors = set()
+        self._dispatched_phases = set()
         self._remaining = (_REVIEW_COUNTS if config.auto_review else _COUNTS).copy()
         self._stopped = False
 
@@ -321,8 +272,10 @@ class _Client:
         body, reserve = _request(spec, messages, key, auto_review=self._config.auto_review)
         payload = json.loads(body)
         cap = payload['max_tokens']
-        phase = payload['messages'][1]['content'].partition('\n')[0] if cap > MAX_OUTPUT else ''
-        if phase in self._authors:
+        header = payload['messages'][1]['content']
+        ballot = self._config.auto_review and family == 'Claude' and header.startswith(_BALLOT_PHASES)
+        phase = header.partition('\n')[0] if ballot or cap > MAX_OUTPUT else ''
+        if phase in self._dispatched_phases:
             raise CloudError('joint_limit')
         wire._step_seconds()
         account = _account(self._config)
@@ -356,7 +309,7 @@ class _Client:
             progress = publish_request_progress('model', 'started', requested_model=spec['model'])
             self._remaining[family] -= 1
             if phase:
-                self._authors.add(phase)
+                self._dispatched_phases.add(phase)
             sent = True
 
         def settle_receipt(response_id, receipt):

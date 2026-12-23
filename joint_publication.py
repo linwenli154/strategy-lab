@@ -62,6 +62,10 @@ def freeze(run, memo, visible):
             sections.append(dict(title="补查依据与判断边界", text="\n".join(rows)))
     j["author_raw"] = memo
     j["publication"] = dict(sections=sections, visible=list(visible), protocol=2)
+    if j["route"] == "cloud" and j.get("delivery_version") == 2:
+        # A new prompt is bound to this edition. Archived votes must replay
+        # the exact prompt their reviewers saw, including the older protocol.
+        j["publication"]["ballot_protocol"] = 3
     if qualitative:
         j["publication"]["qualitative"] = True
     if j.get("context") and j["route"] == "local":

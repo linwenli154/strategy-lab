@@ -695,6 +695,54 @@ def _cost_label(metrics, calls):
     return '模型费用 ' + total
 
 
+def _joint_usage(records):
+    """Project per-call receipts without changing the study or its spending ledger."""
+    from providers import diagnostic_id
+
+    complete = incomplete = receipts = tokens = 0
+    total = Decimal(0)
+    seen, names, details = set(), [], []
+    for i, row in enumerate(records, 1):
+        code = row.get('code')
+        ref = row.get('response_id_hash')
+        duplicate = code == 'duplicate' or bool(ref and ref in seen)
+        if ref:
+            seen.add(ref)
+        name = diagnostic_id(row.get('actual'))
+        if name and name != 'openrouter/free' and name not in names:
+            names.append(name)
+        if duplicate:
+            outcome = '回执重复，待核对'
+        elif code in ('incomplete', 'response_truncated', 'output_truncated') or row.get('truncated') or (
+                row.get('finish_reason') in ('length', 'max_tokens')):
+            incomplete += 1
+            outcome = '回复不完整'
+        elif code == 'ok':
+            complete += 1
+            outcome = '完整回复'
+        elif code == 'pending':
+            outcome = '等待响应'
+        else:
+            outcome = _ATTEMPT_LABELS.get(code, '请求未完成')
+        usage = row.get('usage') or {}
+        amount = usage.get('cost')
+        cost = Decimal(str(amount)) if type(amount) in (int, float) else None
+        label = '费用未知'
+        if not duplicate and cost is not None and cost.is_finite() and cost >= 0:
+            total += cost
+            receipts += 1
+            label = _usd(cost.normalize())
+        count = usage.get('total_tokens')
+        if not duplicate and type(count) is int and count > 0:
+            tokens += count
+        phase = row.get('phase')
+        phase = phase if phase in ('检索', '分析', '讨论', '主笔', '表决', '修订', '复审') else '模型请求'
+        model = name or diagnostic_id(row.get('requested')) or '型号未确认'
+        details.append(f'{i}. {phase} · {model} · {outcome} · {label}')
+    return dict(model_responses=complete, incomplete=incomplete, tokens=tokens,
+                cost_reported_calls=receipts, actual_reported_usd=total.normalize()), names, details
+
+
 def model_usage(p):
     """Inspect one round at a time without changing the report or triggering a call."""
     from providers import diagnostic_id
@@ -712,6 +760,11 @@ def model_usage(p):
     progress = run.get('request_progress') or {}
     calls = max(metrics.get('model_calls', 0), progress.get('model_calls', 0))
     names = [name for name in run.get('actual_models', []) if diagnostic_id(name) and name != 'openrouter/free']
+    joint = run.get('joint')
+    if joint:
+        records = joint.get('calls', [])
+        calls = max(calls, len(records))
+        metrics, names, details = _joint_usage(records)
     if run.get('offline_inference'):
         st.caption('本机推理 · 使用已检索原文摘录' if any(s.get('official_excerpt') for s in run.get('sources', []))
                    else '本机推理 · 未联网检索')
@@ -724,7 +777,12 @@ def model_usage(p):
     st.caption('实际响应模型：' + ('、'.join(names) or ('型号未确认' if calls else '尚无模型响应')))
     limit = (run.get('resume_policy') or run.get('config') or {}).get('max_model_calls')
     cap = f' · 本轮上限 {limit} 次' if limit is not None else ''
-    st.caption(f"模型请求：{calls} 次{cap} · 已收到模型响应：{metrics.get('model_responses', 0)} 次")
+    if joint:
+        complete, partial = metrics['model_responses'], metrics['incomplete']
+        st.caption(f"模型请求：{calls} 次{cap} · 完整回复 {complete} 次 · 回复不完整 {partial} 次"
+                   f" · 未确认回复 {calls - complete - partial} 次")
+    else:
+        st.caption(f"模型请求：{calls} 次{cap} · 已收到模型响应：{metrics.get('model_responses', 0)} 次")
     if calls:
         tokens = metrics.get('tokens', 0)
         st.caption(_cost_label(metrics, calls) + (f' · 已报告 {tokens:,} tokens' if tokens else ''))
@@ -732,6 +790,10 @@ def model_usage(p):
     if code:
         status = run.get('error_http_status')
         st.caption('未完成原因：' + _ATTEMPT_LABELS.get(code, code) + (f' · HTTP {status}' if status else ''))
+    if joint:
+        for line in details:
+            st.caption(line)
+        return run
     if metrics.get('model_switches'):
         st.caption(f"自动切换模型：{metrics['model_switches']} 次 · 沿用当前问题、前文与证据")
     attempts = [item for event in run.get('routing_events', []) for item in event.get('attempts', [])]
@@ -1072,7 +1134,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261223.40.1">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261223.40.2">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

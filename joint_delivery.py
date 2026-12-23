@@ -125,6 +125,23 @@ def propositions(run, visible):
 
 def ballot_prompt(j):
     props = j["propositions"]
+    if j.get("publication", {}).get("ballot_protocol") == 3:
+        revised = j.get("review", {}).get("revised")
+        issues = ("整稿票之后，只回应系统分配给你的异议编号，每项单独一行，逐条写出依据。"
+                  if revised else "初审不写异议编号。")
+        return (
+            "只审下方完整正文，检验数字、引用、假设和结论。不要替其它席位投票。\n稿件指纹 "
+            + j["seal"] + "\n稿件正文\n" + j["draft"]
+            + "\n独立命题（可反对，不是稿件主张）\n"
+            + "\n".join(p["id"] + " " + p["text"] + " " + _refs(p["ids"]) for p in props)
+            + "\n只提交纯文本票单，不要分析过程、序号或标题。第一行只能选一个词，同意｜、保留｜、退回｜，"
+              "紧接一条针对正文的具体理由，限三十字。关键错误退回，依据存疑保留，论证充分才同意。"
+              "区分对报告的评价和对经营行动的态度。明确写出认可的论证或稿件缺陷，理由不再出现第二个票型。"
+            + issues
+            + f"最后{len(props)}行按顺序评议命题。每行写P编号、单一立场（支持、反对、保留三选一）、"
+              "相应[S编号]和十五字内的实质依据，用空格隔开。只引命题所列的来源，比较事实须引齐，"
+              "每个来源单独用方括号。证据不够时对该命题投保留，不要复述命题。"
+        )
     if j.get("research_depth_version") in (1, 2):
         revised = j.get("review", {}).get("revised")
         compact = ""

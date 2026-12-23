@@ -356,6 +356,14 @@ def _review_sections(run):
     if review["new_checks"]:
         summary.append("新增复算依据")
         summary.extend(_check_text(x) for x in review["new_checks"])
+    elif not local and review["stage"] != "collect" and review.get("supplement_protocol") == 1:
+        extra = [sid for item in review["log"] for sid in item["new_ids"]]
+        if not extra:
+            summary.append("本次未取得新公开原文，已有资料和待核选段不计作新原文。")
+        elif review.get("revised"):
+            from joint_engine import _ref_ids
+            used = set(_ref_ids(j["draft"])).intersection(extra)
+            summary.append(f"修订稿正文引用新增摘录 {len(used)}/{len(extra)}。本次未增加独立同比核对记录。")
     elif not local and review["stage"] != "collect":
         summary.append("本次补查未新增可复算指标。")
     sections = [dict(title=_RECHECK_TITLE if local else "异议与补查结果", text="\n".join(summary))]
