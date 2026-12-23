@@ -145,11 +145,16 @@ class UsageLedger:
 
     @staticmethod
     def _today(db, scope, owner, day):
+        # A reconciled opening may carry an aggregate count. Keep that
+        # separate from per-call receipts, including after a worker restart.
         return db.execute("""
-            SELECT COUNT(*) AS calls, COALESCE(SUM(owner=?), 0) AS visitor_calls,
+            SELECT COALESCE(SUM(n),0) AS calls, COALESCE(SUM((owner=?)*n),0) AS visitor_calls,
                    COALESCE(SUM(charged), 0) AS charged,
                    EXISTS(SELECT 1 FROM usage WHERE scope=? AND blocked=1) AS blocked
-              FROM usage WHERE scope=? AND day=?
+              FROM (SELECT owner, charged, CASE
+                  WHEN kind='opening' AND ticket LIKE 'opening:%'
+                  THEN MAX(1, CAST(substr(ticket,9) AS INTEGER)) ELSE 1 END AS n
+                  FROM usage WHERE scope=? AND day=?)
         """, (owner, scope, scope, day)).fetchone()
 
     def reserve(self, scope, visitor, run, kind, cfg, *, reserved_usd=0):

@@ -179,13 +179,84 @@ def _account(config):
     return data
 
 
+_RECONCILE_WINDOW = frozenset('20261223' + f'{m//60:02d}{m%60:02d}' for m in range(8*60+50,9*60+17))
+
+def _open_20261223(config, account, path, scope):
+    """One short reconciliation on the original instance's replacement only.
+    Carry 89 attempts, reserving more than billed plus one full outstanding
+    request. Never infer success or insert per-call results from an aggregate.
+    """
+    import os
+    from pathlib import Path
+    import stat
+    from usage_ledger import _digest
+
+    def today():
+        return datetime.now(timezone.utc).strftime('%Y%m%d%H%M') in _RECONCILE_WINDOW
+
+    marker = path.with_name('.' + path.name + '.initialized')
+    if (not today() or Path(__file__).resolve() != Path('/mount/src/strategy-lab/joint_provider.py')
+            or type(config) is not _Config or not config.allow_public or not config.auto_review
+            or Decimal(str(config.budget_usd)) != TOTAL
+            or os.path.lexists(path) or os.path.lexists(marker)):
+        return
+    if (not check_account({'data': account}, required_usd='0.000001')['ok']
+            or Decimal(str(account['limit'])) != TOTAL or account['is_free_tier'] is not False):
+        return
+    prior = Decimal(str(account['usage']))
+    if (not Decimal('0.14650') <= prior < Decimal('0.14750')
+            or type(account.get('usage_daily')) not in (int,float)
+            or not Decimal('0.03850') <= prior - Decimal(str(account['usage_daily'])) < Decimal('0.03900')
+            or not Decimal('0.10860') <= Decimal(str(account['usage_daily'])) < Decimal('0.10870')
+            or any(type(account.get(k)) not in (int, float) or account[k] != 0 for k in
+                   ('byok_usage', 'byok_usage_daily', 'byok_usage_weekly', 'byok_usage_monthly'))
+            or any(type(account.get(k)) not in (int, float) or account[k] != account['usage']
+                   for k in ('usage_weekly', 'usage_monthly'))):
+        return
+
+    root = path.parent
+    root.mkdir(mode=0o700, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise CloudError('account_mismatch')
+    # Visitor storage shares this directory, but any existing paid ledger,
+    # journal, marker, or failed opening must block another opening.
+    if any('joint' in entry.name.lower() for entry in root.iterdir()):
+        raise CloudError('account_mismatch')
+    if json.dumps(_account(config), sort_keys=True) != json.dumps(account, sort_keys=True) or not today():
+        raise CloudError('account_mismatch')
+    # O_EXCL also serializes independent workers. Never clear a failed claim.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    os.close(os.open(root / '.joint-opening-20261223.used', flags, 0o600))
+    if os.path.lexists(marker):
+        raise CloudError('account_mismatch')
+    os.close(os.open(path, flags, 0o600))
+    book = UsageLedger(path)
+    with book._connection(write=True) as db:
+        if db.execute('SELECT 1 FROM usage LIMIT 1').fetchone() or not today():
+            raise CloudError('account_mismatch')
+        # A verified aggregate, never a model call or a new allowance.
+        # Use the same calendar day as the ledger. Withhold the prior
+        # reserve, 88 reported charges, rounding, and MAX_COST outstanding.
+        day = book._day()
+        db.execute("""INSERT INTO usage(ticket, scope, owner, research, day, kind, reserved,
+                      charged, receipt, pending) VALUES(?, ?, ?, ?, ?, 'opening', 205000, 205000, ?, 0)""",
+                   ('opening:89', _digest('scope', scope), _digest('owner', 'server'),
+                    _digest('run', 'lifetime'), day, str(prior)))
+
+
 def _ledger(config, account):
     # Reuse the ledger's non-resetting per-run cap across *all* visitors and
     # turns. A ticket lacking a verified receipt retains the full reservation.
     scope = 'joint-v1-' + hashlib.sha256(config._key.encode()).hexdigest()
     path = service_usage.workspace_directory() / 'joint-usage.sqlite3'
     with _INIT_LOCK:
-        ledger = UsageLedger(path, create=account['usage'] == 0)
+        if account['usage'] > 0:
+            _open_20261223(config, account, path, scope)
+        try:
+            ledger = UsageLedger(path, create=account['usage'] == 0)
+        except ServiceError:
+            raise CloudError('ledger_unavailable') from None
     previous = ledger.summary(scope, 'server', 'lifetime')
     if previous['blocked'] or previous['charged_usd'] < account['usage']:
         raise CloudError('account_mismatch')
