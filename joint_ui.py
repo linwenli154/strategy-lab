@@ -34,6 +34,8 @@ def status(run, report=None):
     j = run["joint"]
     review = j.get("review")
     manuscript = ("修订稿 · " if review.get("revised") else "首稿 · ") if review else ""
+    if j.get("refresh"):
+        manuscript = "补充修订稿 · "
     if j.get("publication_version") == 1:
         report = report or delivery(run)
         label = "尚未签发"
@@ -189,6 +191,10 @@ def _receipt_matches(j, seat, phase, raw, seal=None):
         or sum(c.get("response_id_hash") == call["response_id_hash"] for c in j["calls"]) != 1
     ):
         return False
+    if phase == "复审" and j.get("refresh"):
+        return bool(call.get("prompt_hash")) and len(j["calls"]) == 7 and all(
+            c.get("prompt_hash") == call["prompt_hash"] for c in j["calls"][1:]
+        )
     if phase == "复审":
         review = j["review"]
         prompt = review.get("dispatch", {}).get(seat, review.get("ballot_prompt"))
@@ -404,6 +410,8 @@ def _supplement_receipts(run):
 
     receipts = [c for c in calls if complete(c)]
     phases = [("分析", 6), ("讨论", 6), ("主笔", 1), ("表决", 6)]
+    if j.get("refresh"):
+        phases = [("修订", 1), ("复审", 6)]
     if j.get("review"):
         phases.extend([("修订", 1), ("复审", 6)])
     lines = ["按请求记录统计收到选段且返回完整答复的席位。引用仅表示正文列出该编号，选段仍需独立核实。"]
@@ -493,12 +501,16 @@ def appendix(run):
             choice, reason = _ballot(j, seat["name"])
             if choice != "待表决":
                 votes.append(label + "　" + choice + "　" + reason)
-    sections.extend(
-        [
-            dict(title="逐席表决", text="\n\n".join(votes) or "尚无投票"),
-            dict(title="取证与交叉讨论", text="\n\n".join(discussion)),
-        ]
-    )
+    sections.append(dict(title="逐席表决", text="\n\n".join(votes) or "尚无投票"))
+    if a := j.get("refresh"):
+        lines = [f"基于第 {a['base_version']} 版公开底稿。上版审议指纹 {a['parent_seal']}",
+                 "本轮重新读取公开资料，结合本次选段修订。未重复上版的独立分析和讨论，不沿用旧票。",
+                 "上版背景（不作本轮证据）　" + j["context"]]
+        lines.extend(row["topic"] + "　" + ("、".join(row["ids"]) or "没有新增摘录") for row in a["log"])
+        lines.extend(seat["name"] + "　" + seat["model"] for seat in j["roster"])
+        sections.append(dict(title="上版依据与本轮补查", text="\n\n".join(lines)))
+    else:
+        sections.append(dict(title="取证与交叉讨论", text="\n\n".join(discussion)))
     if publication and j.get("author_raw") and j["author_raw"] not in j["draft"]:
         raw = j["author_raw"]
         author = next((c for c in reversed(j["calls"]) if c["phase"] in ("修订", "主笔")), {})
@@ -518,7 +530,7 @@ def appendix(run):
                 "\n\n".join(x["seat"]+"　原计票 "+x["original"]+"　原文复读 "+x["choice"]+"　"+x["reason"] for x in normalized),
             ))
     if j.get("delivery_version") in (1, 2) and j["votes"]:
-        phase = "复审" if revised else "表决"
+        phase = "复审" if revised or j.get("refresh") else "表决"
         ballots = []
         for seat in j["roster"]:
             name = seat["name"]
@@ -560,6 +572,12 @@ def progress(run):
     import streamlit as st
 
     j = run["joint"]
+    if a := j.get("refresh"):
+        n = len(a["log"]) + len(j["calls"])
+        total = len(a["tasks"]) + 7
+        st.progress(min(1, n / total), text=f"第 {j['version']} 版　{run['stage']}　·　{n}/{total}")
+        st.caption(f"补查 {len(a['log'])}/{len(a['tasks'])}　复审有效票 {_tally(j,j,valid=True)}/6　不沿用旧票")
+        return
     n = len(j["calls"]) + len(j["search_log"])
     total = 31
     review = j.get("review")
@@ -689,6 +707,20 @@ def _attachment(p):
     grant = st.checkbox("允许" + recipients + "仅在本轮使用上述选段", key=key + digest([part, j["route"]]))
     reuse = _reuse_choice(p, part)
     busy = run["status"] in ("running", "paused", "needs_clarification")
+    if not busy and not reuse and j.get("auto_review") and j.get("route") == "cloud":
+        from joint_refresh import candidate, start
+        base = candidate(p, q)
+        if base:
+            old = base["joint"]
+            st.caption(f"可直接修订 {old['target']} 第 {old['version']} 版（{old['seal'][:10]}）。"
+                       "重新补查公开原文，结合这次选段和上版公开报告修订一次，六席重新会签。"
+                       "不重复讨论，不发送此前上传的资料，最多 7 次模型调用。")
+            if st.button("补查并复审上版报告", key=key+"refresh"+old["seal"], disabled=not grant):
+                if start(p, base, q, part):
+                    st.rerun()
+                st.error(p["workspace_error"])
+                return
+            st.caption("需要六席从头研究并重新讨论时，选择下方按钮。")
     if busy:
         st.caption("已保存上传资料。等当前轮结束或点击停止研究后，即可携带选段发起新一轮。")
     if st.button(

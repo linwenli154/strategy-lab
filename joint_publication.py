@@ -41,6 +41,15 @@ def freeze(run, memo, visible):
     if j["route"] == "cloud" and j.get("delivery_version") == 2 and not j.get("review"):
         j["ballot_reader_version"] = 2
     sections = compose(run, memo, visible)
+    if "refresh" in j:
+        # Send the exact authored answer to all six reviewers. Place it
+        # before the computed tables, never as a post-vote annotation.
+        from joint_revision import _official_note
+        notes = [f"[{s['id']}] {note}" for s in run["sources"] if s["id"] in visible
+                 and s.get("original_read") and (note := _official_note(s))]
+        sections = [dict(title="补查后的判断与行动条件", text=memo), *sections]
+        if notes:
+            sections.append(dict(title="报表补查与口径", text="\n".join(notes)))
     qualitative = not sections
     if qualitative:
         # No parsed, comparable table. Keep the actual qualitative manuscript,
@@ -201,7 +210,12 @@ def _check(run):
         return None
     review = j.get("review", {})
     revised = bool(review.get("revised"))
-    n = 32 if revised else 25
+    refresh = "refresh" in j
+    if refresh:
+        from joint_refresh import valid_inputs
+        if not valid_inputs(run):
+            return None
+    n = 7 if refresh else 32 if revised else 25
     calls = j["calls"]
     if (
         len(calls) != n
@@ -209,7 +223,7 @@ def _check(run):
         or len(j["roster"]) != 6
         or len({s["model"] for s in j["roster"]}) != 6
         or len({s["name"] for s in j["roster"]}) != 6
-        or any(len(j[group]) != 6 for group in ("queries", "findings", "challenges", "search_log"))
+        or any(len(j[group]) != (0 if refresh else 6) for group in ("queries", "findings", "challenges", "search_log"))
     ):
         return None
     if j["route"] == "cloud":
@@ -248,9 +262,9 @@ def _check(run):
     valid, agree = 0, 0
     for i, seat in enumerate(j["roster"]):
         name, model = seat["name"], seat["model"]
-        if j["search_log"][i]["seat"] != name or j["queries"][i]["seat"] != name:
+        if not refresh and (j["search_log"][i]["seat"] != name or j["queries"][i]["seat"] != name):
             return None
-        for offset, phase, group in ((0, "检索", None), (6, "分析", "findings"), (12, "讨论", "challenges")):
+        for offset, phase, group in (() if refresh else ((0, "检索", None), (6, "分析", "findings"), (12, "讨论", "challenges"))):
             rec = calls[i + offset]
             if rec["phase"] != phase or not _credentials(j, rec, name, model):
                 return None
@@ -262,7 +276,7 @@ def _check(run):
                     return None
         vote = j["votes"][i]
         rec = calls[n - 6 + i]
-        phase = "复审" if revised else "表决"
+        phase = "复审" if revised or refresh else "表决"
         if (
             vote["seat"] != name
             or rec["phase"] != phase
@@ -289,7 +303,7 @@ def _check(run):
         agree += choice == "同意"
     author = calls[n - 7]
     if (
-        author["phase"] != ("修订" if revised else "主笔")
+        author["phase"] != ("修订" if revised or refresh else "主笔")
         or not _credentials(j, author, j["roster"][0]["name"], j["roster"][0]["model"])
         or author["code"] != "ok"
         or author["response_hash"] != digest(j["author_raw"])
@@ -360,7 +374,7 @@ def delivery(run):
                     f"按原始回执分开读取整稿与分项后为「{v['choice']}」。"
                     "请对照下方理由和附录中的原始回复。本次复核没有新增投票。"
                 )
-    incomplete = [f"{c['seat']}的{c['phase']}" for c in j["calls"][:18] if c["code"] != "ok"]
+    incomplete = [f"{c['seat']}的{c['phase']}" for c in j["calls"][:18] if c["code"] != "ok" and "refresh" not in j]
     if incomplete:
         lines.append("前期未取得完整回复的环节包括" + "、".join(incomplete) + "。各席对正文的投票单独记录。")
     for v in j["votes"]:

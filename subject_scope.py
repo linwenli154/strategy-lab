@@ -36,8 +36,15 @@ def _scope(kind, label, *, origin='explicit', boundary='', subjects=None, option
 
 # Strip instructions only from the beginning of a candidate phrase. Do not feed
 # arbitrary question text (e.g. a follow-up about a metric) back as a legal name.
+# Require the verb and 的 together. Never discard a name, ticker, or exchange
+# by matching everything up to the last 的 in an upload follow-up.
+_UPLOAD_INTRO = (
+    r'(?:(?:根据|依据|结合|基于|参考|按照|按|使用|用)\s*)?(?:我们?|本人)?'
+    r'(?:刚刚|刚才|刚|本次|这次|最新|新)?(?:补充上传|补充|上传)的\s*'
+)
 _INTRO = re.compile(
-    r'^(?:请问|请你|请|能否|能帮我|可否|可以|帮我|从行业角度|帮忙|我们|一下|分别|重点|深入|详细|全面|继续|再|改为|换成|'
+    r'^(?:' + _UPLOAD_INTRO + r'|'
+    r'请问|请你|请|能否|能帮我|可否|可以|帮我|从行业角度|帮忙|我们|一下|分别|重点|深入|详细|全面|继续|再|改为|换成|'
     r'如何|为什么|(?:是否|应否|能否|要不要|值得)?进入(?=.{1,14}(?:行业|市场|赛道))|给我一份|给我|希望|想|我|研究|分析|评估|调研|了解|解读|梳理|比较|比一比|对比|对照|对标|看看|关于|针对|'
     r'从(?:银行|制造企业|多元化集团|订阅软件)(?:的)?角度看|以(?=[\w·]{2,36}为例)|'
     r'在|从|对|就|把|拿|将|看|尤其|关注|提取|查询|查找|查阅|查一下|查|检索|搜索|获取|核对|核实|知道|'
@@ -246,13 +253,17 @@ def _coded_scope(text, previous):
         rest = phrase[first.end():].lstrip()
         separator = re.match(r'以及|[、与和及跟,]|(?i:vs\.?)|对比|相比', rest)
         a = _listed(first, previous)
-        if separator and (second := _TICKER.match(rest[separator.end():].lstrip())):
+        if separator:
+            other = re.sub(r'^' + _UPLOAD_INTRO, '', rest[separator.end():].lstrip())
+            second = _TICKER.match(other)
+            if not second:
+                continue
             b = _listed(second, previous)
             if _duplicate_identity(a, b):
                 return dict(_scope('comparison', '两家企业对比', subjects=[],
                                    boundary='证券简称或代码重复，请确认两个不同主体。'), requires_pair=True)
             return _compare(a, b)
-        if not separator and not re.search(r'比较|对比|与|跟|对标|两家|哪家', rest):
+        if not re.search(r'比较|对比|与|跟|对标|两家|哪家', rest):
             return a
     return None
 

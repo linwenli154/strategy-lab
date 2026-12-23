@@ -444,6 +444,8 @@ def _biblio(run, prefer=()):
 def _selection(run):
     j = run["joint"]
     revision = {}
+    if "refresh" in j:
+        revision["refresh"] = j["refresh"]
     if j.get("scenario_only"):
         revision["scenario_only"] = True
     if "supplement_context_version" in j:
@@ -554,6 +556,9 @@ def supplement_guidance(run, phase, visible):
 
 
 def _prompt(run, phase, i):
+    if "refresh" in run["joint"]:
+        from joint_refresh import prompt
+        return prompt(run, phase)
     if phase == "表决" and run["joint"].get("publication") and run["joint"]["route"] == "local":
         from joint_publication import ballot
         return ballot(run)
@@ -1440,6 +1445,11 @@ def step(run, client, searcher):
         return
     _start(run, client)
     j = run["joint"]
+    if "refresh" in j:
+        from joint_refresh import advance
+        advance(run, client, searcher)
+        run["revision"] += 1
+        return
     if "review" in j:
         from joint_revision import advance
 

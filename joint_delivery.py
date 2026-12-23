@@ -310,8 +310,8 @@ def _verified_ballots(run):
 
     j = run["joint"]
     revised = j.get("review", {}).get("revised")
-    phase = "复审" if revised else "表决"
-    calls = j["calls"][26 if revised else 19 :]
+    phase = "复审" if revised or j.get("refresh") else "表决"
+    calls = j["calls"][1 if j.get("refresh") else 26 if revised else 19 :]
     counts = Counter(c.get("response_id_hash") for c in j["calls"])
     for i, seat in enumerate(j["roster"]):
         name = seat["name"]

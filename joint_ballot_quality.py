@@ -262,7 +262,7 @@ def issues(j, *, first=False):
     if prior and j.get("ballot_reader_version") == 2:
         scoped = dict(scoped, ballot_reader_version=2)
     revised = bool(not prior and review.get("revised"))
-    phase = "复审" if revised else "表决"
+    phase = "复审" if revised or j.get("refresh") else "表决"
     visibility = {
         c["seat"]: set(c["available"]) for c in j["calls"] if c["phase"] == phase
     }
