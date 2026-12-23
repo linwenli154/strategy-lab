@@ -382,6 +382,7 @@ def initialize(run, route, *, previous=None, supplements=(), reuse_private=False
         professional_version=1,
         decision_version=1,
         vote_guard_version=2,
+        quote_reader_version=1,
         professional_basis=basis(run.get("study") or {}),
         public_archive=_public_archive(previous, clean(target, 160)),
     )
@@ -468,6 +469,8 @@ def _selection(run):
         revision["author_raw"] = j.get("author_raw")
     if "vote_guard_version" in j:
         revision["vote_guard_version"] = j["vote_guard_version"]
+    if "quote_reader_version" in j:
+        revision["quote_reader_version"] = j["quote_reader_version"]
     if "decision_version" in j:
         revision["decision_version"] = j["decision_version"]
     if "professional_version" in j:
@@ -1323,7 +1326,30 @@ def _assess_action(reason, draft):
     return reason
 
 
-def _parse(text, *, review=None, version=None, guard=None, draft=""):
+def _endorses_quoted_limit(reason, manuscript):
+    """Only a complete, affirmative sentence about the exact author's conclusion.
+
+    Never ignore unquoted disagreement, a different draft, or a bare 'yes'.
+    This test does not edit the reason stored with the vote.
+    """
+    if not manuscript:
+        return False
+    match = re.fullmatch(
+        r"(?:(?:根据|依据|基于)(?:所|已)?(?:提供的)?(?:资料|材料|数据|原文|证据)[，,])?"
+        r"(?:该|本)?(?:报告|正文|稿件)(?:中|的|中的)?(?:结论|判断|观点)[：:]?"
+        r"(?:“([^”\n]{12,120})”|「([^」\n]{12,120})」)"
+        r"(?:是|属于)(?:合理|恰当|审慎|准确|正确)(?:的)?[。！!]?", reason)
+    if not match:
+        return False
+    quote = (match[1] or match[2]).removesuffix("。")
+    if not re.fullmatch(r"(?:证据|依据|材料)不足[，,](?:暂时|尚|暂)?(?:无法|不能)(?:确认|判定|判断|认定|确定)[^。！？!?；;「」“”\n]{4,94}", quote):
+        return False
+    if re.search(r"不(?:同意|支持|赞成)|异议|退回|否决|拒绝|错误|矛盾|争议|保留|反对|但|然而|报告|稿件", quote):
+        return False
+    return bool(re.search(r"(?m)^主笔观点[ 　]+「" + re.escape(quote) + r"。?」[ \t]*$", manuscript))
+
+
+def _parse(text, *, review=None, version=None, guard=None, draft="", quote_draft=""):
     if version == 2:
         from joint_delivery import normalized_line
 
@@ -1345,6 +1371,8 @@ def _parse(text, *, review=None, version=None, guard=None, draft=""):
         assessment = re.sub(r"不(?:应|建议)退回", "无需退回", assessment)
         if choice == "同意" and draft:
             assessment = _assess_action(assessment, draft)
+        if choice == "同意" and _endorses_quoted_limit(reason, quote_draft):
+            assessment = "明确认同正文对证据局限的判断"
     if review and review.get("ruling_version") == 2 and review.get("revised"):
         assessment = re.sub(
             r"(?:已)?(?:标注|标明|注明)(?:为)?[“「]?证据不足[”」]?[，、 ]*(?:未推断|未下结论|未作推断|未作断言|未据此推断)",
@@ -1381,7 +1409,12 @@ def parse_vote(text, j, *, review=None):
         if raw and not text:
             return "无效", ""
         draft = panel.get("draft", "")
-    choice, reason = _parse(text, review=review, version=j.get("delivery_version"), guard=guard, draft=draft)
+    quote_draft = ""
+    if j.get("quote_reader_version") == 1 and j.get("publication_version") == 1:
+        edition = j if review else (j.get("review") or {}).get("first") or j
+        quote_draft = edition.get("draft", "")
+    choice, reason = _parse(text, review=review, version=j.get("delivery_version"), guard=guard,
+                            draft=draft, quote_draft=quote_draft)
     if "vote_guard_version" in j and (type(guard) is not int or guard not in (1, 2)):
         return ("无效" if text else "缺票"), ""
     strict = guard in (1, 2)
