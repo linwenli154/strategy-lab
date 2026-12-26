@@ -139,6 +139,9 @@ def ballot_prompt(j):
               "区分对报告的评价和对经营行动的态度。明确写出认可的论证或稿件缺陷，理由不再出现第二个票型。"
             + ("整稿票只投一次，票型与理由用全角竖线隔开。不得逐句重复投票。"
                if j["publication"].get("review_layout") == 1 else "")
+            + ("严格分行：只在第一行开头写一次票型和竖线，禁止按章节分别投票。"
+               "其余各行必须以对应的D或P编号开头，不可合并编号。"
+               if j["publication"].get("separate_votes") == 1 else "")
             + issues
             + f"最后{len(props)}行按顺序评议命题。每行写P编号、单一立场（支持、反对、保留三选一）、"
               "相应[S编号]和十五字内的实质依据，用空格隔开。只引命题所列的来源，比较事实须引齐，"
@@ -305,6 +308,114 @@ def _cited_sections(lines, panel, original):
     return "\n".join([lines[0] + "｜" + " ".join(notes), *dispositions, *rows])
 
 
+def _scoped_dispositions(rows, panel, review, rec):
+    """Independently read a literal manuscript vote and assigned issue replies.
+
+    A reviewer can approve a report that explicitly leaves a subquestion
+    unresolved. Do not erase an objection to the *report*, manufacture P
+    positions or alter any raw text. Only for a verified, derived reading.
+    """
+    from joint_review import requests_return, objection, ballot_problem
+
+    assigned = [r["id"] for r in review.get("rulings", []) if r["seat"] == rec["seat"]]
+    if not assigned or len(rows) <= len(assigned):
+        return ""
+    header, notes, positions = rows[0], rows[1:1 + len(assigned)], rows[1 + len(assigned):]
+    if (not re.fullmatch(r"(?:整稿票?[：: ]*)?同意[｜|][^｜|]{5,180}", header)
+            or re.search(r"不同意|退回|保留意见|不予|不认可|拒绝|不应|异议|否决|改投|不能通过|不通过", header)
+            or re.search(r"错误|不成立|有误|不支持|不可信|应修改", re.sub(
+                r"(?:未发现|未见|没有)(?:关键|明显|重大)?(?:错误|问题)", "", header))):
+        return ""
+    # D responses are seat-specific. An absent position remains missing.
+    raw = "\n".join(rows)
+    if (re.findall(r"D[0-9]+", raw) != assigned or not quality._addressed(raw, set(assigned))
+            or re.findall(r"P[0-9]+", raw) != [p["id"] for p in panel["propositions"]][:len(positions)]):
+        return ""
+    for row in positions:
+        if (not re.fullmatch(r"P[1-4][ ：:]+(?:支持|保留|反对)[ ，,:：]+(?:\[S[1-9][0-9]*\])+.{4,180}", row)
+                or re.search(r"同意|退回|整稿|本稿|签发|票型|改投|[｜|]", row)):
+            return ""
+    qualified = False
+    for number, row in zip(assigned, notes):
+        m = re.fullmatch(rf"{number}[：:]\s*(已解决|部分解决|保留)[，,](.{{3,200}})", row)
+        if not m:
+            return ""
+        reason = re.sub(r"\s+", "", m[2])
+        if (re.search(r"整稿|主结论|核心|主要结论|关键结论|结论|同意|退回|反对|改投|异议|签发|否决|"
+                      r"不(?:予|应|能|可|宜|支持|通过|认可|成立)|[｜|]|错误|有误|矛盾|冲突|保留意见", reason)
+                or requests_return(reason) or objection(reason) or ballot_problem(reason)):
+            return ""
+        if re.search(r"(?:证据|依据|材料)(?:明显|严重)?不足", reason):
+            # Narrow, affirmative descriptions of acknowledged limits only.
+            if not (re.fullmatch(
+                    r"[^，。；,;]{2,32}已(?:明确|标注|标明|注明)(?:为)?(?:证据|依据|材料)不足[，,]"
+                    r"未(?:作推断|作断言|推断|据此推断)。?", reason)
+                    or re.fullmatch(
+                    r"[^，。；,;]{2,32}(?:仍|尚)(?:证据|依据|材料)不足[，,](?:稿件|正文|报告)(?:已)?"
+                    r"(?:保留不确定性|标明局限|披露缺口|注明局限)(?:但未补齐数据)?。?", reason)):
+                return ""
+            subject = re.split(r"已(?:明确|标注|标明|注明)|(?:仍|尚)(?=证据|依据|材料)", reason, maxsplit=1)[0]
+            if re.search(r"报告|正文|稿件|本稿|判断|论证|建议|推论|不足", subject):
+                return ""
+            qualified = True
+    return header if qualified else ""
+
+
+def _section_comments(rows, panel):
+    """Separate an explicit review of the overall conclusion from section notes.
+
+    A section alone is never a manuscript vote. Keep the full receipt for
+    audit; never infer, split or repair votes on the independent propositions.
+    """
+    from joint_review import requests_return, objection, ballot_problem
+
+    header, *tail = rows
+    first = re.fullmatch(r"(同意|保留|退回)[｜|]([^｜|]{5,180})", header)
+    if not first or not tail or re.search(r"[PD]\d|同意|退回|保留|改投|票型", first[2]):
+        return ""
+    choice, rationale = first.groups()
+    if choice == "同意":
+        if not re.match(r"(?:整稿|正文|报告|主笔观点与核心结论|总体结论|核心结论)", rationale):
+            return ""
+        if not re.search(r"一致|明确|合理|恰当|准确|充分|成立|审慎", rationale):
+            return ""
+    titles = {s["title"] for s in panel["publication"]["sections"]}
+    seen = set()
+    props = []
+    for row in tail:
+        item = re.fullmatch(r"(同意|保留|退回)[｜|]([^｜|]{4,240})", row)
+        if not item:
+            return ""
+        label, note = item.groups()
+        if (re.search(r"整稿|正文|本稿|本报告|签发|改投|票型|应当通过|同意|退回|保留意见|D\d", note)
+                or requests_return(note) or objection(note) or ballot_problem(note)):
+            return ""
+        if note.startswith("P"):
+            # Even if two claims are grouped, this is not a second manuscript vote.
+            cited = re.match(r"^(?:P[1-4]\s*)+", note)
+            if not cited or not re.search(r"\[S[1-9]\d*\]", note):
+                return ""
+            ids = re.findall(r"P[1-4]", cited[0])
+            if re.findall(r"P\d+", note) != ids or (choice == "同意" and label != choice):
+                return ""
+            props.extend(ids)
+        else:
+            # Repeated labels are only section comments for distinct, named
+            # chapters of the actual submitted manuscript, in the same voice.
+            section, sep, detail = note.partition("部分")
+            if (not sep or section not in titles or section in seen or props
+                    or len(detail.strip("，,：:。 ")) < 5 or label != choice or re.search(r"P\d", note)):
+                return ""
+            seen.add(section)
+    if choice == "同意" and (len(seen) < 2 or re.search(
+            r"不|未|缺|反对|有误|错误|矛盾|争议|否决|存疑|建议修改|异议|保留|驳回",
+            rationale + "".join(tail))):
+        return ""
+    if props != [p["id"] for p in panel["propositions"]]:
+        return ""
+    return header
+
+
 def review_header(raw, panel, review):
     """Recover an explicit whole-report decision only from a bound review receipt.
 
@@ -320,7 +431,7 @@ def review_header(raw, panel, review):
         return ""
     rows = [s.strip() for s in raw.splitlines() if s.strip()]
     props = [p["id"] for p in panel.get("propositions", [])]
-    if not props or len(rows) < len(props) + 1 or props != re.findall(r"P[0-9]+", raw):
+    if not props or not rows:
         return ""
     receipts = [c for c in panel.get("calls", []) if c.get("phase") == "复审"
                 and c.get("seal") == panel.get("seal") and c.get("code") == "ok"
@@ -331,6 +442,17 @@ def review_header(raw, panel, review):
     allowed = set(rec["available"])
     refs = set(re.findall(r"\[S([1-9][0-9]*)\]", raw))
     if not {"S" + num for num in refs} <= allowed or re.search(r"[\[\]]", re.sub(r"\[S[1-9][0-9]*\]", "", raw)):
+        return ""
+    if (panel.get("receipt_reread") == 2 and pub.get("section_reader") == "revision-2"
+            and review and review.get("revised") and panel.get("vote_guard_version") == 2):
+        literal = _scoped_dispositions(rows, panel, review, rec)
+        if literal:
+            return literal
+    if panel.get("receipt_reread") == 2 and panel.get("refresh") and not review:
+        literal = _section_comments(rows, panel)
+        if literal:
+            return literal
+    if len(rows) < len(props) + 1 or props != re.findall(r"P[0-9]+", raw):
         return ""
     # Require exactly the announced proposition rows, with their own reasons.
     # The proposition reader independently decides whether those votes count.

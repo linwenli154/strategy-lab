@@ -87,6 +87,7 @@ def freeze(run, memo, visible):
         j["publication"]["ballot_protocol"] = 3
         if j.get("refresh") or j.get("review", {}).get("revised"):
             j["publication"]["review_layout"] = 1
+            j["publication"]["separate_votes"] = 1
         # The reader is covered by the edition fingerprint. Never reinterpret
         # an archived receipt with newer rules when reopening a project.
         edition = "revision" if j.get("review", {}).get("revised") else "first"
@@ -388,8 +389,11 @@ def review_view(run):
     from joint_engine import _finish, parse_vote
     from joint_delivery import receipt_panel
     j = run.get("joint") or {}
+    pub = j.get("publication") or {}
+    scoped = pub.get("review_layout") == 1 and (j.get("refresh") or (
+        pub.get("section_reader") == "revision-2" and j.get("review", {}).get("revised")))
     if (run.get("status") != "partial" or j.get("route") != "cloud"
-            or j.get("receipt_reread") or (j.get("publication") or {}).get("review_layout")
+            or j.get("receipt_reread") or (pub.get("review_layout") and not scoped)
             or not (j.get("refresh") or j.get("review", {}).get("revised"))
             or not any(v.get("choice") == "无效" for v in j.get("votes", []))):
         return run
@@ -398,7 +402,7 @@ def review_view(run):
         return run
     derived = deepcopy(run)
     panel = derived["joint"]
-    panel["receipt_reread"] = 1
+    panel["receipt_reread"] = 2 if scoped else 1
     changed = False
     for vote in panel["votes"]:
         if vote["choice"] != "无效":
@@ -495,7 +499,8 @@ def delivery(run):
         if j.get("receipt_reread") or j["publication"].get("review_layout"):
             legacy.pop("receipt_reread", None)
             legacy["publication"] = dict(j["publication"])
-            legacy["publication"].pop("review_layout", None)
+            if j.get("receipt_reread") != 2:
+                legacy["publication"].pop("review_layout", None)
             if not j.get("receipt_reread"):
                 legacy.pop("line_recount", None)
         elif j.get("line_recount"):
