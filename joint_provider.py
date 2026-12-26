@@ -226,6 +226,71 @@ def availability(config, slots):
     return ''
 
 
+# Only operator-verified balances can bootstrap a completely replaced host.
+# The fingerprint limits the audit to one day, cap and cumulative amount. It
+# is a consistency check, not a credential or an authorization mechanism.
+_AUDITED_BALANCE = "affe46a2e35b7aa2fcdab7b427c6d3ee2ebce83eb2199fa40a6165dc07557d90"
+
+
+def _carry_verified_balance(config, account, path, scope):
+    """Reconcile idle, pre-today spend on a single-host deployment.
+
+    Never infer that a history is settled just because the daily counter
+    is zero. An operator checked the last activity, the outstanding request
+    and the non-resetting limit. A new balance needs a fresh audit.
+    """
+    import os
+    from pathlib import Path
+    import stat
+    from usage_ledger import _digest, _amount
+
+    def authorized_window():
+        now = datetime.now(timezone.utc)
+        stamp = f"{now.date()}|{_amount(account['limit'])}|{_amount(account['usage'])}"
+        return 9 <= now.hour < 11 and hashlib.sha256(stamp.encode()).hexdigest() == _AUDITED_BALANCE
+
+    marker = path.with_name('.' + path.name + '.initialized')
+    if (os.path.lexists(path) or os.path.lexists(marker)
+            or Path(__file__).resolve() != Path('/mount/src/strategy-lab/joint_provider.py')
+            or type(config) is not _Config or not config.allow_public or not config.auto_review
+            or Decimal(str(config.budget_usd)) != TOTAL):
+        return
+    if (not check_account({'data': account}, required_usd='0.000001')['ok']
+            or Decimal(str(account['limit'])) != TOTAL or account['is_free_tier'] is not False
+            or any(type(account.get(k)) not in (int, float) or account[k] != 0 for k in
+                   ('usage_daily', 'byok_usage', 'byok_usage_daily', 'byok_usage_weekly', 'byok_usage_monthly'))
+            or any(type(account.get(k)) not in (int, float) or account[k] != account['usage']
+                   for k in ('usage_weekly', 'usage_monthly')) or not authorized_window()):
+        return
+
+    root = path.parent
+    root.mkdir(mode=0o700, exist_ok=True)
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or any('joint' in entry.name.lower() for entry in root.iterdir())):
+        raise CloudError('account_mismatch')
+    if (json.dumps(_account(config), sort_keys=True) != json.dumps(account, sort_keys=True)
+            or not authorized_window()):
+        raise CloudError('account_mismatch')
+    # A failed or concurrent opening cannot acquire a second claim.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    os.close(os.open(root / '.joint-opening.used', flags, 0o600))
+    if os.path.lexists(marker):
+        raise CloudError('account_mismatch')
+    os.close(os.open(path, flags, 0o600))
+    book = UsageLedger(path)
+    with book._connection(write=True) as db:
+        if db.execute('SELECT 1 FROM usage LIMIT 1').fetchone() or not authorized_window():
+            raise CloudError('account_mismatch')
+        # Historical liability includes one unconfirmed call at its maximum
+        # plus the prior contingency and rounding. Do not record fake calls.
+        amount = _amount(account['usage']) + _amount(float(MAX_COST)) + 8000
+        db.execute("""INSERT INTO usage(ticket, scope, owner, research, day, kind, reserved,
+                      charged, receipt, pending) VALUES(?, ?, ?, ?, ?, 'opening', ?, ?, ?, 0)""",
+                   ('opening', _digest('scope', scope), _digest('owner', 'server'),
+                    _digest('run', 'lifetime'), book._day() - 1, amount, amount, str(account['usage'])))
+
+
 def _ledger(config, account):
     # Reuse the ledger's non-resetting per-run cap across *all* visitors and
     # turns. A ticket lacking a verified receipt retains the full reservation.
@@ -233,8 +298,10 @@ def _ledger(config, account):
     path = service_usage.workspace_directory() / 'joint-usage.sqlite3'
     with _INIT_LOCK:
         try:
+            if account['usage'] > 0:
+                _carry_verified_balance(config, account, path, scope)
             ledger = UsageLedger(path, create=account['usage'] == 0)
-        except ServiceError:
+        except (OSError, ServiceError):
             raise CloudError('ledger_unavailable') from None
     previous = ledger.summary(scope, 'server', 'lifetime')
     if previous['blocked'] or previous['charged_usd'] < account['usage']:
