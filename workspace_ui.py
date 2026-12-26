@@ -495,6 +495,8 @@ def downloads(p):
     stamp=(selected['run']['id'],selected['data_version'],selected['retained'])
     if (selected["run"].get("joint") or {}).get("line_recount"):
         stamp=(*stamp, "cited1")
+    if (selected["run"].get("joint") or {}).get("receipt_reread"):
+        stamp=(*stamp, "receipt1")
     if reviews:=selected['run'].get('reviews'):
         stamp=(*stamp,reviews[-1]['digest'])
     report_downloads(p,report,stamp)
@@ -604,6 +606,13 @@ def result_view(p):
     selected=current_or_retained_report(p)
     if selected:
         shown=selected['run']
+        display_project = p
+        if shown is run and shown.get('joint'):
+            from joint_publication import review_view
+            shown = review_view(run)
+            if shown is not run:
+                display_project = dict(p, run=shown)
+                st.caption('已按原始回执自动复核票型。原稿和回复未改动，计票差异见报告。')
         cited = [s for s in shown.get('sources', []) if s.get('official_excerpt')]
         if cited:
             st.caption(f'本轮提供了 {len(cited)} 份官方原文摘录，分析判断仍需复核。')
@@ -655,7 +664,7 @@ def result_view(p):
                 for source in cited:
                     original_card(source)
         with summary:
-            downloads(p)
+            downloads(display_project)
     elif not run and not waiting:
         saved = bool(st.session_state.get('_library') and not st.session_state.get('_save_error'))
         if local:
@@ -888,6 +897,9 @@ def model_usage(p):
 def _activity(p):
     with st.expander('研究记录与调用详情'):
         run = model_usage(p)
+        if run.get('joint'):
+            from joint_publication import review_view
+            run = review_view(run)
         if run.get('status') not in ('completed','complete') and run.get('gaps'):
             st.caption('未完成的原因（研究诊断，不是分析报告）：')
             for gap in run['gaps'][-8:]:
@@ -1220,7 +1232,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261226.42.0">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261226.42.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

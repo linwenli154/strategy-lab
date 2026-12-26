@@ -137,6 +137,8 @@ def ballot_prompt(j):
             + "\n只提交纯文本票单，不要分析过程、序号或标题。第一行只能选一个词，同意｜、保留｜、退回｜，"
               "紧接一条针对正文的具体理由，限三十字。关键错误退回，依据存疑保留，论证充分才同意。"
               "区分对报告的评价和对经营行动的态度。明确写出认可的论证或稿件缺陷，理由不再出现第二个票型。"
+            + ("整稿票只投一次，票型与理由用全角竖线隔开。不得逐句重复投票。"
+               if j["publication"].get("review_layout") == 1 else "")
             + issues
             + f"最后{len(props)}行按顺序评议命题。每行写P编号、单一立场（支持、反对、保留三选一）、"
               "相应[S编号]和十五字内的实质依据，用空格隔开。只引命题所列的来源，比较事实须引齐，"
@@ -301,6 +303,77 @@ def _cited_sections(lines, panel, original):
                 or quality.depth_issue(panel, prop, item, visible, receipts[0]["seat"])):
             return ""
     return "\n".join([lines[0] + "｜" + " ".join(notes), *dispositions, *rows])
+
+
+def review_header(raw, panel, review):
+    """Recover an explicit whole-report decision only from a bound review receipt.
+
+    Never promote a P item or a D disposition to a vote. Return only the
+    verbatim choice and rationale. The caller applies the usual veto checks.
+    """
+    from joint_engine import digest
+
+    pub = panel.get("publication") or {}
+    if (panel.get("route") != "cloud" or panel.get("delivery_version") != 2
+            or panel.get("ballot_reader_version") != 2 or pub.get("ballot_protocol") != 3
+            or not (panel.get("refresh") or review and review.get("revised"))):
+        return ""
+    rows = [s.strip() for s in raw.splitlines() if s.strip()]
+    props = [p["id"] for p in panel.get("propositions", [])]
+    if not props or len(rows) < len(props) + 1 or props != re.findall(r"P[0-9]+", raw):
+        return ""
+    receipts = [c for c in panel.get("calls", []) if c.get("phase") == "复审"
+                and c.get("seal") == panel.get("seal") and c.get("code") == "ok"
+                and c.get("response_id_hash") and c.get("response_hash") == digest(raw)]
+    if len(receipts) != 1:
+        return ""
+    rec = receipts[0]
+    allowed = set(rec["available"])
+    refs = set(re.findall(r"\[S([1-9][0-9]*)\]", raw))
+    if not {"S" + num for num in refs} <= allowed or re.search(r"[\[\]]", re.sub(r"\[S[1-9][0-9]*\]", "", raw)):
+        return ""
+    # Require exactly the announced proposition rows, with their own reasons.
+    # The proposition reader independently decides whether those votes count.
+    for pid, row in zip(props, rows[-len(props):]):
+        item = re.fullmatch(rf"{pid}[ ：:]+(支持|反对|保留|同意)[ ，,:：]+(?:\[S[1-9][0-9]*\])+\s*(.+)", row)
+        if not item or len(item[2]) < 4 or re.search(r"退回|同意|保留|[｜|]|整稿|签发|本稿|本报告|改投|票型", item[2]):
+            return ""
+    parts = rows[:-len(props)]
+    if review and review.get("revised"):
+        # Only a narrowly delimited issue-level reservation may be separated.
+        # Objections to the manuscript itself must never be discarded.
+        ids = {r["id"] for r in review.get("rulings", []) if r["seat"] == rec["seat"]}
+        if not ids or not quality._addressed(raw, ids) or len(parts) != len(ids) + 1:
+            return ""
+        if any(not re.fullmatch(r"D[1-9][0-9]*[：:]保留[，,](?:证据|资料|依据|材料)不足。?", row)
+               for row in parts[1:]):
+            return ""
+        parts = parts[:1]
+    elif any(re.search(r"D[0-9]+", row) for row in rows):
+        return ""
+    if len(parts) > 2:
+        # Some reviewers return a reservation on publication followed by
+        # cited point-by-point confirmations. Never infer assent from these.
+        if (parts[0] != "保留" or len(parts) < 6 or len(parts) % 2
+                or not re.search(r"缺|未能|不足|存疑|尚需", parts[1])):
+            return ""
+        for label, detail in zip(parts[2::2], parts[3::2]):
+            if (label != "同意" or not re.fullmatch(r"(?:\[S[1-9][0-9]*\])+\s*[^\[\]。！？]{5,125}。", detail)
+                    or re.search(r"退回|同意|保留|否决|通过|整稿|报告|稿件|签发|表决|[｜|]", detail)):
+                return ""
+        parts = parts[:2]
+    if len(parts) == 2 and parts[0] not in ("同意", "保留", "退回"):
+        return ""
+    match = re.fullmatch(r"(同意|保留|退回)(?:[ \t　]+|[｜|：:]\s*)(.{5,180})", " ".join(parts))
+    if not match:
+        return ""
+    choice, reason = match[1], match[2].strip()
+    if re.search(r"同意|保留|退回|[｜|]|D[0-9]|改投|票型|选择|签发|不予通过|无法通过", reason):
+        return ""
+    if choice == "同意" and re.search(r"不同意|不赞成|无法认可|反对|否决|错误|不成立|有误|不可信|建议修改|建议重写|不支持|不予|不通过|不认可|"
+                                       r"(?:报告|本稿|稿件|整稿|正文|结论).{0,9}(?:错误|不足|不成立|不可|存疑|欠缺|不够)", reason):
+        return ""
+    return choice + "｜" + reason
 
 
 def ballot_lines(raw, panel):

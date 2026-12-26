@@ -1397,6 +1397,16 @@ def _parse(text, *, review=None, version=None, guard=None, draft="", quote_draft
 
 
 def parse_vote(text, j, *, review=None):
+    result = _read_vote(text, j, review=review)
+    if result[0] != "无效" or not (j.get("receipt_reread") == 1
+                                    or (j.get("publication") or {}).get("review_layout") == 1):
+        return result
+    from joint_delivery import review_header
+    header = review_header(text, j, review)
+    return _read_vote(header, j, review=review) if header else result
+
+
+def _read_vote(text, j, *, review=None):
     guard = j.get("vote_guard_version")
     draft = ""
     if j.get("ballot_reader_version") == 2:

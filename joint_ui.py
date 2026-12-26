@@ -756,7 +756,8 @@ def meeting(p):
     st.caption("各席独立取证，阅读彼此的意见后交叉质询。最终对同一份稿件分别表决。")
     with st.expander("上传与补充资料", expanded=not bool(run["joint"]["findings"])):
         _attachment(p)
-    choices = [run] + list(reversed(history))
+    from joint_publication import review_view
+    choices = [review_view(x) for x in [run, *reversed(history)]]
     index = st.selectbox(
         "查看轮次",
         list(range(len(choices))),
@@ -787,7 +788,7 @@ def meeting(p):
             historical, workspace_report(historical), current_or_retained_report(historical)
         )
         st.caption("以下为所选历史版本。下载包含当时的审议意见和授权摘录。")
-        _toolbar(p, doc, slot="joint_history", stamp=("joint_history", shown["id"]))
+        _toolbar(p, doc, slot="joint_history", stamp=("joint_history", shown["id"], shown["joint"].get("receipt_reread", 0)))
     j = shown["joint"]
     review = j.get("review")
     revised = bool(review and review["revised"])

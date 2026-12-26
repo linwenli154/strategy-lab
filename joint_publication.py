@@ -85,6 +85,8 @@ def freeze(run, memo, visible):
         # A new prompt is bound to this edition. Archived votes must replay
         # the exact prompt their reviewers saw, including the older protocol.
         j["publication"]["ballot_protocol"] = 3
+        if j.get("refresh") or j.get("review", {}).get("revised"):
+            j["publication"]["review_layout"] = 1
         # The reader is covered by the edition fingerprint. Never reinterpret
         # an archived receipt with newer rules when reopening a project.
         edition = "revision" if j.get("review", {}).get("revised") else "first"
@@ -381,6 +383,42 @@ def check(run):
         return None
 
 
+def review_view(run):
+    """Read-only result for a pre-fix edition. Never modify the stored run."""
+    from joint_engine import _finish, parse_vote
+    from joint_delivery import receipt_panel
+    j = run.get("joint") or {}
+    if (run.get("status") != "partial" or j.get("route") != "cloud"
+            or j.get("receipt_reread") or (j.get("publication") or {}).get("review_layout")
+            or not (j.get("refresh") or j.get("review", {}).get("revised"))
+            or not any(v.get("choice") == "无效" for v in j.get("votes", []))):
+        return run
+    before = check(run)
+    if not before or before["valid_count"] >= 6:
+        return run
+    derived = deepcopy(run)
+    panel = derived["joint"]
+    panel["receipt_reread"] = 1
+    changed = False
+    for vote in panel["votes"]:
+        if vote["choice"] != "无效":
+            continue
+        result = parse_vote(vote["raw"], receipt_panel(panel, vote["seat"]), review=panel.get("review"))
+        if result[0] in ("同意", "保留", "退回"):
+            vote["choice"], vote["reason"] = result
+            changed = True
+    if not changed:
+        return run
+    _finish(derived)
+    derived["completed_at"] = run["completed_at"]
+    after = check(derived)
+    if (not after or after["valid_count"] <= before["valid_count"]
+            or j["calls"] != panel["calls"] or j["seal"] != panel["seal"]
+            or run["report"] != derived["report"] or derived["metrics"] != run["metrics"]):
+        return run
+    return derived
+
+
 def recount_refresh(run):
     """A derived ballot reading only. Check the immutable receipts before and after."""
     from joint_engine import _finish, parse_vote
@@ -454,7 +492,13 @@ def delivery(run):
         from joint_engine import parse_vote
 
         legacy = dict(j)
-        if j.get("line_recount"):
+        if j.get("receipt_reread") or j["publication"].get("review_layout"):
+            legacy.pop("receipt_reread", None)
+            legacy["publication"] = dict(j["publication"])
+            legacy["publication"].pop("review_layout", None)
+            if not j.get("receipt_reread"):
+                legacy.pop("line_recount", None)
+        elif j.get("line_recount"):
             legacy.pop("line_recount")
         else:
             legacy.pop("ballot_reader_version")
