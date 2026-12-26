@@ -110,6 +110,7 @@ def _extended(row):
 
 
 _BALLOT_PHASES = ('任务：表决\n', '任务：复审\n')
+_SEARCH_PHASES = ('任务：检索\n',)
 
 
 def _extension(row, auto_review):
@@ -120,6 +121,10 @@ def _extension(row, auto_review):
                 and row['ballot_max_tokens'] == catalog.BALLOT_OUTPUT
                 and token_cost(row, MAX_INPUT, catalog.BALLOT_OUTPUT) <= MAX_COST):
             return _BALLOT_PHASES, catalog.BALLOT_OUTPUT
+        if (row['family'] == 'Kimi' and type(row.get('search_max_tokens')) is int
+                and row['search_max_tokens'] == catalog.SEARCH_OUTPUT
+                and token_cost(row, MAX_INPUT, catalog.SEARCH_OUTPUT) <= MAX_COST):
+            return _SEARCH_PHASES, catalog.SEARCH_OUTPUT
     return (), MAX_OUTPUT
 
 
@@ -459,7 +464,8 @@ class _Client:
         cap = payload['max_tokens']
         header = payload['messages'][1]['content']
         ballot = self._config.auto_review and family == 'Claude' and header.startswith(_BALLOT_PHASES)
-        phase = header.partition('\n')[0] if ballot or cap > MAX_OUTPUT else ''
+        search = self._config.auto_review and family == 'Kimi' and header.startswith(_SEARCH_PHASES)
+        phase = header.partition('\n')[0] if ballot or search or cap > MAX_OUTPUT else ''
         if phase in self._dispatched_phases:
             raise CloudError('joint_limit')
         wire._step_seconds()

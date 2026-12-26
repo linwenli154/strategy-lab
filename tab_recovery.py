@@ -41,6 +41,23 @@ def _delivered(run):
             and (check(shown) or {}).get("valid_count") == 6)
 
 
+def _historical(run):
+    """Retain the verified parent of an amendment even with a disputed ballot.
+
+    Never promote an invalid ballot, carry a running job or reactivate a
+    pending charge. The old review remains marked incomplete in the history.
+    """
+    from joint_publication import check
+    j = (run or {}).get("joint") or {}
+    return bool(j.get("route") == "cloud" and run.get("status") == "partial"
+                and run.get("report_supported") and not run.get("data_stale")
+                and not run.get("async_request_outcome_unknown") and not run.get("step_open")
+                and not j.get("private") and not j.get("signed") and check(run)
+                and all(not c.get("unconfirmed") and c.get("code") in ("ok", "incomplete")
+                        and c.get("usage", {}).get("cost") is not None for c in j["calls"])
+                and all(c.get("code") == "ok" for c in j["calls"][-6:]))
+
+
 def _report(run):
     # Keep the immutable research, including cited excerpts, but not
     # worker identity, unfinished work, runtime configuration or grants.
@@ -64,7 +81,10 @@ def _reports(state):
         item = new_workspace_project("ai", run["question"])
         item.update(id=pid, company=p["company"], identity=p["identity"], created=p["created"],
                     data_version=p["data_version"], run=_report(run),
-                    run_history=[_report(old) for old in p.get("run_history", []) if _delivered(old)])
+                    run_history=[_report(old) for old in p.get("run_history", []) if _delivered(old) or (
+                        (run["joint"].get("refresh") or {}).get("parent_seal")
+                        and run["joint"]["refresh"]["parent_seal"] == (old.get("joint") or {}).get("seal")
+                        and _historical(old))])
         projects[pid] = item
     if not projects:
         return None
@@ -145,7 +165,7 @@ def outgoing(config, library, state):
     except Exception:
         usage = ""
     suffix = library.token[-16:]
-    stamp = (suffix, library.revision, library.expires_at)
+    stamp = (suffix, library.revision, library.expires_at, 2)
     try:
         if stamp != state.get("_reports_stamp"):
             state["_reports_capsule"] = capture(config, library)

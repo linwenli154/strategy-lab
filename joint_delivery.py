@@ -129,6 +129,13 @@ def ballot_prompt(j):
         revised = j.get("review", {}).get("revised")
         issues = ("整稿票之后，只回应系统分配给你的异议编号，每项单独一行，逐条写出依据。"
                   if revised else "初审不写异议编号。")
+        if j["publication"].get("separate_votes") == 2:
+            if revised:
+                issues = ("只回应实际分配给你的异议，每项一行，格式为编号、冒号、处理结果、逗号和依据。"
+                          "整稿理由若认为报告论据不充分，应投保留或退回。")
+            else:
+                issues = (f"本轮共写{1 + len(props)}行，第一行是唯一的整稿票和理由。"
+                          "其后仅允许下列命题编号开头，每个编号各写一行，不添加其他编号。")
         return (
             "只审下方完整正文，检验数字、引用、假设和结论。不要替其它席位投票。\n稿件指纹 "
             + j["seal"] + "\n稿件正文\n" + j["draft"]
@@ -361,6 +368,34 @@ def _scoped_dispositions(rows, panel, review, rec):
     return header if qualified else ""
 
 
+def _advisory_notes(rows, panel):
+    """Read only explicit non-approvals preceding extra, numbered observations.
+
+    Supplemental reviews assign no D numbers. Observations never become
+    a ruling or a proposition vote, and they cannot produce an approval.
+    """
+    first = re.fullmatch(r"(保留|退回)[｜|]([^｜|]{5,180})", rows[0])
+    if not first or re.search(r"改投|同意|票型|撤回|[DP]\d", first[2]):
+        return ""
+    props = [p["id"] for p in panel["propositions"]]
+    if not props or len(rows) <= len(props) + 1:
+        return ""
+    notes, positions = rows[1:-len(props)], rows[-len(props):]
+    ids = []
+    for note in notes:
+        m = re.fullmatch(r"D([1-9]\d{0,2})[ ：:|｜]+(?:(?:同意|保留|退回)[｜|])?([^|｜]{4,240})", note)
+        if not m or re.search(r"同意[：:]|改投|整稿|票型|撤回|签发|[PD]\d", m[2]):
+            return ""
+        ids.append(int(m[1]))
+    if ids != sorted(set(ids)):
+        return ""
+    for key, row in zip(props, positions):
+        if (not re.fullmatch(rf"{key}\s+(?:支持|保留|反对)\s+(?:\[S[1-9]\d*\]\s*)+.{{4,180}}", row)
+                or re.search(r"改投|票型|撤回|签发|整稿|同意|退回|[｜|]", row)):
+            return ""
+    return rows[0]
+
+
 def _section_comments(rows, panel):
     """Separate an explicit review of the overall conclusion from section notes.
 
@@ -449,7 +484,7 @@ def review_header(raw, panel, review):
         if literal:
             return literal
     if panel.get("receipt_reread") == 2 and panel.get("refresh") and not review:
-        literal = _section_comments(rows, panel)
+        literal = _advisory_notes(rows, panel) or _section_comments(rows, panel)
         if literal:
             return literal
     if len(rows) < len(props) + 1 or props != re.findall(r"P[0-9]+", raw):

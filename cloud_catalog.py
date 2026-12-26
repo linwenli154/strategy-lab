@@ -12,6 +12,7 @@ from cloud_budget import MAX_COST as REQUEST_CAP, MAX_INPUT as INPUT_LIMIT, MAX_
 MODELS_URL = "https://openrouter.ai/api/v1/models"
 AUTHOR_OUTPUT = 1024
 BALLOT_OUTPUT = 1536
+SEARCH_OUTPUT = 1024
 _MILLION = 1_000_000
 _PARAMETERS = {"max_tokens", "response_format", "structured_outputs"}
 
@@ -137,7 +138,11 @@ def _inspect(get, models, spec):
                 max_cost_usd=float(estimate))
     if estimate > REQUEST_CAP:
         return "over_budget", "单次估算费用超过 0.05 美元。"
-    extension = {"GPT": ("author", AUTHOR_OUTPUT), "Claude": ("ballot", BALLOT_OUTPUT)}.get(family)
+    extension = {
+        "GPT": ("author", AUTHOR_OUTPUT),
+        "Claude": ("ballot", BALLOT_OUTPUT),
+        "Kimi": ("search", SEARCH_OUTPUT),
+    }.get(family)
     if extension:
         role, cap = extension
         extended = prompt * INPUT_LIMIT + completion * cap

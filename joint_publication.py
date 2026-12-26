@@ -87,7 +87,7 @@ def freeze(run, memo, visible):
         j["publication"]["ballot_protocol"] = 3
         if j.get("refresh") or j.get("review", {}).get("revised"):
             j["publication"]["review_layout"] = 1
-            j["publication"]["separate_votes"] = 1
+            j["publication"]["separate_votes"] = 2
         # The reader is covered by the edition fingerprint. Never reinterpret
         # an archived receipt with newer rules when reopening a project.
         edition = "revision" if j.get("review", {}).get("revised") else "first"
