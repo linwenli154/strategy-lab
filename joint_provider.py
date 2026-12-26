@@ -71,7 +71,12 @@ def load_config():
         if (not isinstance(settings, Mapping) or settings.get('enabled') is not True
                 or settings.get('dedicated_key') is not True):
             return None
-        key = settings['api_key']
+        # Rotate just the dedicated credential without replacing a shared
+        # Secrets document. Never fall back to an older key on failure.
+        active = settings.get("active", settings)
+        if not isinstance(active, Mapping):
+            return None
+        key = active['api_key']
         limit = settings['budget_usd']
         public = settings.get('allow_public', False)
         if (type(public) is not bool or type(limit) not in (int, float)
