@@ -226,42 +226,30 @@ def availability(config, slots):
     return ''
 
 
-# Only operator-verified balances can bootstrap a completely replaced host.
-# The fingerprint limits the audit to one day, cap and cumulative amount. It
-# is a consistency check, not a credential or an authorization mechanism.
-_AUDITED_BALANCE = "affe46a2e35b7aa2fcdab7b427c6d3ee2ebce83eb2199fa40a6165dc07557d90"
-
-
 def _carry_verified_balance(config, account, path, scope):
-    """Reconcile idle, pre-today spend on a single-host deployment.
-
-    Never infer that a history is settled just because the daily counter
-    is zero. An operator checked the last activity, the outstanding request
-    and the non-resetting limit. A new balance needs a fresh audit.
-    """
+    """Import only a settled, authenticated carry-forward on a clean new host."""
     import os
-    from pathlib import Path
     import stat
-    from usage_ledger import _digest, _amount
-
-    def authorized_window():
-        now = datetime.now(timezone.utc)
-        stamp = f"{now.date()}|{_amount(account['limit'])}|{_amount(account['usage'])}"
-        return 9 <= now.hour < 11 and hashlib.sha256(stamp.encode()).hexdigest() == _AUDITED_BALANCE
+    import joint_checkpoint
+    from usage_ledger import _digest
 
     marker = path.with_name('.' + path.name + '.initialized')
     if (os.path.lexists(path) or os.path.lexists(marker)
-            or Path(__file__).resolve() != Path('/mount/src/strategy-lab/joint_provider.py')
             or type(config) is not _Config or not config.allow_public or not config.auto_review
-            or Decimal(str(config.budget_usd)) != TOTAL):
+            or not 0 < Decimal(str(config.budget_usd)) <= TOTAL):
         return
     if (not check_account({'data': account}, required_usd='0.000001')['ok']
-            or Decimal(str(account['limit'])) != TOTAL or account['is_free_tier'] is not False
+            or Decimal(str(account['limit'])) != Decimal(str(config.budget_usd))
+            or account['is_free_tier'] is not False
             or any(type(account.get(k)) not in (int, float) or account[k] != 0 for k in
-                   ('usage_daily', 'byok_usage', 'byok_usage_daily', 'byok_usage_weekly', 'byok_usage_monthly'))
-            or any(type(account.get(k)) not in (int, float) or account[k] != account['usage']
-                   for k in ('usage_weekly', 'usage_monthly')) or not authorized_window()):
+                   ('byok_usage', 'byok_usage_daily', 'byok_usage_weekly', 'byok_usage_monthly'))
+            or any(type(account.get(k)) not in (int, float) or not 0 <= account[k] <= account['usage'] + 1e-12
+                   for k in ('usage_daily', 'usage_weekly', 'usage_monthly'))):
         return
+    carry = joint_checkpoint.opening(config,account,scope)
+    if not carry:
+        return
+    day, calls, amount = carry
 
     root = path.parent
     root.mkdir(mode=0o700, exist_ok=True)
@@ -270,7 +258,7 @@ def _carry_verified_balance(config, account, path, scope):
             or any('joint' in entry.name.lower() for entry in root.iterdir())):
         raise CloudError('account_mismatch')
     if (json.dumps(_account(config), sort_keys=True) != json.dumps(account, sort_keys=True)
-            or not authorized_window()):
+            or joint_checkpoint.opening(config, account, scope) != carry):
         raise CloudError('account_mismatch')
     # A failed or concurrent opening cannot acquire a second claim.
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
@@ -280,15 +268,16 @@ def _carry_verified_balance(config, account, path, scope):
     os.close(os.open(path, flags, 0o600))
     book = UsageLedger(path)
     with book._connection(write=True) as db:
-        if db.execute('SELECT 1 FROM usage LIMIT 1').fetchone() or not authorized_window():
+        if db.execute('SELECT 1 FROM usage LIMIT 1').fetchone() or joint_checkpoint.opening(config, account, scope) != carry:
             raise CloudError('account_mismatch')
-        # Historical liability includes one unconfirmed call at its maximum
-        # plus the prior contingency and rounding. Do not record fake calls.
-        amount = _amount(account['usage']) + _amount(float(MAX_COST)) + 8000
+        # Carry the original Beijing day, total rounded spending and request
+        # count. The aggregate is never represented as an additional generation.
+        if not calls:
+            day -= 1
         db.execute("""INSERT INTO usage(ticket, scope, owner, research, day, kind, reserved,
                       charged, receipt, pending) VALUES(?, ?, ?, ?, ?, 'opening', ?, ?, ?, 0)""",
-                   ('opening', _digest('scope', scope), _digest('owner', 'server'),
-                    _digest('run', 'lifetime'), book._day() - 1, amount, amount, str(account['usage'])))
+                   (f'opening:{calls}', _digest('scope', scope), _digest('owner', 'server'),
+                    _digest('run', 'lifetime'), day, amount, amount, str(account['usage'])))
 
 
 def _ledger(config, account):

@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 
+import tab_recovery
+
 from project_library import GuestLibrary
 from service_usage import workspace_directory
 from visitor_store import ConflictError, StoreError, VisitorStore
@@ -15,7 +17,7 @@ _ROOT = Path(__file__).resolve().parent
 LEGACY_DATABASE = _ROOT / '.strategy_runtime' / 'visitors.sqlite3'
 DATABASE = workspace_directory() / 'visitors.sqlite3'
 _bridge = st.components.v2.component(
-    'strategy_visitor', js=(_ROOT / 'assets' / 'visitor.js').read_text(encoding='utf-8')
+    'strategy_visitor', js=tab_recovery.bridge((_ROOT / 'assets' / 'visitor.js').read_text(encoding='utf-8'))
 )
 
 
@@ -41,7 +43,8 @@ def _handshake():
     seed = state.setdefault('_visitor_seed', secrets.token_hex(32))
     challenge = state.setdefault('_visitor_nonce', secrets.token_hex(16))
     result = _bridge(key='visitor_' + challenge,
-                     data=dict(challenge=challenge, seed=seed, rotate=state.get('_rotate_guest', False)),
+                     data=dict(challenge=challenge, seed=seed, rotate=state.get('_rotate_guest', False),
+                               revoke=state.get('_revoke_guest', '')),
                      on_reply_change=lambda: None)
     reply = result.reply
     if not isinstance(reply, dict) or reply.get('challenge') != challenge:
@@ -58,14 +61,24 @@ def _handshake():
         library, restored = _open_visit(token, fresh=token == seed,
                                         current_store=reply.get('currentStore') is True)
         if token != seed:
+            from joint_provider import load_config
+            config = load_config()
+            archive = False
+            if config is not None and config.allow_public and not state.get('_rotate_guest'):
+                tab_recovery.offer(config, token, reply.get('usage'))
+                if restored is None and library.store.path == DATABASE.absolute():
+                    restored = tab_recovery.restore(config, library, reply.get('reports'))
+                    archive = restored is not None
             if restored is None:
                 # A spent credential is never allowed to start another library.
                 _reset('上次访问没有可恢复的项目。已开始新的访客访问。')
             state.update(restored)
             state['_visitor_notice'] = f'已恢复 {len(restored["workspace_projects"])} 个项目。'
+            if archive:
+                state['_visitor_notice'] = '已找回本标签页已交付的研究报告。原上传文件和授权未恢复，未重新发起研究。'
         state['_library'] = library
         state.workspace_visitor = library.visitor
-        for key in ('_visitor_seed', '_visitor_nonce', '_rotate_guest'):
+        for key in ('_visitor_seed', '_visitor_nonce', '_rotate_guest', '_revoke_guest'):
             state.pop(key, None)
     except (ValueError, StoreError):
         if token == seed:
@@ -81,7 +94,7 @@ def _handshake():
         st.stop()
 
 
-def _reset(message):
+def _reset(message, *, revoke=''):
     state = st.session_state
     from research_tasks import TASKS
     for p in state.get('workspace_projects', {}).values():
@@ -93,6 +106,7 @@ def _reset(message):
                 TASKS.abandon(p, state.workspace_visitor)
     state.clear()
     state['_rotate_guest'] = True
+    state['_revoke_guest'] = revoke
     state['_visitor_notice'] = message
     st.rerun(scope='app')
 
@@ -144,7 +158,7 @@ def prepare_session():
         except StoreError:
             st.error('清除未成功，已有项目仍保留。请稍后再试。')
             st.stop()
-        _reset('已清除本次访客的全部项目和授权。')
+        _reset('已清除本次访客的全部项目和授权。', revoke=library.token[-16:] if library else '')
 
 
 def checkpoint():
@@ -182,6 +196,11 @@ def visitor_bar():
         st.warning(state['_save_error'])
         if st.button('重试保存'):
             st.rerun()
+    if library:
+        from joint_provider import load_config
+        config = load_config()
+        if config is not None and config.allow_public:
+            _bridge(key='visitor_archive', data=tab_recovery.outgoing(config, library, state))
     with st.container(key='visitor_status', gap=None):
         st.caption(deadline())
         if message := state.pop('_visitor_notice', None):
