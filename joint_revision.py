@@ -87,10 +87,48 @@ def _new_ids(r):
     return list(dict.fromkeys(sid for row in r["log"] for sid in row["new_ids"]))
 
 
+def _repairable_view(run):
+    """Re-open one *narrower* question only if the original fact can be re-sent.
+
+    Lack of an opinion, a genuine request for missing evidence, a failed
+    transport or a disputed source is not a reason to charge for another poll.
+    """
+    from joint_publication import _first_run
+    from joint_opinions import assess_checked, binding, choices, eligible_sources
+
+    first_run = _first_run(run)
+    if not first_run:
+        return False
+    j = first_run["joint"]
+    pub = j.get("publication", {})
+    ref = pub.get("opinion_binding")
+    if not ref or len(j["votes"]) != 6 or len(j["calls"]) != 25:
+        return False
+    rows = choices(eligible_sources(first_run), pub["visible"], bound=True)
+    if not rows or rows != pub.get("quote_choices") or ref != binding(first_run, rows):
+        return False
+    sid = rows[ref]["sid"]
+    if sid not in _packet(run)[1] or any(
+        c["code"] != "ok" or sid not in c["available"] for c in j["calls"][-6:]
+    ):
+        return False
+    review = assess_checked(first_run)
+    if review["gaps"] or not 0 < review["count"] < 6:
+        return False
+    return all(row.get("issue", "").startswith((
+        "缺少与引句", "引句编号与本轮", "判断另含", "判断存在口径", "计划或其他", "前置比较"
+    )) for row in review["rows"] if "issue" in row)
+
+
 def _reassessment(run):
     """A new, consented follow-up can narrow a disputed conclusion without new filings."""
     j = run["joint"]
     r = j["review"]
+    if (j.get("opinion_format") == 2 and j.get("opinion_protocol") == 1
+            and j.get("route") == "cloud" and r.get("supplement_protocol") == 1
+            and not j.get("continuation") and not _new_ids(r)
+            and r.get("log") and len(r["log"]) == len(r["tasks"])):
+        return _repairable_view(run)
     if (r.get("supplement_protocol") != 1 or not j.get("continuation")
             or not any(v["choice"] in ("退回", "保留") for v in r["first"]["votes"])):
         return False
@@ -466,6 +504,10 @@ def prompt(run, phase, index=None):
         else:
             body += ("\n单写一句有条件的行动建议，点明补查如何影响决策，句末带对应的新引文。"
                      "实际购建支出不代表新项目预算，分部收入不代表订单承诺。")
+    if (enhanced and j.get("opinion_format") == 2 and not _new_ids(r)
+            and not j.get("continuation") and phase == "修订"):
+        body += ("\n首句直接给出有条件的决策，以原文中的已核指标说明决策边界。"
+                 "区分有依据的变化和待查的假设。删去没有数据支持的断言，不得假定缺失数据已核实。")
     if j.get("evidence_review_version") == 1 and not depth:
         # Enumerate actual new sources, never all search hits. No model text
         # or user material is copied to a privileged instruction.

@@ -282,6 +282,17 @@ def plan(run):
                                and s.get('title','').endswith('年度报告摘要') for s in run.get('sources', [])):
             topics = [baseline] + [t for t in topics if t['query'] != _FINANCE]
     if j.get('research_depth_version') == 2:
+        if j.get("opinion_format") == 2 and not j.get("continuation"):
+            # A label at a page break is not a usable number. Revisit the
+            # annual highlights before peripheral statements if a requested
+            # metric did not reach the common evidence packet.
+            rows = j.get("publication", {}).get("quote_choices", {})
+            quoted = " ".join(re.sub(r"\s+", "", row["quote"]) for row in rows.values())
+            missing = any(re.search(asked, question) and metric not in quoted for asked, metric in (
+                ("营业收入|营收", "营业收入"), ("利润|盈利|归母", "净利润"),
+                ("现金流|回款|经营现金", "经营活动产生的现金流量净额")))
+            if missing and not any(p["label"].endswith("数据冲突") for p in j.get("checks", [])):
+                topics = [baseline] + [t for t in topics if t["query"] != _FINANCE]
         return _uncovered_topics(run, topics[:3], scope[3])
     return topics[:3]
 
