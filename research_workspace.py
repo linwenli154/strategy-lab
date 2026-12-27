@@ -1144,7 +1144,12 @@ def workspace_report(p):
         requests=f"首轮{requests}\n另有质询请求 {sent} 次已记录发出"
         if unknown:
             requests+=f"。另有 {unknown} 轮质询回执未确认。"
-    sections.append({'title':'研究记录','text':f"实际响应模型：{actual}\n{requests}\n状态：{run.get('status','未完成')}\n分析推断需结合原始资料核对。"})
+    state = run.get('status', '未完成')
+    if delivery and delivery.get('synthesis') and state in ('partial', 'completed'):
+        current = 'completed' if delivery['synthesis']['ready'] else 'partial'
+        if current != state:
+            state = f"{current}\n最初运行结果为 {state}。本次按原始回执重新核对引文，未修改投票或增加模型调用。"
+    sections.append({'title':'研究记录','text':f"实际响应模型：{actual}\n{requests}\n状态：{state}\n分析推断需结合原始资料核对。"})
     header='# '+title+'\n\n'
     extra = {}
     summary = redact(verified['summary']) if verified else text

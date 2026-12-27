@@ -80,6 +80,11 @@ def safe_url(url):
 def public_text(value):
     """Redact export text without changing stored source material or signed votes."""
     def mask(match):
+        # A labelled 64-character edition digest can contain a phone-shaped
+        # run of digits. Never exempt an adjacent contact or a free-form ID.
+        line = match.string[match.string.rfind('\n', 0, match.start()) + 1:].split('\n', 1)[0]
+        if re.fullmatch(r'(?:首稿|上版)?审议指纹 [a-f0-9]{64} *', line) and re.search('[a-f]', line):
+            return match[0]
         # A reported whole-yuan revenue can have exactly the shape of a mobile number.
         if match[0].isdigit() and len(match[0]) == 11:
             prefix = match.string[max(0, match.start() - 24):match.start()]

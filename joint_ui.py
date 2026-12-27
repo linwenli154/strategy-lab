@@ -471,7 +471,14 @@ def appendix(run):
         rows.append("含本轮授权资料及其推断，请谨慎转发。")
     from joint_quality import boundaries
 
-    rows.extend(run.get("gaps", []))
+    if report and report.get("synthesis"):
+        result = report["synthesis"]
+        rows.extend(result["gaps"])
+        rows.extend(r["seat"] + " " + r["issue"] for r in result["rows"] if "issue" in r)
+        if result["ready"] and run.get("status") == "partial":
+            rows.append("保留首次运行记录。本次按原文重新核对各席意见，原始回执及整稿票未变。")
+    else:
+        rows.extend(run.get("gaps", []))
     rows.extend(n for _, n in boundaries(run) if n not in rows)
     sections = [dict(title="联合会签与版本", text="\n".join(rows))]
     if receipts := _supplement_receipts(run):

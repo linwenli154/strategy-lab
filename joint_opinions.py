@@ -13,11 +13,11 @@ _VIEW = re.compile(
     r"\[ *(S[1-9][0-9]{0,3}) *\]\s*[「“\"]([^「」“”\"\[\]]{5,65})[」”\"]"
     r"[\s，。:：；,、—-]*(.{8,160})"
 )
-_QUALIFIER = re.compile("若|如能|一旦|只有|除非|取决于|前提|条件|待|需|须|核实|验证|关注|跟踪|再评估|"
+_QUALIFIER = re.compile("若|如能|一旦|方可|只有|除非|取决于|前提|条件|待|需|须|核实|验证|关注|跟踪|再评估|"
                         "可能|尚|仍|不代表|不足以|不能|无法|难以|未必|未能|缺少|缺乏|风险|压力|受限")
 _UNSUPPORTED = re.compile(r"证据不足[。！!，、 ]*$|^(?:资料|信息|数据|依据)不足[。！!，、 ]*$|"
                           r"^(?:同意|保留|退回|支持|反对|没有意见|无法判断|暂无意见)[。！!，、 ]*$")
-_ACTION = re.compile("建议|应当|应先|需|宜|先|可|若|只有|不代表|不等于|难以|不能|不足以|无法|导致|"
+_ACTION = re.compile("建议|应当|应先|需|宜|先|可|再评估|若|只有|不代表|不等于|难以|不能|不足以|无法|导致|"
                      "限制|意味着|表明|反映|因此|风险|压力|暂缓|推进|谨慎|支持|反对|关注|优先|减少|增加")
 _SIGNALS = (
     ("订单与产能", "订单|产能|扩产|投产|开工|产量|产销"),
@@ -214,15 +214,15 @@ def _series_claim(row, source, clause):
     curr, prev = map(number, amounts[:2])
     first = re.split(r"[，。；,;]", _compact(clause), maxsplit=1)[0]
     if re.search(r"\d", clause):
-        match = re.match(rf"(?:{alias})同比(?:为)?({_NUM})%(?![\d.%])", first)
+        match = re.match(rf"(?:{alias})同比(?:为|增(?:长)?)?({_NUM})%(?![\d.%])", first)
         if (not match or len(amounts) != 3 or not prev or
                 re.search(r"\d", _compact(clause)[match.end():])):
             return False
         cited, stated = number(match[1]), number(amounts[2])
         tolerance = Decimal("0.5").scaleb(stated.as_tuple().exponent)
-        if cited != stated or abs(stated - (curr-prev)*100/abs(prev)) > tolerance:
+        if ("同比增" in first and cited <= 0) or cited != stated or abs(stated - (curr-prev)*100/abs(prev)) > tolerance:
             return False
-    movement = re.match(rf"(?:{alias})(?:同比)?(增长放缓|负增长|正增长|增长|下降|下滑|减少|上升|持平)(?!率)", first)
+    movement = re.match(rf"(?:{alias})(?:同比)?(增长放缓|负增长|正增长|增长|改善|下降|下滑|减少|上升|持平)(?!率)", first)
     if not movement:
         return True
     word = movement[1]
@@ -267,7 +267,7 @@ def _remaining_claims(view, quote, source):
     """
     if not quote.startswith("经营活动产生的现金流量净额"):
         return view
-    match = re.match(rf"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?同比(?:为)?({_NUM})[%％]", view)
+    match = re.match(rf"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?同比(?:为|增(?:长)?)?({_NUM})[%％]", view)
     if not match:
         return view
     tail = view[match.end():]
@@ -285,6 +285,65 @@ def _remaining_claims(view, quote, source):
         if not rate or same != (pair[2] == "一致"):
             return None
     return tail
+
+
+def _cross_checks(view, quote, source, sid, docs, allowed):
+    """Attach secondary table cells actually available to this reviewer.
+
+    An unverified causal inference is never represented as a financial fact.
+    Keep any conditional recommendation and the original reply intact.
+    """
+    from decimal import Decimal
+
+    def change(row):
+        now, old = [Decimal(v.replace(",", "").replace("−", "-"))
+                    for v in re.findall(_NUM, row)[:2]]
+        return (now > old) - (now < old)
+
+    notes = []
+    remaining = view
+    if quote.startswith("经营活动产生的现金流量净额"):
+        cash = re.match(r"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?同比(改善|增长|下滑|下降)", view)
+        if cash:
+            anchor = next((m[0] for m in _SERIES.finditer(source) if _compact(m[0]) == quote), None)
+            if not anchor or change(anchor) != (1 if cash[1] in ("改善", "增长") else -1):
+                return None, []
+            remaining = view[cash.end():]
+        other = re.match(r"(?:但|而|且)销售收现(下降|下滑|增长|上升)(?=[，,。；;])", remaining)
+        if cash and other:
+            lines = [(k, m[0]) for k, (doc, _) in docs.items()
+                     if k in allowed and "合并现金流量表" in doc["excerpt"]
+                     for m in _SERIES.finditer(doc["excerpt"]) if m["name"] == "销售商品、提供劳务收到的现金"]
+            if not lines or any(change(x) != (1 if other[1] in ("增长", "上升") else -1) for _, x in lines):
+                return None, []
+            k, row = lines[0]
+            notes.append(f"对照 [{k}] {docs[k][0]['location']}　「{row}」。两项变动可以核对，"
+                         "具体成因仍需查证，不能仅凭现金流推定付款节奏或需求。")
+            remaining = remaining[other.end():]
+        if re.search(r"^(?:未改变|[，,]但)(?:归母)?(?:净)?利润下滑", remaining):
+            profits = [m[0] for m in _SERIES.finditer(source) if m["name"].startswith("归属于上市公司股东")]
+            if len(profits) != 1 or change(profits[0]) >= 0:
+                return None, []
+            notes.append(f"对照 [{sid}] 「{profits[0]}」。")
+    if quote.startswith("销售量") and "库存" in view:
+        match = re.match(r"([\u3400-\u9fff]{2,10})销量(增|降)但库存(升|降)", view)
+        if match:
+            for series in _SERIES.finditer(source):
+                if _compact(series[0]) != quote:
+                    continue
+                if not re.search(re.escape(match[1]) + r"(?:产品)?\s*$", source[:series.start()]):
+                    continue
+                nearby = list(_SERIES.finditer(source, series.end()))[:2]
+                if (not nearby or nearby[0]["name"] not in ("生产量", "库存量")
+                        or nearby[-1]["name"] != "库存量"
+                        or change(series[0]) != (1 if match[2] == "增" else -1)
+                        or change(nearby[-1][0]) != (1 if match[3] == "升" else -1)):
+                    return None, []
+                notes.append(f"对照 [{sid}] {match[1]}　「{nearby[-1][0]}」。")
+                break
+            else:
+                return None, []
+    return remaining, notes
 
 
 def _read(run, rec, raw, docs):
@@ -344,19 +403,24 @@ def _read(run, rec, raw, docs):
         (r"(?:已锁定|已取得|已落实|已签订).{0,6}订单", "订单"),
     ):
         for clause in re.split(r"[，。；]", view):
-            if re.search(pattern, clause) and not re.search("若|假如|待|须|需要|仅当|未必|不能|不代表|无法|尚未|假设|一旦", clause):
+            trigger = re.fullmatch(r"(?:在手|外销|新增)?(?:订单|产能利用率)(?:改善|恢复|回升|提升|增长)方可.{1,24}", clause)
+            if not trigger and re.search(pattern, clause) and not re.search("若|假如|待|须|需要|仅当|未必|不能|不代表|无法|尚未|假设|一旦", clause):
                 if evidence not in quote or re.search("拟|力争|争取|计划|目标|有望", quote):
                     return "计划或其他经营指标无法证明订单或利用率的实际变化"
     body = f"[{sid}] {view}"
     # Do not let a later hypothetical condition hide a false opening assertion.
     premise = re.split(r"[，,；;。]", body, maxsplit=1)[0]
     remainder = _remaining_claims(view, quote, source["excerpt"]) if ref else view
+    notes = []
+    if remainder is not None and ref:
+        allowed = set(rec["available"]).intersection(run["joint"]["publication"]["opinion_sources"])
+        remainder, notes = _cross_checks(remainder, quote, source["excerpt"], sid, docs, allowed)
     if (remainder is None or unsupported(run, f"[{sid}] {remainder}", [sid])
             or paired_issues(run["joint"]["checks"], body)
             or audit(run, body, [sid]) or (premise != body and audit(run, premise, [sid]))):
         return "判断存在口径或事实疑点，需回看原文"
     return dict(sid=sid, quote=quoted, text=original, location=source["location"],
-                **({"ref": ref} if ref else {}))
+                **({"ref": ref} if ref else {}), **({"comparisons": notes} if notes else {}))
 
 
 def assess_checked(run):
@@ -401,6 +465,9 @@ def sections(result, decisions):
     summary = ["按议题汇总独立判断。各席可对同一事实提出不同建议，原文只支持所引事实，行动建议还取决于列出的条件。"]
     if any(r.get("ref") for r in result["rows"]):
         summary.append("〔Q〕编号为各席自己选取的报表行，系统按编号展示原文，判断与条件保留该席原话。")
+    for row in result["rows"]:
+        for note in row.get("comparisons", []):
+            summary.append(f"补充核对（{row['seat']}）　{note}")
     admitted = {r["seat"] for r in result["rows"] if "issue" not in r}
     for item in decisions:
         groups = defaultdict(list)
