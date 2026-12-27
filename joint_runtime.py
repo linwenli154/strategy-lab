@@ -70,7 +70,7 @@ def settings():
         estimated_request_usd=0,
         max_cost_usd=cfg.budget_usd if cfg else 0,
         auto_review=review,
-        **({"opinion_protocol": 1} if review else {}),
+        **({"opinion_protocol": 1, "opinion_format": 2} if review else {}),
         max_model_calls=32 if review or (route == "local" and getenv("STRATEGY_LOCAL_MLX") == "1") else 25,
         max_tools=9 if review else 6,
         max_rounds=4,

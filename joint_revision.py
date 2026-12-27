@@ -270,6 +270,34 @@ def amendments(run, visible):
     return out
 
 
+def _opinion_hint(j, index):
+    """Repair a missing view, never the direction of a vote or another seat's view."""
+    if j.get("opinion_format") != 2 or j.get("opinion_protocol") != 1 or index is None:
+        return ""
+    first = j["review"]["first"]
+    for pub in (first.get("publication", {}), j.get("publication", {})):
+        if pub.get("opinion_binding") not in pub.get("quote_choices", {}):
+            return ""
+    # Only fixed instructions enter the system message. A gap may include
+    # model-authored text after 需补证. Never echo it or a stale Q number.
+    prefix = j["roster"][index]["name"] + " "
+    for gap in first["gaps"]:
+        if not gap.startswith(prefix):
+            continue
+        issue = gap[len(prefix):]
+        if issue.startswith(("未收到完整", "缺少独立", "缺少与引句", "缺少与指定")):
+            reason = "不完整，请独立补全条件与行动"
+        elif issue.startswith(("需补证", "该席认为资料不足", "引句", "引用未对应")):
+            reason = "缺少匹配依据，请核对本版指定指标"
+        elif issue.startswith(("前置比较", "判断另含", "判断存在", "计划或其他")):
+            reason = "有待核推断，勿把条件写成事实"
+        else:
+            continue
+        return ("\n首轮意见" + reason + "。第二行写“观点｜指标影响，若条件，建议行动”。"
+                "仍缺依据写“观点｜待核”并说明原因。")
+    return ""
+
+
 def prompt(run, phase, index=None):
     j = run["joint"]
     if j["review"].get("local_recheck") == 1:
@@ -474,6 +502,11 @@ def prompt(run, phase, index=None):
 
         remaining = 16900 - len((system + head + body).encode())
         head += professional_guide(run, visible, phase, index, remaining)
+    # Prefer keeping every evidence line over an optional reminder.
+    if phase == "复审":
+        hint = _opinion_hint(j, index)
+        if hint and len((system + hint + head + body).encode()) <= 16900:
+            system += hint
     messages = [dict(role="system", content=system), dict(role="user", content=head + body)]
     if sum(len(m["content"].encode()) for m in messages) > 16900:
         raise ServiceError("本轮资料过长，已保留原稿。", code="joint_input")

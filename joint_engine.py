@@ -459,6 +459,8 @@ def _selection(run):
     revision = {}
     if "opinion_protocol" in j:
         revision["opinion_protocol"] = j["opinion_protocol"]
+    if "opinion_format" in j:
+        revision["opinion_format"] = j["opinion_format"]
     if "refresh" in j:
         revision["refresh"] = j["refresh"]
     if j.get("scenario_only"):

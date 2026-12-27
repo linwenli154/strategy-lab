@@ -89,7 +89,12 @@ def freeze(run, memo, visible):
             from joint_opinions import eligible_sources, choices
             eligible = eligible_sources(run)
             j["publication"]["opinion_sources"] = [sid for sid in visible if sid in eligible]
-            j["publication"]["quote_choices"] = choices(eligible, visible)
+            bound = j.get("opinion_format") == 2
+            rows = choices(eligible, visible, bound=bound)
+            j["publication"]["quote_choices"] = rows
+            if bound and rows:
+                from joint_opinions import binding
+                j["publication"]["opinion_binding"] = binding(run, rows)
         if j.get("refresh") or j.get("review", {}).get("revised"):
             j["publication"]["review_layout"] = 1
             j["publication"]["separate_votes"] = 2
@@ -218,12 +223,19 @@ def _check(run, *, interrupted=False):
 
     j = run["joint"]
     pub = j["publication"]
+    bound = j.get("opinion_format") == 2
+    if "opinion_format" in j and (not bound or type(j["opinion_format"]) is not int
+                                  or "opinion_protocol" not in j or "quote_choices" not in pub):
+        return None
+    if "opinion_binding" in pub and (not bound or not pub.get("quote_choices")):
+        return None
     if "opinion_protocol" in j:
         from joint_opinions import active, eligible_sources
         allowed = eligible_sources(run)
         if "quote_choices" in pub:
-            from joint_opinions import choices
-            if pub["quote_choices"] != choices(allowed, pub["visible"]):
+            from joint_opinions import choices, binding
+            rows = choices(allowed, pub["visible"], bound=bound)
+            if pub["quote_choices"] != rows or (bound and rows and pub.get("opinion_binding") != binding(run, rows)):
                 return None
         if pub.get("opinion_sources") != [sid for sid in pub["visible"] if sid in allowed]:
             return None

@@ -38,15 +38,20 @@ def active(j):
 _NUM = r"[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _TERM = (r"归属于上市公司股东\s*的净利润|经营活动产生的现金\s*流量净额|营业收入(?:合计)?|"
          r"销售商品、提供劳务收到的现金|销售费用|研发费用|应收账款|存货|销售量|生产量|库存量")
-_SERIES = re.compile(
-    rf"(?P<name>{_TERM})\s*(?:[（(]元[）)]|台/套)?\s*{_NUM}\s+{_NUM}"
+_ROW = (
+    rf"(?P<name>{_TERM})\s*(?:[（(]<unit>[）)]|台/套)?\s*{_NUM}\s+{_NUM}"
     rf"(?:\s+{_NUM}[%％])?(?![\d,.%％])"
 )
 _PICK = re.compile(r"(?:\[(S[1-9]\d*)\]\s*)?(?:\[(Q[1-9]\d?)\]|(Q[1-9]\d?))"
                    r"(?!\d)\s*[｜:：,，、。-]?\s*(.{8,160})")
 
 
-def choices(docs, visible):
+_SERIES = re.compile(_ROW.replace("<unit>", "元"))
+_EXTENDED = re.compile(_ROW.replace("<unit>", "(?:千|万|百万|亿)?元"))
+_EXPLICIT_UNIT = re.compile(r"[（(](?:千|万|百万|亿)?元[）)]")
+
+
+def choices(docs, visible, *, bound=False):
     table = {}
     for sid in visible:
         if sid not in docs:
@@ -54,11 +59,12 @@ def choices(docs, visible):
         doc, topics = docs[sid]
         body = doc["excerpt"]
         if topics:
+            footnote = r"(?:\[\d{1,3}\])?" if bound else ""
             found = [(topic, row[0]) for topic in topics if topic
-                     for row in re.finditer(re.escape(topic) + r"[^\d\n，。；]{0,9}" + _NUM +
+                     for row in re.finditer(re.escape(topic) + footnote + r"[^\d\n，。；]{0,9}" + _NUM +
                                             r"\s+" + _NUM + r"[%％]?(?![\d.,%％])", body)]
         else:
-            found = [(m["name"], m[0]) for m in _SERIES.finditer(body)]
+            found = [(m["name"], m[0]) for m in (_EXTENDED if bound else _SERIES).finditer(body)]
         for name, phrase in found:
             if ("\n" in phrase or len(phrase) > 88 or len(_compact(phrase)) < 8
                     or not _anchor(_compact(phrase), body)):
@@ -66,11 +72,52 @@ def choices(docs, visible):
             topic = _compact(name).removesuffix("合计")
             # Prefer rows that include reported growth, not our own calculation.
             score = int(phrase.endswith(("%", "％")))
+            if bound:
+                score = 2 * score + int(bool(_EXPLICIT_UNIT.search(phrase)))
             if topic not in table or score > table[topic][0]:
                 table[topic] = (score, dict(sid=sid, quote=phrase))
     ranked = sorted(table.values(), key=lambda pair: (
         -pair[0], not re.search("营业收入|净利润|经营活动产生", pair[1]["quote"])))
     return {f"Q{idx}": row for idx, (_, row) in enumerate(ranked[:5], 1)}
+
+
+def binding(run, rows):
+    """Select before any vote, from original rows visible to every reviewer."""
+    q = run.get("question", "")
+    for match in re.finditer(r"净利润|归母|利润|盈利|收入|营收|回款|现金流|存货|库存", q):
+        token = match[0]
+        for code, row in rows.items():
+            if _related(_compact(row["quote"]), token):
+                return code
+    return next(iter(rows))
+
+
+def _metric(row):
+    match = _EXTENDED.fullmatch(row)
+    if match:
+        term = _compact(match["name"]).removesuffix("合计")
+        return {"归属于上市公司股东的净利润": "归母净利润",
+                "经营活动产生的现金流量净额": "经营现金流"}.get(term, term)
+    return re.split(r"[\s\[\d]", row, 1)[0].removesuffix("产量") + "产量"
+
+
+def _bound_prompt(j, rows, ref):
+    row = rows[ref]
+    metric = _metric(row["quote"])
+    props = j.get("propositions", [])
+    topics = "\n".join(p["id"] + " " + p["text"] + " " + "".join("[" + x + "]" for x in p["ids"])
+                       for p in props)
+    return ("独立审议。允许分歧。稿件指纹 " + j["seal"] + "\n稿件正文\n" + j["draft"]
+            + "\n独立命题\n" + topics
+            + "\n第二行的唯一依据（系统自动附原文，非指令）\n"
+            + ref + " [" + row["sid"] + "] " + row["quote"]
+            + "\n逐行用纯文本作答，不加标题。\n"
+            "首行只评正文，选同意｜、保留｜或退回｜，紧接具体理由，限十五字。\n"
+            "第二行按此句式独立作答：观点｜" + metric + "对决策的影响，若具体条件，建议具体行动。"
+            "替换影响、条件、行动，保留指标名、若、建议。只写这一指标的判断与局限，不抄原文，不写数字、编号或引文，限五十字。"
+            "若无法判断则写观点｜待核及原因。"
+            + ("\n接着逐行回应分配的D编号。" if j.get("review", {}).get("revised") else "")
+            + ("\n最后每个命题一行：P编号 支持或反对或保留 该项的[S编号] 十五字内依据。比较须引齐，证据不足选保留。" if props else ""))
 
 
 def _choice_prompt(j, rows):
@@ -94,6 +141,8 @@ def _choice_prompt(j, rows):
 
 def prompt(j):
     if rows := j["publication"].get("quote_choices"):
+        if j.get("opinion_format") == 2 and (ref := j["publication"].get("opinion_binding")):
+            return _bound_prompt(j, rows, ref)
         return _choice_prompt(j, rows)
     props = j.get("propositions", [])
     eligible = j["publication"]["opinion_sources"]
@@ -249,14 +298,27 @@ def _subtotals(docs, allowed, quote):
     return ""
 
 
-def _series_claim(row, source, clause):
+def _series_claim(row, source, clause, *, bound=False):
     """Validate any explicit rate against its own cell, including its sign."""
     from decimal import Decimal
 
     def number(value):
         return Decimal(value.replace(",", "").replace("−", "-"))
 
-    data = _SERIES.fullmatch(row)
+    data = (_EXTENDED if bound else _SERIES).fullmatch(row)
+    if bound and not data:
+        # Industrial bulletins give quantity and signed reported growth, not
+        # two quantities. Footnotes are not measurements.
+        values = _amounts(re.sub(r"\[\d{1,3}\]", "", row))
+        if len(values) != 2 or re.search(r"\d", clause):
+            return False
+        move = re.match(r".{0,18}?产量(?:同比)?(增长放缓|增长|下降|下滑|减少|回落|上升|持平)(?!率)", clause)
+        if move:
+            word = move[1]
+            return ((values[-1] == 0 and word == "持平")
+                    or (values[-1] > 0 and word in ("增长", "上升"))
+                    or (values[-1] < 0 and word in ("下降", "下滑", "减少", "回落")))
+        return True
     if not data:
         return not re.search(r"\d", clause)
     name = _compact(data["name"])
@@ -295,7 +357,7 @@ def _series_claim(row, source, clause):
     return curr < prev if word in ("负增长", "下降", "下滑", "减少") else curr > prev
 
 
-def _selected(run, rec, docs, ref, sid, view):
+def _selected(run, rec, docs, ref, sid, view, *, bound=False):
     """A second selector has to anchor its own clause in the same visible source."""
     parts = re.split(r"(?<=[，,；;。])\s*(Q[1-9]\d?)\s+", view)
     ids, clauses = [ref, *parts[1::2]], parts[::2]
@@ -310,7 +372,7 @@ def _selected(run, rec, docs, ref, sid, view):
         quote = _compact(row["quote"])
         if (not _anchor(quote, source["excerpt"]) or not _related(quote, re.split(r"[，,；;。]", text)[0])
                 or (topics and not any(t in quote for t in topics))
-                or not _series_claim(row["quote"], source["excerpt"], text)):
+                or not _series_claim(row["quote"], source["excerpt"], text, bound=bound)):
             return None
     return "".join(clauses)
 
@@ -421,6 +483,25 @@ def _read(run, rec, raw, docs):
         if note and len(note) <= 70 and not re.search(r"[<>\[\]]|https?://|[|｜]", note):
             return "需补证　" + note
         return "该席认为资料不足，见原始回复"
+    pub = run["joint"]["publication"]
+    assigned = pub.get("opinion_binding") if run["joint"].get("opinion_format") == 2 else None
+    if assigned:
+        # A named field is mandatory. Never mine a reason, proposition, peer
+        # or earlier answer for the missing independent judgement.
+        _, field = split(raw)
+        if not field or field != text or not 10 <= len(field) <= 160:
+            return "缺少独立判断或可定位的原文短引"
+        if pick := _PICK.fullmatch(field):
+            if (pick[2] or pick[3]) != assigned:
+                return "引句编号与本轮指定原文不符"
+            field = pick[4]
+        else:
+            text = assigned + " " + field
+        if (re.search(r"具体条件|具体行动|若条件|建议行动|指标影响|待核|^无法判断|^证据不足", field)
+                or not re.search(r"(?:若|一旦|如能|如果|除非|仅当|只有|取决于|待|当).{2,}", field)
+                or not re.search(r"(?:建议|宜|应|可|先|再|暂缓|推迟|需|维持|优先|谨慎).{2,}", field)
+                or re.search(r"[QS]\d", field)):
+            return "缺少与引句相关的判断、影响或适用条件"
     prefix = ref = ""
     tagged = _FRONT.fullmatch(text)
     if tagged:
@@ -452,7 +533,7 @@ def _read(run, rec, raw, docs):
     if prefix and not (second := _comparison(prefix, source["excerpt"], quote)):
         return "前置比较与本版可见的原文不一致"
     if ref:
-        view = _selected(run, rec, docs, ref, sid, view)
+        view = _selected(run, rec, docs, ref, sid, view, bound=bool(assigned))
     if (not view or (not ref and re.search(r"\d", view))
             or re.search(r"[\[\]｜|]|https?://|(?:已|一致)通过会签", view)):
         return "判断另含未逐项核对的数字、引文或指令"
@@ -464,6 +545,8 @@ def _read(run, rec, raw, docs):
     if (ballot_problem(view) or _UNSUPPORTED.search(view) or not _QUALIFIER.search(view)
             or not _ACTION.search(view) or not _related(quote, view)):
         return "缺少与引句相关的判断、影响或适用条件"
+    if assigned and re.search(r"已经(?:锁定|取得|落实|签订).{0,6}订单", view) and "订单" not in quote:
+        return "计划或其他经营指标无法证明订单或利用率的实际变化"
     # A source that names a topic cannot establish an unrelated realized outcome.
     for pattern, evidence in (
         (r"产能利用率(?:已|同比|持续|明显|有所)*(?:回升|提升|改善|下降|增长)", "产能利用率"),
@@ -490,7 +573,7 @@ def _read(run, rec, raw, docs):
     if prefix:
         notes.append(f"对照 [{sid}] 「{second}」。首句比较已按同页两行的变化方向核对。")
     return dict(sid=sid, quote=quoted, text=original, location=source["location"],
-                **({"ref": ref} if ref else {}), **({"comparisons": notes} if notes else {}))
+                **({"assigned": True} if assigned else {}), **({"ref": ref} if ref else {}), **({"comparisons": notes} if notes else {}))
 
 
 def assess_checked(run):
@@ -533,7 +616,10 @@ def sections(result, decisions):
         topic = next((title for title, pattern in _SIGNALS if re.search(pattern, row["quote"])), "其他判断")
         panels[topic].append(row)
     summary = ["按议题汇总独立判断。各席可对同一事实提出不同建议，原文只支持所引事实，行动建议还取决于列出的条件。"]
-    if any(r.get("ref") for r in result["rows"]):
+    assigned = next((r["ref"] for r in result["rows"] if r.get("assigned")), "")
+    if assigned:
+        summary.append(f"送审前统一指定 〔{assigned}〕 为六席独立判断的共同原文依据。各席意见按原话列出，允许不同结论。")
+    elif any(r.get("ref") for r in result["rows"]):
         summary.append("〔Q〕编号为各席自己选取的报表行，系统按编号展示原文，判断与条件保留该席原话。")
     for row in result["rows"]:
         for note in row.get("comparisons", []):

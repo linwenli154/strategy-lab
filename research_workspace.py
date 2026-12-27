@@ -336,6 +336,8 @@ def _start_configured(p, text, cfg, *, consent=False, panel=False, joint_parts=(
             if (route == 'cloud' and run['joint'].get('auto_review')
                     and type(cfg.get('opinion_protocol')) is int and cfg['opinion_protocol'] == 1):
                 run['joint']['opinion_protocol'] = 1
+                if type(cfg.get('opinion_format')) is int and cfg['opinion_format'] == 2:
+                    run['joint']['opinion_format'] = 2
     p.pop('draft_scope', None)
     p.update(run=run,run_config={k:v for k,v in cfg.items() if k not in ('context','conversation')},
              service_binding=service_binding(cfg),material_consent=bool(consent),
@@ -502,6 +504,7 @@ def confirm_research_entity(p, choice):
     _prepare_evidence(p, run, panel=run.get('panel_requested', False))
     if run.get('joint'):
         from joint_engine import initialize
+        layout = run['joint'].get('opinion_format')
         opinions = run['joint'].get('opinion_protocol')
         publication = run['joint'].get('publication_version')
         initialize(run, run['joint']['route'], supplements=extra)
@@ -509,6 +512,8 @@ def confirm_research_entity(p, choice):
             run['joint']['publication_version'] = publication
             if type(opinions) is int and opinions == 1:
                 run['joint']['opinion_protocol'] = 1
+                if type(layout) is int and layout == 2:
+                    run['joint']['opinion_format'] = layout
     if run.get('offline_inference') or p['workspace_kind'] == 'local':
         run['local_call_pending'] = True
     run.pop('job_generation', None)
