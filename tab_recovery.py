@@ -36,6 +36,12 @@ def _delivered(run):
             or run.get("async_request_outcome_unknown") or run.get("step_open")
             or run.get("data_stale") or (run.get("joint") or {}).get("route") != "cloud"):
         return False
+    if run.get("joint", {}).get("opinion_protocol") == 1:
+        # Restore the verified document even when an opinion needs more evidence.
+        # No interrupted calls, incomplete bills or upload permissions are resumed.
+        return bool(check(run) and all(
+            not c.get("unconfirmed") and c.get("code") in ("ok", "incomplete")
+            and c.get("usage", {}).get("cost") is not None for c in run["joint"]["calls"]))
     shown = review_view(run)
     return (shown.get("status") in ("completed", "complete")
             and (check(shown) or {}).get("valid_count") == 6)

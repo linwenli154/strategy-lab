@@ -167,6 +167,8 @@ def voting_rules(j, ids):
     props = j.get("propositions", [])
     count = 1 + len(props) + len(ids)
     output = [f"\n严格输出{count}行。只投一张整稿票。第1行用同意、保留或退回，紧跟竖线｜和具体理由，禁止用句号分隔。"]
+    if j.get("opinion_protocol") == 1:
+        output = [f"\n严格输出{count + 1}行。首行评价正文，第二行写有原文依据的独立观点。"]
     if ids:
         output.append("接着依次写" + "、".join(ids) + "，每行按 编号：处置词，具体事实或仍缺什么。只写处置词无效，逗号不可写竖线。")
     if props:

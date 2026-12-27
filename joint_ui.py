@@ -38,6 +38,8 @@ def status(run, report=None):
         manuscript = "补充修订稿 · "
     if j.get("publication_version") == 1:
         report = report or delivery(run)
+        if report and report.get("synthesis"):
+            return f"第 {j['version']} 版 · {manuscript}{report['status']}"
         label = "尚未签发"
         if report:
             valid, yes = report["valid_count"], report["yes_count"]
@@ -139,6 +141,12 @@ def followup_context(previous):
         j = previous["joint"]
         # The old assumptions and objections can inform the new question, but
         # the same source number may identify a different document this time.
+        if result := report.get("synthesis"):
+            # Keep all six named positions inside the 440-character refresh window.
+            parts = ["前问 " + excerpt(previous["question"], 40), "上轮摘要 " + excerpt(report["summary"], 103)]
+            for row in result["rows"]:
+                parts.append(row["seat"] + " " + excerpt(row.get("text") or row["issue"], 36))
+            return "　".join(parts)
         for seat in j["roster"]:
             name = seat["name"]
             choice, reason = _ballot(j, name)
@@ -753,7 +761,10 @@ def meeting(p):
     run = p["run"]
     history = [x for x in p.get("run_history", []) if x.get("joint")]
     st.subheader("六席研究会议")
-    st.caption("各席独立取证，阅读彼此的意见后交叉质询。最终对同一份稿件分别表决。")
+    if run["joint"].get("opinion_protocol") == 1:
+        st.caption("各席独立研究、交叉质询。综合报告保留有依据的不同意见，缺少依据的判断单独列出。")
+    else:
+        st.caption("各席独立取证，阅读彼此的意见后交叉质询。最终对同一份稿件分别表决。")
     with st.expander("上传与补充资料", expanded=not bool(run["joint"]["findings"])):
         _attachment(p)
     from joint_publication import review_view
@@ -810,14 +821,17 @@ def meeting(p):
         if not first_is_summary:
             st.text(public_text(report["summary"]))
         for pos, part in enumerate(report["sections"]):
-            expanded = part["title"] == _VOTE_TITLE or (pos == 0 and first_is_summary)
+            highlight = "六席意见综合与分歧" if report.get("synthesis") else _VOTE_TITLE
+            expanded = part["title"] == highlight or (pos == 0 and first_is_summary)
             with st.expander(public_text(part["title"]), expanded=expanded):
                 if part["title"] == _VOTE_TITLE:
                     st.markdown(public_text(part["text"]))
                 else:
                     st.text(public_text(part["text"]))
     if j["draft"]:
-        if revised:
+        if revised and report and report.get("synthesis"):
+            st.caption("下方保留两版原始回执，整稿投票与独立意见分开核对。")
+        elif revised:
             st.caption(
                 f"{status(shown)}　·　首稿 {_tally(j, review['first'])}/6 同意　"
                 f"修订稿 {_tally(j, j)}/6 同意"

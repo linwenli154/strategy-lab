@@ -16,25 +16,36 @@ from research_tasks import publish_request_progress, remaining_request_seconds
 
 def begin(run):
     j = run["joint"]
+    from joint_opinions import active
+    opinions = active(j)
+    if opinions and (run.get("status") != "partial" or not run.get("report_supported")):
+        return
     # No charge for re-voting on missing replies. A real dissent or a failed
     # evidence check is required, and the backend must allow the entire cycle.
     if (
         "review" in j
         or not j.get("auto_review")
-        or j.get("signed")
+        or (j.get("signed") and not opinions)
         or not j["draft"]
         or len(j["calls"]) != 25
         or len(j["votes"]) != 6
-        or not (j["gaps"] or any(v["choice"] in ("保留", "退回") for v in j["votes"]))
+        or not (opinions or j["gaps"] or any(v["choice"] in ("保留", "退回") for v in j["votes"]))
     ):
         return
     from joint_supplement import plan
 
-    tasks = plan(run)[:3]
+    if opinions:
+        # Rank public lookups by missing evidence. Never send model text to search.
+        pending = dict(j, gaps=run["gaps"], votes=[])
+        tasks = plan(dict(run, joint=pending))[:3]
+    else:
+        tasks = plan(run)[:3]
     if not tasks:
         run["gaps"].append("没有找到可安全补查的公开主题，保留原稿。")
         return
     first = {k: deepcopy(j[k]) for k in ("draft", "votes", "seal", "gaps", "checks")}
+    if opinions:
+        first["gaps"] = list(dict.fromkeys([*run["gaps"], *first["gaps"]]))
     if j.get("publication"):
         first.update(publication=deepcopy(j["publication"]),author_raw=j["author_raw"])
     if j.get("delivery_version"):

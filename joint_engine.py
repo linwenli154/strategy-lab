@@ -457,6 +457,8 @@ def _biblio(run, prefer=()):
 def _selection(run):
     j = run["joint"]
     revision = {}
+    if "opinion_protocol" in j:
+        revision["opinion_protocol"] = j["opinion_protocol"]
     if "refresh" in j:
         revision["refresh"] = j["refresh"]
     if j.get("scenario_only"):
@@ -696,7 +698,7 @@ def _prompt(run, phase, i):
             "直接写理由。不得加“选择”、标题或换行。"
             "理由须针对稿件，限60字。\n稿件指纹 " + j["seal"] + "\n稿件正文\n" + j["draft"]
         )
-    if phase == "表决" and j.get("propositions"):
+    if phase == "表决" and (j.get("propositions") or j.get("opinion_protocol")):
         from joint_delivery import ballot_prompt
 
         request = ballot_prompt(j)
@@ -1398,6 +1400,14 @@ def _parse(text, *, review=None, version=None, guard=None, draft="", quote_draft
 
 def parse_vote(text, j, *, review=None):
     result = _read_vote(text, j, review=review)
+    if j.get("opinion_protocol") == 1:
+        # A separate recommendation must not conceal a contradictory cover vote.
+        if result[0] == "同意" and re.search(
+                r"(?:论据|依据|证据|材料|数据)(?:仍|尚|明显|严重)?(?:不充分|不够|欠缺|不足)|"
+                r"(?:无法|不能|难以)(?:认可|赞成|同意|判断|通过|支持)(?:整稿|本稿|核心|关键)",
+                re.sub(r"\s+", "", result[1])):
+            return "无效", ""
+        return result
     if result[0] != "无效" or not (j.get("receipt_reread") == 1
                                     or (j.get("publication") or {}).get("review_layout") == 1):
         return result
@@ -1450,6 +1460,15 @@ def _finish(run):
         from joint_publication import check
 
         decision = check(run)
+        if j.get("opinion_protocol") == 1 and decision:
+            from joint_publication import _edition
+            from joint_opinions import assess_checked, label
+            result = assess_checked(_edition(run))
+            run.update(status="completed" if result["ready"] else "partial",
+                       report_supported=True, stage=label(result),
+                       gaps=result["gaps"] + [r["seat"] + " " + r["issue"]
+                                              for r in result["rows"] if "issue" in r])
+            return
         complete = bool(decision and decision["valid_count"] == 6)
         run["report_supported"] = bool(decision)
         run["status"] = "completed" if complete else "partial"
@@ -1480,7 +1499,7 @@ def _move(j, run):
             from joint_recheck import begin as amend
 
             amend(run)
-        if j.get("auto_review") and not j["signed"]:
+        if j.get("auto_review") and (not j["signed"] or j.get("opinion_protocol") == 1):
             from joint_revision import begin
 
             begin(run)

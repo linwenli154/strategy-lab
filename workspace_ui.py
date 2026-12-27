@@ -310,7 +310,10 @@ def _inference_notice(*, public=False):
         from joint_runtime import settings
         if cfg:=settings():
             source='六个本机模型' if cfg['joint_route']=='local' else '六家云端模型，问题将发往外部服务'
-            st.caption(source+' · 自动检索公开资料、讨论并会签。问题中请勿包含敏感信息。')
+            if cfg.get('opinion_protocol') == 1:
+                st.caption(source+' · 分别查证、讨论，汇总有依据的不同意见。请勿输入敏感信息。')
+            else:
+                st.caption(source+' · 自动检索公开资料、讨论并会签。问题中请勿包含敏感信息。')
             return True, False
     from auto_service import inference_options
     ready, on_device = inference_options('public' if public else 'local')
@@ -994,7 +997,10 @@ def _followup(p, running):
         if j['private']:
             from joint_ui import _reuse_choice
             reuse = _reuse_choice(p)
-        st.caption('追问将重新取证和会签。请在「专家会议」上传补充资料。')
+        if j.get('opinion_protocol') == 1:
+            st.caption('追问会重新查证并汇总各席意见。可在「专家会议」上传补充资料。')
+        else:
+            st.caption('追问将重新取证和会签。请在「专家会议」上传补充资料。')
     linked=not j and any((p.get('council') or {}).get(k) for k in ('files','turns','rounds'))
     if st.session_state.pop('held_followup_'+p['id'],False):
         st.info('追问已保留，请在专家会议中查看。')
@@ -1232,7 +1238,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261226.43.3">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261227.44.0">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

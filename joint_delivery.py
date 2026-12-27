@@ -124,6 +124,9 @@ def propositions(run, visible):
 
 
 def ballot_prompt(j):
+    from joint_opinions import active, prompt
+    if active(j):
+        return prompt(j)
     props = j["propositions"]
     if j.get("publication", {}).get("ballot_protocol") == 3:
         revised = j.get("review", {}).get("revised")
@@ -539,6 +542,9 @@ def ballot_lines(raw, panel):
     Never rewrite the receipt or infer a position from the overall vote. A
     second overall choice or an ambiguous boundary invalidates the reading.
     """
+    from joint_opinions import active, split
+    if active(panel):
+        raw, _ = split(raw)
     if panel.get("ballot_reader_version") != 2:
         return raw
     reader = panel.get("publication", {}).get("section_reader")

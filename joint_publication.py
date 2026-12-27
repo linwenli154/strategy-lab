@@ -85,6 +85,10 @@ def freeze(run, memo, visible):
         # A new prompt is bound to this edition. Archived votes must replay
         # the exact prompt their reviewers saw, including the older protocol.
         j["publication"]["ballot_protocol"] = 3
+        if j.get("opinion_protocol") == 1:
+            from joint_opinions import eligible_sources
+            eligible = eligible_sources(run)
+            j["publication"]["opinion_sources"] = [sid for sid in visible if sid in eligible]
         if j.get("refresh") or j.get("review", {}).get("revised"):
             j["publication"]["review_layout"] = 1
             j["publication"]["separate_votes"] = 2
@@ -213,6 +217,13 @@ def _check(run, *, interrupted=False):
 
     j = run["joint"]
     pub = j["publication"]
+    if "opinion_protocol" in j:
+        from joint_opinions import active, eligible_sources
+        allowed = eligible_sources(run)
+        if pub.get("opinion_sources") != [sid for sid in pub["visible"] if sid in allowed]:
+            return None
+        if not active(j) or j.get("delivery_version") != 2 or j.get("ballot_reader_version") != 2:
+            return None
     if (
         type(j.get("publication_version")) is not int
         or j["publication_version"] != VERSION
@@ -392,6 +403,8 @@ def review_view(run):
     pub = j.get("publication") or {}
     scoped = pub.get("review_layout") == 1 and (j.get("refresh") or (
         pub.get("section_reader") == "revision-2" and j.get("review", {}).get("revised")))
+    if j.get("opinion_protocol") == 1:
+        return run  # No legacy reinterpretation of an independent opinion.
     if (run.get("status") != "partial" or j.get("route") != "cloud"
             or j.get("receipt_reread") or (pub.get("review_layout") and not scoped)
             or not (j.get("refresh") or j.get("review", {}).get("revised"))
@@ -522,6 +535,12 @@ def delivery(run):
         lines.append(
             v["seat"] + " · " + v["choice"] + "　" + (v.get("reason") or "未取得有效意见，详见逐席记录。")
         )
+    synthesis = None
+    if j.get("opinion_protocol") == 1:
+        from joint_opinions import assess_checked, label, sections as opinion_sections
+        synthesis = assess_checked(run)
+        lines[0] = "以下只记录各席对主笔正文的评价。综合报告保留有依据的不同判断，交付无需全票同意。"
+    insertion = len(sections)
     sections.append(dict(title="会签结果与各席意见", text="\n\n".join(lines)))
     items = []
     if j["route"] == "cloud" and j.get("propositions"):
@@ -538,11 +557,14 @@ def delivery(run):
                     vote += "（分项立场与理由矛盾）"
                 details.append(f"{pos['seat']} · {vote}　{pos['reason']}")
             sections.append(dict(title=f"分项意见 · {item['id']}", text="\n\n".join(details)))
+    if synthesis:
+        sections[insertion:insertion] = opinion_sections(synthesis, items)
     sections.extend(workpapers(run))
     return dict(
         **receipt,
         title=j["target"] + (" · 定性研究简报" if limited else " · 联合研究报告"),
-        status="定性研究简报" if limited else "研究报告已生成",
+        status=label(synthesis) if synthesis else "定性研究简报" if limited else "研究报告已生成",
+        **({"synthesis": synthesis} if synthesis else {}),
         qualitative=limited,
         summary=summary,
         sections=sections,

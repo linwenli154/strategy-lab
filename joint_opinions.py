@@ -1,0 +1,245 @@
+"""Evidence-bound advice from the six final responses, independent of assent.
+
+No generation or extra requests. Only call assess_checked after the original
+publication validator has authenticated this exact edition and its receipts.
+"""
+import re
+from collections import defaultdict
+from datetime import date
+from unicodedata import normalize
+
+_LINE = re.compile(r"^观点(?:\s*[:：｜|]\s*|\s+|(?=\[))")
+_VIEW = re.compile(
+    r"\[ *(S[1-9][0-9]{0,3}) *\]\s*[「“\"]([^「」“”\"\[\]]{5,65})[」”\"]"
+    r"[\s，。:：；,、—-]*(.{8,160})"
+)
+_QUALIFIER = re.compile("若|如能|一旦|只有|除非|取决于|前提|条件|待|需|须|核实|验证|关注|跟踪|再评估|"
+                        "可能|尚|仍|不代表|不足以|不能|无法|难以|未必|未能|缺少|缺乏|风险|压力|受限")
+_UNSUPPORTED = re.compile(r"证据不足[。！!，、 ]*$|^(?:资料|信息|数据|依据)不足[。！!，、 ]*$|"
+                          r"^(?:同意|保留|退回|支持|反对|没有意见|无法判断|暂无意见)[。！!，、 ]*$")
+_ACTION = re.compile("建议|应当|应先|需|宜|先|可|若|只有|不代表|不等于|难以|不能|不足以|无法|导致|"
+                     "限制|意味着|表明|反映|因此|风险|压力|暂缓|推进|谨慎|支持|反对|关注|优先|减少|增加")
+_SIGNALS = (
+    ("订单与产能", "订单|产能|扩产|投产|开工|产量|产销"),
+    ("现金与周转", "现金|回款|收现|应收|周转|存货|库存|流动性"),
+    ("收入与利润", "营收|收入|利润|盈利|毛利|成本|净利|费用"),
+    ("市场与竞争", "销量|渠道|供需|需求|出口|市场|份额|价格|竞争"),
+    ("投资与风险", "回报|资本|投资|风险|政策|监管|汇率"),
+)
+
+
+def active(j):
+    return (j.get("route") == "cloud" and j.get("publication_version") == 1
+            and type(j.get("opinion_protocol")) is int and j["opinion_protocol"] == 1)
+
+
+def prompt(j):
+    props = j.get("propositions", [])
+    eligible = j["publication"]["opinion_sources"]
+    instruction = ("只从可见原文 " + "、".join(eligible) + " 中选一条。"
+                   if eligible else "未取得合格公开原文，只说明待核缺口，不给确定建议。")
+    return (
+        "只依据本轮原文，独立回答研究问题，允许与主笔和其他席位不同。\n稿件指纹 "
+        + j["seal"] + "\n稿件正文\n" + j["draft"] +
+        "\n独立命题（不代表稿件主张）\n"
+        + "\n".join(p["id"] + " " + p["text"] + " " + "".join("[" + x + "]" for x in p["ids"]) for p in props)
+        + "\n按顺序逐行输出纯文本。第一行只评正文，选同意｜、保留｜或退回｜并写具体理由，限二十字。"
+        "第二行独立回答问题，格式为：观点 [S编号]「逐字原文」判断、依据和改变判断的条件。"
+        + instruction
+        + "用实际编号，逐字摘录含关键指标及数值或事实的连续8至40字，保留完整数字、正负号和单位。"
+        "判断须点明同一指标怎样影响行动，限五十字，不另写数字。不能用授权选段、摘要或上版代替。"
+        "确无依据时第二行写观点 待核及缺少的资料。"
+        + ("接着按分配的D编号逐项回应，一行一项。" if j.get("review", {}).get("revised") else "")
+        + ("最后每条命题一行，依次写P编号、支持或反对或保留、[S编号]、十五字内的依据。"
+           "只引该项列出的来源，事实比较须引齐，证据不足选保留。" if props else "")
+    )
+
+
+def split(raw):
+    """Isolate one separately labelled view, never reinterpret a second vote."""
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    matches = [i for i, line in enumerate(lines) if _LINE.match(line)]
+    if len(matches) != 1 or matches[0] not in (0, 1):
+        return raw, ""
+    value = _LINE.sub("", lines[matches[0]], count=1).strip()
+    if re.search(r"(?:同意|退回|保留)\s*[｜|:：]", value):
+        return raw, ""
+    del lines[matches[0]]
+    return "\n".join(lines), value
+
+
+def _compact(s):
+    return re.sub(r"\s+", "", normalize("NFKC", s))
+
+
+def eligible_sources(run):
+    from joint_professional import _sources as originals
+    from joint_factcheck import _source
+    from joint_consistency import _verified
+
+    j = run["joint"]
+    scope = j["professional_basis"]["scope"]
+    target = normalize("NFKC", j["target"])
+    docs = list(originals(run))
+    if scope.get("kind") == "industry":
+        # A statistics bulletin contains many sectors. Only accept a matched row.
+        metrics = defaultdict(list)
+        for metric, _ in _verified(run, [s["id"] for s in docs]):
+            metrics[metric.sid].append(metric.name.removesuffix('产量') or metric.name)
+        return {s["id"]: (s, metrics[s["id"]]) for s in docs if metrics[s["id"]]}
+    result = {}
+    for s in docs:
+        match = _source(s, target)
+        if (match and match[0] != "industry" and s.get("published_at")
+                and date.fromisoformat(s["published_at"]) <= date.today()):
+            result[s["id"]] = (s, [])
+    return result
+
+
+def _anchor(quote, context):
+    """Allow whitespace changes, but not a substring of a signed number."""
+    text = _compact(context)
+    start = text.find(quote)
+    while start != -1:
+        left, right = text[:start], text[start + len(quote):]
+        if not ((quote[0].isdigit() and re.search(r"[\d+−.,-]$", left))
+                or (quote[-1].isdigit() and re.match(r"[\d%]|[.,]\d", right))
+                or (left.endswith(("未", "不", "无", "非", "暂无", "没有")))):
+            return True
+        start = text.find(quote, start + 1)
+    return False
+
+
+def _related(quote, opinion):
+    # Require a specific shared concept, not simply a citation-shaped string.
+    pairs = ("营业收入|营收|收入", "经营活动|现金|回款|收现", "净利|利润|盈利", "产量|产能|生产|扩产",
+             "存货|库存", "应收|回款", "订单|外销|客户", "销量|销售量|销售", "价格|单价")
+    if any(re.search(p, quote) and re.search(p, opinion) for p in pairs):
+        return True
+    return any(term in opinion for term in re.findall(r"(?=([\u3400-\u9fff]{2}))", quote)
+               if term not in ("本年","年度","公司","报告","同比","行业","集团","上年","本期","情况",
+                               "增加","增长","下降","减少","单位","表明","实现","已经","主要","国内","市场"))
+
+
+def _read(run, rec, raw, docs):
+    from joint_quality import unsupported, paired_issues
+    from joint_review import audit, ballot_problem
+
+    if rec["code"] != "ok":
+        return "未收到完整的本版意见"
+    _, text = split(raw)
+    if text.startswith("待核"):
+        # This stays a gap, never a finding or an instruction to the search backend.
+        note = text[2:].strip(" ，：、。")
+        if note and len(note) <= 70 and not re.search(r"[<>\[\]]|https?://|[|｜]", note):
+            return "需补证　" + note
+        return "该席认为资料不足，见原始回复"
+    match = _VIEW.fullmatch(text)
+    if not match:
+        return "缺少独立判断或可定位的原文短引"
+    sid, quoted, view = match.groups()
+    view = view.strip()
+    if (sid not in rec["available"] or sid not in docs
+            or sid not in run["joint"]["publication"]["opinion_sources"]):
+        return "引用未对应本席可见的同一对象、期间的公开原文"
+    source, topics = docs[sid]
+    quote = _compact(quoted)
+    if (len(quote) < 8 or len(quote) > 52 or not _anchor(quote, source["excerpt"])
+            or not re.search(r"[\u3400-\u9fff]{2}", quote)
+            or (topics and (not any(t in quote for t in topics) or not re.search(r"\d", quote)))):
+        return "引句未与本轮对应的原文或行业指标相匹配"
+    if re.search(r"[\[\]｜|]|https?://|[0-9０-９]|(?:已|一致)通过会签", view):
+        return "判断另含未逐项核对的数字、引文或指令"
+    # A heading or an indicator name alone is not evidence of its performance.
+    fact = re.search(r"增长|减少|增加|下降|下滑|回升|上升|略减|持平|提升|下调|恶化|改善|"
+                     r"下跌|上涨|波动|回落|计划|正在|已完成|签订|取消|终止|面临|拟|受到|转移|受限|推迟|扩张", quote)
+    if not fact and not re.search(r"(?<![0-9])(?!(?:19|20)\d{2}年)\d", quote):
+        return "引句只有指标或标题，缺少可核对的具体事实"
+    if (ballot_problem(view) or _UNSUPPORTED.search(view) or not _QUALIFIER.search(view)
+            or not _ACTION.search(view) or not _related(quote, view)):
+        return "缺少与引句相关的判断、影响或适用条件"
+    # A source that names a topic cannot establish an unrelated realized outcome.
+    for pattern, evidence in (
+        (r"产能利用率(?:已|同比|持续|明显|有所)*(?:回升|提升|改善|下降|增长)", "产能利用率"),
+        (r"(?:锁定订单|在手订单|已签订单|订单)(?:已|同比|持续|明显|有所)*(?:回升|提升|改善|下降|增长|增加|减少)", "订单"),
+        (r"(?:已锁定|已取得|已落实|已签订).{0,6}订单", "订单"),
+    ):
+        for clause in re.split(r"[，。；]", view):
+            if re.search(pattern, clause) and not re.search("若|假如|待|须|需要|仅当|未必|不能|不代表|无法|尚未|假设|一旦", clause):
+                if evidence not in quote or re.search("拟|力争|争取|计划|目标|有望", quote):
+                    return "计划或其他经营指标无法证明订单或利用率的实际变化"
+    body = f"[{sid}] {view}"
+    # Do not let a later hypothetical condition hide a false opening assertion.
+    premise = re.split(r"[，,；;。]", body, maxsplit=1)[0]
+    if (unsupported(run, body, [sid]) or paired_issues(run["joint"]["checks"], body)
+            or audit(run, body, [sid]) or (premise != body and audit(run, premise, [sid]))):
+        return "判断存在口径或事实疑点，需回看原文"
+    return dict(sid=sid, quote=quoted, text=view, location=source["location"])
+
+
+def assess_checked(run):
+    """Take the current six receipts only. Previous material never fills a seat."""
+    from joint_cross import conflicts
+    from joint_review import audit
+
+    j = run["joint"]
+    docs = eligible_sources(run)
+    rows = []
+    for vote, rec in zip(j["votes"], j["calls"][-6:]):
+        item = _read(run, rec, vote["raw"], docs)
+        rows.append(dict(seat=vote["seat"], **(dict(issue=item) if isinstance(item, str) else item)))
+    count = sum("issue" not in row for row in rows)
+    gaps = []
+    if conflicts(run):
+        gaps.append("同一口径的原始数据存在冲突，需核对报表。")
+    if audit(run, j["draft"], j["publication"]["visible"]):
+        gaps.append("送审正文有待核对的数字或推论。")
+    if not set(j["publication"]["opinion_sources"]).intersection(
+            re.findall(r"\[(S[1-9]\d*)\]", j["draft"])):
+        gaps.append("正文缺少同一研究对象和期间的公开原文引用。")
+    return dict(count=count, ready=count == 6 and not gaps, rows=rows, gaps=gaps)
+
+
+def label(result):
+    if result["ready"]:
+        return "综合报告已生成 · 6/6 席意见有原文依据"
+    return f"阶段报告 · {result['count']}/6 席意见有原文依据 · 仍需补证"
+
+
+def sections(result, decisions):
+    """Synthesize by subject and decision, never infer a vote or majority verdict."""
+    panels = defaultdict(list)
+    pending = list(result["gaps"])
+    for row in result["rows"]:
+        if "issue" in row:
+            pending.append(row["seat"] + "　" + row["issue"])
+            continue
+        topic = next((title for title, pattern in _SIGNALS if re.search(pattern, row["quote"])), "其他判断")
+        panels[topic].append(row)
+    summary = ["按议题汇总独立判断。各席可对同一事实提出不同建议，原文只支持所引事实，行动建议还取决于列出的条件。"]
+    admitted = {r["seat"] for r in result["rows"] if "issue" not in r}
+    for item in decisions:
+        groups = defaultdict(list)
+        for pos in item["positions"]:
+            if pos["valid"] and pos["seat"] in admitted:
+                groups[pos["choice"]].append(pos["seat"])
+        if not groups:
+            continue
+        parts = [stance + " " + "、".join(names) for stance, names in groups.items()]
+        name = "判断分歧" if len(groups) > 1 else ("共同判断" if item["consensus"] else "保留或部分意见")
+        refs = "".join(f"[{sid}]" for sid in item["ids"])
+        summary.append(f"{name}　{item['text']}{refs}\n\n" + "　｜　".join(parts))
+    for topic, rows in panels.items():
+        by_quote = defaultdict(list)
+        for row in rows:
+            by_quote[(row["sid"], row["location"], _compact(row["quote"]))].append(row)
+        block = [topic]
+        for (sid, location, _), views in by_quote.items():
+            block.append(f"依据 [{sid}] {location}　「{views[0]['quote']}」")
+            block.extend(f"{r['seat']}　{r['text']}" for r in views)
+        summary.append("\n\n".join(block))
+    if not admitted:
+        summary = ["尚无符合原文核对条件的独立意见，以下列出需补查的事项。"]
+    if pending:
+        summary.append("待补证或核对\n\n" + "\n\n".join(pending))
+    return [dict(title="六席意见综合与分歧", text="\n\n".join(summary))]
