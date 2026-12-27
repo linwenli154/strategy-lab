@@ -94,7 +94,7 @@ def _repairable_view(run):
     transport or a disputed source is not a reason to charge for another poll.
     """
     from joint_publication import _first_run
-    from joint_opinions import assess_checked, binding, choices, eligible_sources
+    from joint_opinions import assess_checked, binding, choices, eligible_sources, repairable_slot
 
     first_run = _first_run(run)
     if not first_run:
@@ -115,9 +115,17 @@ def _repairable_view(run):
     review = assess_checked(first_run)
     if review["gaps"] or not 0 < review["count"] < 6:
         return False
-    return all(row.get("issue", "").startswith((
-        "缺少与引句", "引句编号与本轮", "判断另含", "判断存在口径", "计划或其他", "前置比较"
-    )) for row in review["rows"] if "issue" in row)
+    for row, vote in zip(review["rows"], j["votes"]):
+        issue = row.get("issue", "")
+        if not issue or issue.startswith((
+            "缺少与引句", "引句编号与本轮", "判断另含", "判断存在口径", "计划或其他", "前置比较"
+        )):
+            continue
+        if (issue.startswith("缺少独立判断") and row["seat"] == vote["seat"]
+                and repairable_slot(vote["raw"])):
+            continue
+        return False
+    return True
 
 
 def _reassessment(run):

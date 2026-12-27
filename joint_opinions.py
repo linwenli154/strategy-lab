@@ -98,7 +98,7 @@ def _metric(row):
         term = _compact(match["name"]).removesuffix("合计")
         return {"归属于上市公司股东的净利润": "归母净利润",
                 "经营活动产生的现金流量净额": "经营现金流"}.get(term, term)
-    return re.split(r"[\s\[\d]", row, 1)[0].removesuffix("产量") + "产量"
+    return re.split(r"[\s\[\d]", row, maxsplit=1)[0].removesuffix("产量") + "产量"
 
 
 def _bound_prompt(j, rows, ref):
@@ -509,6 +509,81 @@ def _paired_trend(view, primary, docs, allowed):
     return hits[0] if hits else None
 
 
+def _second_line(raw):
+    """A reply with no extra fields between the cover vote and the D/P replies."""
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if (len(lines) < 2 or not re.fullmatch(r"(?:保留|退回|同意)[｜|][^｜|]{2,100}", lines[0])
+            or any(not re.match(r"^[DP][1-9]\d*(?:[：:，、. ]|$)", line) for line in lines[2:])):
+        return ""
+    return lines[1]
+
+
+_RATIO = re.compile(
+    r"(?:经营(?:活动)?(?:产生的)?)?现金流量?净额(?:与|对|和|占)(?:归母)?净利润(?:之?比(?:值|例|重)?)"
+    r"(?:同比)?(下滑|下降|回落|增长|上升|提高|持平)(?=[，,；;。])"
+)
+
+
+def _ratio_note(source, sid, quote, change):
+    """Use the same signed annual cells as the financial panel, never a vote's numbers."""
+    from joint_cross import _filing
+    from joint_factcheck import _num, _rounded
+
+    if (not source.get("published_at") or source.get("text") != source["excerpt"]
+            or re.search("调整前|调整后|重述|追溯|季度|半年|分部", source["text"])):
+        return None
+    cash, profit = "经营活动产生的现金流量净额", "归属于上市公司股东的净利润"
+    rows = {r["metric"]: r for r in _filing(source, date.fromisoformat(source["published_at"]))
+            if r["consistent"] and r["metric"] in (cash, profit)}
+    if len(rows) != 2 or rows[cash]["unit"] != rows[profit]["unit"]:
+        return None
+    anchor = _EXTENDED.fullmatch(quote)
+    if not anchor or _compact(anchor["name"]) not in rows:
+        return None
+    row = rows[_compact(anchor["name"])]
+    if _amounts(quote)[:2] != [_num(row[k]) for k in ("amount", "prior")]:
+        return None
+    values = []
+    for k in ("amount", "prior"):
+        net = _num(rows[profit][k])
+        if net <= 0:
+            return None
+        values.append(_num(rows[cash][k]) / net)
+    current, prior = values
+    if ((current > prior) - (current < prior) !=
+            (0 if change == "持平" else -1 if change in ("下滑", "下降", "回落") else 1)):
+        return None
+    return (f"对照 [{sid}] {source['location']}　按经营现金流净额÷归母净利润复核（{row['unit']}），"
+            f"上年 {rows[cash]['prior']}÷{rows[profit]['prior']} 约 {_rounded(prior)}倍，"
+            f"本年 {rows[cash]['amount']}÷{rows[profit]['amount']} 约 {_rounded(current)}倍。"
+            "合并经营现金流与归母净利润的归属范围不同。")
+
+
+def _bare_view(raw, row, docs):
+    """Omitting the label is safe only in the single, preassigned response slot."""
+    line = _second_line(raw)
+    if (not line or not row or row["sid"] not in docs or _LINE.match(line)
+            or re.search(r"[\d\[\]｜|]|同意|退回|保留|待核|https?://", line)
+            or not re.search(r"(?:若|如能|一旦|如果|除非|仅当|只有|取决于|待|当).{2,}", line)):
+        return ""
+    metric = _metric(row["quote"])
+    if line.startswith(metric) or _RATIO.match(line):
+        return line
+    match = _EXTENDED.fullmatch(row["quote"])
+    if match and (alias := _METRIC_ALIASES.get(_compact(match["name"]).removesuffix("合计"))):
+        if re.match(alias, line):
+            return line
+    return ""
+
+
+def repairable_slot(raw):
+    """Recognize a proposed conditional action, never score it as evidence."""
+    slot = _LINE.sub("", _second_line(raw), count=1)
+    return bool(10 <= len(slot) <= 160
+                and not re.search(r"待核|(?:依据|资料|数据|证据|信息)不足|拒绝|无法判断|资料不全|同意|退回|保留|[\[\]<>]|https?://", slot)
+                and re.search(r"(?:若|一旦|如果|只有|除非).{2,}(?:应|建议|可|宜|需|暂缓|优先).{2,}", slot))
+
+
 def _industry_slot(raw, row, docs):
     """A single-product table can disambiguate a bare, structured second line.
 
@@ -521,14 +596,13 @@ def _industry_slot(raw, row, docs):
     _, topics = docs[row["sid"]]
     if not topics or len(set(topics)) != 1:
         return None
-    lines = [line.strip() for line in raw.splitlines() if line.strip()]
-    if (len(lines) < 2 or not re.fullmatch(r"(?:保留|退回|同意)[｜|][^｜|]{2,100}", lines[0])
-            or any(not re.match(r"^[DP][1-9]\d*(?:[：:，、. ]|$)", line) for line in lines[2:])):
-        return None
     topic = topics[0]
     if not topic or not row["quote"].startswith(topic):
         return None
-    line = _LINE.sub("", lines[1], count=1)
+    line = _LINE.sub("", _second_line(raw), count=1)
+    if (re.match(r"产量(?:同比)?(?:增长|下降|上升|下滑|持平|回落|减少)(?:不代表|不等于|并非|未必|不能)", line)
+            and not re.search(r"[｜|\d]", line)):
+        return line, topic + line
     match = re.fullmatch(
         rf"(?:{re.escape(topic)})?产量((?:同比)?(?:下降|下滑|减少|回落|增长|上升|持平))"
         r"[｜|，,](若[^｜|，,。]{2,45}[，,]建议[^｜|]{2,90})", line)
@@ -557,10 +631,13 @@ def _read(run, rec, raw, docs):
     if assigned:
         # Do not mine reasons or sub-votes when the dedicated slot is missing.
         _, field = split(raw)
-        slot = _industry_slot(raw, pub["quote_choices"].get(assigned), docs)
+        selected = pub["quote_choices"].get(assigned)
+        slot = _industry_slot(raw, selected, docs)
         if slot:
             literal, field = slot
             text = field
+        elif not field and not text:
+            field = text = _bare_view(raw, selected, docs)
         if not field or field != text or not 10 <= len(field) <= 160:
             return "缺少独立判断或可定位的原文短引"
         if pick := _PICK.fullmatch(field):
@@ -626,7 +703,7 @@ def _read(run, rec, raw, docs):
     if (ballot_problem(view) or _UNSUPPORTED.search(view) or not _QUALIFIER.search(view)
             or not _ACTION.search(view) or not _related(quote, view)):
         return "缺少与引句相关的判断、影响或适用条件"
-    if assigned and re.search(r"已经(?:锁定|取得|落实|签订).{0,6}订单", view) and "订单" not in quote:
+    if assigned and re.search(r"已(?:经)?(?:锁定|取得|落实|签订).{0,6}订单", view) and "订单" not in quote:
         return "计划或其他经营指标无法证明订单或利用率的实际变化"
     # A source that names a topic cannot establish an unrelated realized outcome.
     for pattern, evidence in (
@@ -644,7 +721,15 @@ def _read(run, rec, raw, docs):
     premise = re.split(r"[，,；;。]", body, maxsplit=1)[0]
     remainder = _remaining_claims(view, quote, source["excerpt"]) if ref else view
     notes = []
-    if remainder is not None and ref:
+    if assigned and (ratio := _RATIO.match(view)):
+        note = _ratio_note(source, sid, quoted, ratio[1])
+        if not note:
+            return "判断存在口径或事实疑点，需回看原文"
+        # Only remove this verified assertion from the cash-change check.
+        # The full original sentence is still audited and displayed verbatim.
+        remainder = view[ratio.end():]
+        notes.append(note)
+    elif remainder is not None and ref:
         allowed = set(rec["available"]).intersection(run["joint"]["publication"]["opinion_sources"])
         remainder, notes = _cross_checks(remainder, quote, source["excerpt"], sid, docs, allowed)
     if (remainder is None or unsupported(run, f"[{sid}] {remainder}", [sid])
