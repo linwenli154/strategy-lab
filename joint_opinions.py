@@ -182,13 +182,118 @@ def _related(quote, opinion):
                                "增加","增长","下降","减少","单位","表明","实现","已经","主要","国内","市场"))
 
 
+def _interpret(raw):
+    """Read only the designated opinion slot, without altering any ballot."""
+    _, text = split(raw)
+    lines = [s.strip() for s in raw.splitlines() if s.strip()]
+    bare = [i for i, line in enumerate(lines) if _PICK.fullmatch(line)]
+    if not bare:
+        return text
+    if (bare == [1] and not any(_LINE.match(line) for line in lines)
+            and re.match(r"^(?:同意|保留|退回)\s*[｜|，,：:]", lines[0])
+            and not re.search(r"(?:同意|退回|保留)\s*[｜|:：]", lines[1])):
+        return lines[1]
+    return ""
+
+
+def _series_claim(row, source, clause):
+    """Validate any explicit rate against its own cell, including its sign."""
+    from decimal import Decimal
+
+    def number(value):
+        return Decimal(value.replace(",", "").replace("−", "-"))
+
+    data = _SERIES.fullmatch(row)
+    if not data:
+        return not re.search(r"\d", clause)
+    name = _compact(data["name"])
+    alias = {"营业收入": "营业收入|营收|收入", "归属于上市公司股东的净利润": "归母净利(?:润)?|净利润|利润",
+             "经营活动产生的现金流量净额": "经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?|现金流"}.get(
+                 name.removesuffix("合计"), re.escape(name))
+    amounts = re.findall(_NUM, row)
+    curr, prev = map(number, amounts[:2])
+    first = re.split(r"[，。；,;]", _compact(clause), maxsplit=1)[0]
+    if re.search(r"\d", clause):
+        match = re.match(rf"(?:{alias})同比(?:为)?({_NUM})%(?![\d.%])", first)
+        if (not match or len(amounts) != 3 or not prev or
+                re.search(r"\d", _compact(clause)[match.end():])):
+            return False
+        cited, stated = number(match[1]), number(amounts[2])
+        tolerance = Decimal("0.5").scaleb(stated.as_tuple().exponent)
+        if cited != stated or abs(stated - (curr-prev)*100/abs(prev)) > tolerance:
+            return False
+    movement = re.match(rf"(?:{alias})(?:同比)?(增长放缓|负增长|正增长|增长|下降|下滑|减少|上升|持平)(?!率)", first)
+    if not movement:
+        return True
+    word = movement[1]
+    if word == "增长放缓":
+        tail = source.partition(row)[2]
+        third = re.match(rf"\s+({_NUM})(?=\s|$)", tail)
+        if (not third or len(amounts) != 3 or prev <= 0 or number(third[1]) <= 0
+                or len(set(re.findall(r"20[0-9]{2}年", _compact(source)))) < 3):
+            return False
+        return 1 < curr / prev < prev / number(third[1])
+    if word == "持平":
+        return curr == prev
+    return curr < prev if word in ("负增长", "下降", "下滑", "减少") else curr > prev
+
+
+def _selected(run, rec, docs, ref, sid, view):
+    """A second selector has to anchor its own clause in the same visible source."""
+    parts = re.split(r"(?<=[，,；;。])\s*(Q[1-9]\d?)\s+", view)
+    ids, clauses = [ref, *parts[1::2]], parts[::2]
+    if len(set(ids)) != len(ids) or len(ids) > 3:
+        return None
+    choices = run["joint"]["publication"]["quote_choices"]
+    source, topics = docs[sid]
+    for key, text in zip(ids, clauses):
+        row = choices.get(key)
+        if not row or row["sid"] != sid or sid not in rec["available"]:
+            return None
+        quote = _compact(row["quote"])
+        if (not _anchor(quote, source["excerpt"]) or not _related(quote, re.split(r"[，,；;。]", text)[0])
+                or (topics and not any(t in quote for t in topics))
+                or not _series_claim(row["quote"], source["excerpt"], text)):
+            return None
+    return "".join(clauses)
+
+
+def _remaining_claims(view, quote, source):
+    """Only remove the already recomputed cash rate from the general cash check.
+
+    In a summary and an annual report with identical cash cells, the general
+    checker can index the other document. A second measure in the comparison
+    still needs its own signed direction on the same page.
+    """
+    if not quote.startswith("经营活动产生的现金流量净额"):
+        return view
+    match = re.match(rf"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?同比(?:为)?({_NUM})[%％]", view)
+    if not match:
+        return view
+    tail = view[match.end():]
+    if not tail or not re.match(r"[，,。；;]|与", tail):
+        return None
+    if tail.startswith("与"):
+        pair = re.match(r"与(?:归母)?(?:净)?利润(下滑|下降|增长|上升)方向(不一致|相反|一致)(?=[，,；;。])", tail)
+        profits = [m[0] for m in _SERIES.finditer(source) if m["name"].startswith("归属于上市公司股东")]
+        if (not pair or len(profits) != 1 or
+                not _series_claim(profits[0], source, "净利润" + pair[1])):
+            return None
+        from decimal import Decimal
+        rate = Decimal(match[1].replace("−", "-"))
+        same = (rate < 0) == (pair[1] in ("下滑", "下降"))
+        if not rate or same != (pair[2] == "一致"):
+            return None
+    return tail
+
+
 def _read(run, rec, raw, docs):
     from joint_quality import unsupported, paired_issues
     from joint_review import audit, ballot_problem
 
     if rec["code"] != "ok":
         return "未收到完整的本版意见"
-    _, text = split(raw)
+    text = _interpret(raw)
     if text.startswith("待核"):
         # This stays a gap, never a finding or an instruction to the search backend.
         note = text[2:].strip(" ，：、。")
@@ -218,7 +323,11 @@ def _read(run, rec, raw, docs):
             or not re.search(r"[\u3400-\u9fff]{2}", quote)
             or (topics and (not any(t in quote for t in topics) or not re.search(r"\d", quote)))):
         return "引句未与本轮对应的原文或行业指标相匹配"
-    if re.search(r"[\[\]｜|]|https?://|[0-9０-９]|(?:已|一致)通过会签", view):
+    original = view
+    if ref:
+        view = _selected(run, rec, docs, ref, sid, view)
+    if (not view or (not ref and re.search(r"\d", view))
+            or re.search(r"[\[\]｜|]|https?://|(?:已|一致)通过会签", view)):
         return "判断另含未逐项核对的数字、引文或指令"
     # A heading or an indicator name alone is not evidence of its performance.
     fact = re.search(r"增长|减少|增加|下降|下滑|回升|上升|略减|持平|提升|下调|恶化|改善|"
@@ -241,10 +350,12 @@ def _read(run, rec, raw, docs):
     body = f"[{sid}] {view}"
     # Do not let a later hypothetical condition hide a false opening assertion.
     premise = re.split(r"[，,；;。]", body, maxsplit=1)[0]
-    if (unsupported(run, body, [sid]) or paired_issues(run["joint"]["checks"], body)
+    remainder = _remaining_claims(view, quote, source["excerpt"]) if ref else view
+    if (remainder is None or unsupported(run, f"[{sid}] {remainder}", [sid])
+            or paired_issues(run["joint"]["checks"], body)
             or audit(run, body, [sid]) or (premise != body and audit(run, premise, [sid]))):
         return "判断存在口径或事实疑点，需回看原文"
-    return dict(sid=sid, quote=quoted, text=view, location=source["location"],
+    return dict(sid=sid, quote=quoted, text=original, location=source["location"],
                 **({"ref": ref} if ref else {}))
 
 
