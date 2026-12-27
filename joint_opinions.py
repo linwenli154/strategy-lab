@@ -470,6 +470,73 @@ def _cross_checks(view, quote, source, sid, docs, allowed):
     return remaining, notes
 
 
+_PAIR = re.compile(r"(?:营收|营业收入)[、及和与]归母净利润(?:均|同步)?(?:同比)?(增长|上升|下滑|下降)[，,。；]")
+_REVENUE_TOTAL = re.compile(rf"营业收入合计\s+{_NUM}\s+100(?:\.0+)?%\s+{_NUM}\s+100(?:\.0+)?%\s+{_NUM}%")
+_PENDING_CASH = re.compile(r"(?:经营)?现金流(?:情况)?待核[，,；;]建议待")
+
+
+def _paired_trend(view, primary, docs, allowed):
+    """Check a joint revenue/profit direction, including 100% composition rows."""
+    from decimal import Decimal
+    pair = _PAIR.match(view)
+    if not pair or not _compact(primary).startswith("归属于上市公司股东的净利润"):
+        return None
+    def matches(values):
+        if len(values) < 2 or values[1] <= 0:
+            return False
+        current, prior = values[:2]
+        if current == prior or (current > prior) != (pair[1] in ("增长", "上升")):
+            return False
+        if len(values) == 3:
+            rate = values[2]
+            tolerance = Decimal("0.5").scaleb(rate.as_tuple().exponent)
+            return abs(rate - (current-prior)*100/prior) <= tolerance
+        return True
+    if not matches(_amounts(primary)):
+        return None
+    hits = []
+    for sid, (src, topics) in docs.items():
+        if sid not in allowed or topics:
+            continue
+        body = src["excerpt"]
+        for row in [m[0] for m in _EXTENDED.finditer(body) if m["name"].startswith("营业收入")] + _REVENUE_TOTAL.findall(body):
+            values = _amounts(row)
+            if len(values) == 5:
+                values = values[::2]
+            if not matches(values) or not _anchor(_compact(row), body):
+                return None
+            hits.append((sid, row))
+    return hits[0] if hits else None
+
+
+def _industry_slot(raw, row, docs):
+    """A single-product table can disambiguate a bare, structured second line.
+
+    Reject multiple slots, other metrics and unassigned evidence. Check the
+    direction against the bulletin before resolving the abbreviation for audit.
+    Return the exact sentence separately for display.
+    """
+    if not row or row["sid"] not in docs:
+        return None
+    _, topics = docs[row["sid"]]
+    if not topics or len(set(topics)) != 1:
+        return None
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if (len(lines) < 2 or not re.fullmatch(r"(?:保留|退回|同意)[｜|][^｜|]{2,100}", lines[0])
+            or any(not re.match(r"^[DP][1-9]\d*(?:[：:，、. ]|$)", line) for line in lines[2:])):
+        return None
+    topic = topics[0]
+    if not topic or not row["quote"].startswith(topic):
+        return None
+    line = _LINE.sub("", lines[1], count=1)
+    match = re.fullmatch(
+        rf"(?:{re.escape(topic)})?产量((?:同比)?(?:下降|下滑|减少|回落|增长|上升|持平))"
+        r"[｜|，,](若[^｜|，,。]{2,45}[，,]建议[^｜|]{2,90})", line)
+    if not match:
+        return None
+    return line, topic+"产量"+match[1]+"，"+match[2]
+
+
 def _read(run, rec, raw, docs):
     from joint_quality import unsupported, paired_issues
     from joint_review import audit, ballot_problem
@@ -485,10 +552,15 @@ def _read(run, rec, raw, docs):
         return "该席认为资料不足，见原始回复"
     pub = run["joint"]["publication"]
     assigned = pub.get("opinion_binding") if run["joint"].get("opinion_format") == 2 else None
+    literal = ""
+    secondary = None
     if assigned:
-        # A named field is mandatory. Never mine a reason, proposition, peer
-        # or earlier answer for the missing independent judgement.
+        # Do not mine reasons or sub-votes when the dedicated slot is missing.
         _, field = split(raw)
+        slot = _industry_slot(raw, pub["quote_choices"].get(assigned), docs)
+        if slot:
+            literal, field = slot
+            text = field
         if not field or field != text or not 10 <= len(field) <= 160:
             return "缺少独立判断或可定位的原文短引"
         if pick := _PICK.fullmatch(field):
@@ -497,7 +569,16 @@ def _read(run, rec, raw, docs):
             field = pick[4]
         else:
             text = assigned + " " + field
-        if (re.search(r"具体条件|具体行动|若条件|建议行动|指标影响|待核|^无法判断|^证据不足", field)
+        pending = field
+        if _PAIR.match(field):
+            allowed = set(rec["available"]).intersection(pub["opinion_sources"])
+            primary = pub["quote_choices"].get(assigned, {}).get("quote", "")
+            secondary = _paired_trend(field, primary, docs, allowed)
+            if not secondary:
+                return "判断存在口径或事实疑点，需回看原文"
+            # Keep the explicit uncertainty in the published sentence.
+            pending = _PENDING_CASH.sub("", field, count=1)
+        if (re.search(r"具体条件|具体行动|若条件|建议行动|指标影响|待核|^无法判断|^证据不足", pending)
                 or not re.search(r"(?:若|一旦|如能|如果|除非|仅当|只有|取决于|待|当).{2,}", field)
                 or not re.search(r"(?:建议|宜|应|可|先|再|暂缓|推迟|需|维持|优先|谨慎).{2,}", field)
                 or re.search(r"[QS]\d", field)):
@@ -529,7 +610,7 @@ def _read(run, rec, raw, docs):
             or not re.search(r"[\u3400-\u9fff]{2}", quote)
             or (topics and (not any(t in quote for t in topics) or not re.search(r"\d", quote)))):
         return "引句未与本轮对应的原文或行业指标相匹配"
-    original = tagged[0] if tagged else view
+    original = literal or (tagged[0] if tagged else view)
     if prefix and not (second := _comparison(prefix, source["excerpt"], quote)):
         return "前置比较与本版可见的原文不一致"
     if ref:
@@ -570,6 +651,9 @@ def _read(run, rec, raw, docs):
             or paired_issues(run["joint"]["checks"], body)
             or audit(run, body, [sid]) or (premise != body and audit(run, premise, [sid]))):
         return "判断存在口径或事实疑点，需回看原文"
+    if secondary:
+        support, line = secondary
+        notes.append(f"对照 [{support}] {docs[support][0]['location']}　「{line}」。营业收入与归母净利润分别核对方向。")
     if prefix:
         notes.append(f"对照 [{sid}] 「{second}」。首句比较已按同页两行的变化方向核对。")
     return dict(sid=sid, quote=quoted, text=original, location=source["location"],
