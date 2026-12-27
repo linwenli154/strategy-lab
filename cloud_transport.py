@@ -11,7 +11,7 @@ import re
 import ssl
 
 from cloud_budget import MAX_COST, MAX_INPUT, MAX_OUTPUT, check_price, token_cost
-from cloud_catalog import AUTHOR_OUTPUT, BALLOT_OUTPUT, SEARCH_OUTPUT, matches_route
+from cloud_catalog import matches_route, phase_output
 from official_transport import _OfficialDeadline
 from providers import ServiceError, _DeadlineHTTPSConnection, _read_bounded, diagnostic_id
 from reporting import redact
@@ -220,11 +220,7 @@ def _verified_message(spec, key, result, *, max_output=MAX_OUTPUT):
     """Verify usage, cost, route, generation ID and completeness before parsing text."""
     receipt = _receipt(result, key)
     usage = receipt['usage']
-    if (type(max_output) is not int or (max_output != MAX_OUTPUT and not (
-            (spec.get('family') == 'GPT' and max_output == AUTHOR_OUTPUT == spec.get('author_max_tokens'))
-            or (spec.get('family') == 'Claude' and max_output == BALLOT_OUTPUT == spec.get('ballot_max_tokens'))
-            or (spec.get('family') == 'Kimi' and type(spec.get('search_max_tokens')) is int
-                and max_output == SEARCH_OUTPUT == spec['search_max_tokens'])))
+    if (type(max_output) is not int or (max_output != MAX_OUTPUT and max_output != phase_output(spec))
             or not usage or not 0 < usage['prompt_tokens'] <= MAX_INPUT
             or not 0 < usage['completion_tokens'] <= max_output
             or usage['total_tokens'] != usage['prompt_tokens'] + usage['completion_tokens']):

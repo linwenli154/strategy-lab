@@ -16,7 +16,7 @@ from time import monotonic
 import cloud_catalog as catalog
 import cloud_transport as wire
 import service_usage
-from cloud_budget import MAX_COST, MAX_INPUT, MAX_OUTPUT, TOTAL, check_account, token_cost
+from cloud_budget import MAX_INPUT, MAX_OUTPUT, TOTAL, check_account, token_cost
 from cloud_transport import CloudError
 from providers import ServiceError
 from reporting import redact
@@ -104,9 +104,7 @@ _AUTHOR_PHASES = ('任务：主笔\n', '任务：修订\n')
 
 
 def _extended(row):
-    return (row['family'] == 'GPT' and type(row.get('author_max_tokens')) is int
-            and row['author_max_tokens'] == catalog.AUTHOR_OUTPUT
-            and token_cost(row, MAX_INPUT, catalog.AUTHOR_OUTPUT) <= MAX_COST)
+    return row['family'] == 'GPT' and catalog.phase_output(row) > MAX_OUTPUT
 
 
 _BALLOT_PHASES = ('任务：表决\n', '任务：复审\n')
@@ -115,16 +113,10 @@ _SEARCH_PHASES = ('任务：检索\n',)
 
 def _extension(row, auto_review):
     if auto_review:
-        if _extended(row):
-            return _AUTHOR_PHASES, catalog.AUTHOR_OUTPUT
-        if (row['family'] == 'Claude' and type(row.get('ballot_max_tokens')) is int
-                and row['ballot_max_tokens'] == catalog.BALLOT_OUTPUT
-                and token_cost(row, MAX_INPUT, catalog.BALLOT_OUTPUT) <= MAX_COST):
-            return _BALLOT_PHASES, catalog.BALLOT_OUTPUT
-        if (row['family'] == 'Kimi' and type(row.get('search_max_tokens')) is int
-                and row['search_max_tokens'] == catalog.SEARCH_OUTPUT
-                and token_cost(row, MAX_INPUT, catalog.SEARCH_OUTPUT) <= MAX_COST):
-            return _SEARCH_PHASES, catalog.SEARCH_OUTPUT
+        cap = catalog.phase_output(row)
+        if cap > MAX_OUTPUT:
+            phases = {'GPT': _AUTHOR_PHASES, 'Claude': _BALLOT_PHASES, 'Kimi': _SEARCH_PHASES}
+            return phases[row['family']], cap
     return (), MAX_OUTPUT
 
 

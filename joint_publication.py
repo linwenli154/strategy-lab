@@ -86,9 +86,10 @@ def freeze(run, memo, visible):
         # the exact prompt their reviewers saw, including the older protocol.
         j["publication"]["ballot_protocol"] = 3
         if j.get("opinion_protocol") == 1:
-            from joint_opinions import eligible_sources
+            from joint_opinions import eligible_sources, choices
             eligible = eligible_sources(run)
             j["publication"]["opinion_sources"] = [sid for sid in visible if sid in eligible]
+            j["publication"]["quote_choices"] = choices(eligible, visible)
         if j.get("refresh") or j.get("review", {}).get("revised"):
             j["publication"]["review_layout"] = 1
             j["publication"]["separate_votes"] = 2
@@ -220,6 +221,10 @@ def _check(run, *, interrupted=False):
     if "opinion_protocol" in j:
         from joint_opinions import active, eligible_sources
         allowed = eligible_sources(run)
+        if "quote_choices" in pub:
+            from joint_opinions import choices
+            if pub["quote_choices"] != choices(allowed, pub["visible"]):
+                return None
         if pub.get("opinion_sources") != [sid for sid in pub["visible"] if sid in allowed]:
             return None
         if not active(j) or j.get("delivery_version") != 2 or j.get("ballot_reader_version") != 2:
@@ -559,6 +564,9 @@ def delivery(run):
             sections.append(dict(title=f"分项意见 · {item['id']}", text="\n\n".join(details)))
     if synthesis:
         sections[insertion:insertion] = opinion_sections(synthesis, items)
+        if offered := j["publication"].get("quote_choices"):
+            entries = [f"{code} [{row['sid']}] {row['quote']}" for code, row in offered.items()]
+            sections.append(dict(title="本版选引清单", text="\n".join(entries)))
     sections.extend(workpapers(run))
     return dict(
         **receipt,

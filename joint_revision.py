@@ -456,6 +456,9 @@ def prompt(run, phase, index=None):
                 system += "\n首行理由中逐个回应下列编号，标明已解决或未解决，不能合写范围或省略。" + "、".join(ids)
             else:
                 system += "\n你没有待回应的异议编号，整稿票不写任何D编号。"
+    if phase == "修订" and "quote_choices" in first.get("publication", {}):
+        body += ("\n只交付精简正文，限三百五十字。合并重复争议，数据与建议各只写一次。"
+                 "不得抄录表格和旧稿，不输出分析过程。")
     if enhanced and len((system + head + body).encode()) > 16400:
         # Keep the complete manuscript, evidence, decision IDs and ballot rules.
         # Only compact duplicated background and the ruling explanations.

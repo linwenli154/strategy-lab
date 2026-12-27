@@ -7,12 +7,19 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from cloud_budget import MAX_COST as REQUEST_CAP, MAX_INPUT as INPUT_LIMIT, MAX_OUTPUT as OUTPUT_LIMIT
+from cloud_budget import token_cost
 
 
 MODELS_URL = "https://openrouter.ai/api/v1/models"
 AUTHOR_OUTPUT = 1024
 BALLOT_OUTPUT = 1536
 SEARCH_OUTPUT = 1024
+LONG_OUTPUT = 2048
+_EXTENSIONS = {
+    "GPT": ("author", (LONG_OUTPUT, AUTHOR_OUTPUT)),
+    "Claude": ("ballot", (BALLOT_OUTPUT,)),
+    "Kimi": ("search", (LONG_OUTPUT, SEARCH_OUTPUT)),
+}
 _MILLION = 1_000_000
 _PARAMETERS = {"max_tokens", "response_format", "structured_outputs"}
 
@@ -39,6 +46,21 @@ def matches_route(spec):
         return False
     fields = ("model", "canonical_slug", "provider", "provider_name")
     return _ROUTES.get(spec["family"]) == tuple(spec.get(key) for key in fields)
+
+
+def phase_output(spec):
+    """One common limit for the quote, reservation, dispatch and receipt."""
+    role, tiers = _EXTENSIONS.get(spec.get("family"), ("", ()))
+    cap = spec.get(f"{role}_max_tokens")
+    if type(cap) is not int or cap not in tiers:
+        return OUTPUT_LIMIT
+    price = token_cost(spec, INPUT_LIMIT, cap)
+    if price > REQUEST_CAP:
+        return OUTPUT_LIMIT
+    # Never promote a legacy token marker without an explicit matching quote.
+    if cap == LONG_OUTPUT and spec.get(f"{role}_max_cost_usd") != float(price):
+        return OUTPUT_LIMIT
+    return cap
 
 
 def _unique(rows, field, expected):
@@ -138,13 +160,8 @@ def _inspect(get, models, spec):
                 max_cost_usd=float(estimate))
     if estimate > REQUEST_CAP:
         return "over_budget", "单次估算费用超过 0.05 美元。"
-    extension = {
-        "GPT": ("author", AUTHOR_OUTPUT),
-        "Claude": ("ballot", BALLOT_OUTPUT),
-        "Kimi": ("search", SEARCH_OUTPUT),
-    }.get(family)
-    if extension:
-        role, cap = extension
+    role, tiers = _EXTENSIONS.get(family, ("", ()))
+    for cap in tiers:
         extended = prompt * INPUT_LIMIT + completion * cap
         if (extended <= REQUEST_CAP
                 and all(_enough(r.get("context_length"), INPUT_LIMIT + cap) for r in (item, endpoint))
@@ -153,6 +170,7 @@ def _inspect(get, models, spec):
                         for r in (item, item.get("top_provider") or {}) if isinstance(r, dict))):
             spec[f"{role}_max_tokens"] = cap
             spec[f"{role}_max_cost_usd"] = float(extended)
+            break
     return "catalog_ok", "公开目录与端点报价通过，账户权限、隐私路由和真实响应需单独验证。"
 
 
