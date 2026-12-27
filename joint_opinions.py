@@ -196,6 +196,59 @@ def _interpret(raw):
     return ""
 
 
+_METRIC_ALIASES = {
+    "营业收入": "营业收入|营收|收入",
+    "归属于上市公司股东的净利润": "归母净利(?:润)?|净利润|利润",
+    "经营活动产生的现金流量净额": "经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?|现金流",
+}
+_CHANGE_VERB = r"为|增(?:长)?|上升|提升|下滑|下降|减少"
+_FRONT = re.compile(r"([^。；\d\[\]｜|]{5,40}[。；])\s*(Q[1-9]\d?)[，,：: ]+(.{8,140})")
+
+
+def _amounts(text):
+    from decimal import Decimal
+    return [Decimal(v.replace(",", "").replace("−", "-")) for v in re.findall(_NUM, text)]
+
+
+def _comparison(prefix, source, quote):
+    """An introductory comparison is only admissible with both visible rows."""
+    first = re.fullmatch(r"(.{2,18})[和与及](.{2,18})(?:趋势|方向|走势)(相反|一致|不一致)"
+                         r"(?:[，,][\u3400-\u9fff]{1,8}(?:待查|待核|需核实))?[。；]", prefix)
+    if not first:
+        return None
+    matches = []
+    for label in first[1], first[2]:
+        rows = [m[0] for m in _SERIES.finditer(source)
+                if re.fullmatch(_METRIC_ALIASES.get(_compact(m["name"]), r"(?!)"), label)]
+        if len(rows) != 1:
+            return None
+        matches.append(rows[0])
+    if len(set(matches)) != 2 or not any(_compact(row) == quote for row in matches):
+        return None
+    (a, b), (x, y) = [_amounts(row)[:2] for row in matches]
+    if a == b or x == y or ((a > b) == (x > y)) != (first[3] == "一致"):
+        return None
+    return next(row for row in matches if _compact(row) != quote)
+
+
+def _subtotals(docs, allowed, quote):
+    """A request for more detail does not imply that both subtotals are absent."""
+    for k, (doc, _) in docs.items():
+        if k not in allowed or "合并现金流量表" not in doc["excerpt"]:
+            continue
+        lines = [re.findall(rf"经营活动现金流{word}小计\s+{_NUM}\s+{_NUM}(?![\d.,])", doc["excerpt"])
+                 for word in ("入", "出")]
+        if any(len(line) != 1 for line in lines):
+            continue
+        inflow, outflow = [line[0] for line in lines]
+        net = [a-b for a,b in zip(_amounts(inflow),_amounts(outflow))]
+        if any(_amounts(m[0])[:2] == net and _compact(m[0]) == quote for code, (src, _) in docs.items()
+               if code in allowed for m in _SERIES.finditer(src["excerpt"])):
+            return (f"对照 [{k}] 「{inflow}」「{outflow}」。两年均已有流入与流出小计，"
+                    "相减与净额一致。仍需核实分项和变化原因，不能据此认定存在延迟付款。")
+    return ""
+
+
 def _series_claim(row, source, clause):
     """Validate any explicit rate against its own cell, including its sign."""
     from decimal import Decimal
@@ -207,20 +260,24 @@ def _series_claim(row, source, clause):
     if not data:
         return not re.search(r"\d", clause)
     name = _compact(data["name"])
-    alias = {"营业收入": "营业收入|营收|收入", "归属于上市公司股东的净利润": "归母净利(?:润)?|净利润|利润",
-             "经营活动产生的现金流量净额": "经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?|现金流"}.get(
-                 name.removesuffix("合计"), re.escape(name))
-    amounts = re.findall(_NUM, row)
-    curr, prev = map(number, amounts[:2])
-    first = re.split(r"[，。；,;]", _compact(clause), maxsplit=1)[0]
+    alias = _METRIC_ALIASES.get(name.removesuffix("合计"), re.escape(name))
+    amounts = _amounts(row)
+    curr, prev = amounts[:2]
+    compact = _compact(clause)
+    first = re.split(r"[。；,;]", compact, maxsplit=1)[0]
     if re.search(r"\d", clause):
-        match = re.match(rf"(?:{alias})同比(?:为|增(?:长)?)?({_NUM})%(?![\d.%])", first)
-        if (not match or len(amounts) != 3 or not prev or
-                re.search(r"\d", _compact(clause)[match.end():])):
+        match = re.match(rf"(?:{alias}),?同比({_CHANGE_VERB})?({_NUM})%(?![\d.%])", compact)
+        if (not match or len(amounts) != 3 or not prev or re.search(r"\d", compact[match.end():])):
             return False
-        cited, stated = number(match[1]), number(amounts[2])
+        verb, raw = match.groups()
+        cited, stated = number(raw), amounts[2]
+        if verb and verb != "为":
+            if cited <= 0:
+                return False
+            if verb in ("下滑", "下降", "减少"):
+                cited = -cited
         tolerance = Decimal("0.5").scaleb(stated.as_tuple().exponent)
-        if ("同比增" in first and cited <= 0) or cited != stated or abs(stated - (curr-prev)*100/abs(prev)) > tolerance:
+        if cited != stated or abs(stated - (curr-prev)*100/abs(prev)) > tolerance:
             return False
     movement = re.match(rf"(?:{alias})(?:同比)?(增长放缓|负增长|正增长|增长|改善|下降|下滑|减少|上升|持平)(?!率)", first)
     if not movement:
@@ -267,11 +324,11 @@ def _remaining_claims(view, quote, source):
     """
     if not quote.startswith("经营活动产生的现金流量净额"):
         return view
-    match = re.match(rf"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?同比(?:为|增(?:长)?)?({_NUM})[%％]", view)
+    match = re.match(rf"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?[，,]?同比(?:{_CHANGE_VERB})?({_NUM})[%％]", view)
     if not match:
         return view
     tail = view[match.end():]
-    if not tail or not re.match(r"[，,。；;]|与", tail):
+    if not tail or not re.match(r"[，,。；;]|与|但|而", tail):
         return None
     if tail.startswith("与"):
         pair = re.match(r"与(?:归母)?(?:净)?利润(下滑|下降|增长|上升)方向(不一致|相反|一致)(?=[，,；;。])", tail)
@@ -280,7 +337,9 @@ def _remaining_claims(view, quote, source):
                 not _series_claim(profits[0], source, "净利润" + pair[1])):
             return None
         from decimal import Decimal
-        rate = Decimal(match[1].replace("−", "-"))
+        rate = Decimal(match[1].replace("−", "-").replace(",", ""))
+        if re.search("下降|下滑|减少", match[0]):
+            rate = -rate
         same = (rate < 0) == (pair[1] in ("下滑", "下降"))
         if not rate or same != (pair[2] == "一致"):
             return None
@@ -303,6 +362,9 @@ def _cross_checks(view, quote, source, sid, docs, allowed):
     notes = []
     remaining = view
     if quote.startswith("经营活动产生的现金流量净额"):
+        if re.search("拆解|分拆|流入流出|延迟付款", view):
+            if note := _subtotals(docs, allowed, quote):
+                notes.append(note)
         cash = re.match(r"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?同比(改善|增长|下滑|下降)", view)
         if cash:
             anchor = next((m[0] for m in _SERIES.finditer(source) if _compact(m[0]) == quote), None)
@@ -359,7 +421,11 @@ def _read(run, rec, raw, docs):
         if note and len(note) <= 70 and not re.search(r"[<>\[\]]|https?://|[|｜]", note):
             return "需补证　" + note
         return "该席认为资料不足，见原始回复"
-    ref = ""
+    prefix = ref = ""
+    tagged = _FRONT.fullmatch(text)
+    if tagged:
+        prefix, code, detail = tagged.groups()
+        text = code + " " + detail
     match = _VIEW.fullmatch(text)
     if match:
         sid, quoted, view = match.groups()
@@ -382,7 +448,9 @@ def _read(run, rec, raw, docs):
             or not re.search(r"[\u3400-\u9fff]{2}", quote)
             or (topics and (not any(t in quote for t in topics) or not re.search(r"\d", quote)))):
         return "引句未与本轮对应的原文或行业指标相匹配"
-    original = view
+    original = tagged[0] if tagged else view
+    if prefix and not (second := _comparison(prefix, source["excerpt"], quote)):
+        return "前置比较与本版可见的原文不一致"
     if ref:
         view = _selected(run, rec, docs, ref, sid, view)
     if (not view or (not ref and re.search(r"\d", view))
@@ -419,6 +487,8 @@ def _read(run, rec, raw, docs):
             or paired_issues(run["joint"]["checks"], body)
             or audit(run, body, [sid]) or (premise != body and audit(run, premise, [sid]))):
         return "判断存在口径或事实疑点，需回看原文"
+    if prefix:
+        notes.append(f"对照 [{sid}] 「{second}」。首句比较已按同页两行的变化方向核对。")
     return dict(sid=sid, quote=quoted, text=original, location=source["location"],
                 **({"ref": ref} if ref else {}), **({"comparisons": notes} if notes else {}))
 
