@@ -584,6 +584,32 @@ def repairable_slot(raw):
                 and re.search(r"(?:若|一旦|如果|只有|除非).{2,}(?:应|建议|可|宜|需|暂缓|优先).{2,}", slot))
 
 
+_PACE = re.compile(r"产量(?:同比)?(?:增速|增长速度|增长率)(?:有所|明显|继续)?"
+                   r"(放缓|减缓|回落|下降|下滑|降低|加快|加速|提高|上升|回升|提升|持平)"
+                   r"(?=[，,；;。]|若|不|未)")
+
+
+def _pace_note(run, rec, sid, topic, change):
+    """Compare disclosed annual rates, never infer acceleration from two output levels."""
+    from joint_consistency import _verified
+    from joint_professional import numeric_rows
+
+    visible = set(rec["available"]).intersection(run["joint"]["publication"].get("visible", ()))
+    current = [m for m, _ in _verified(run, visible) if m.sector and m.sid == sid and m.name == topic+"产量"]
+    prior = [m for m, _ in _verified(run, visible, previous_industry=True) if m.name == topic+"产量"]
+    if len(current) != 1 or len(prior) != 1:
+        return None
+    now, old = current[0], prior[0]
+    if (old.year + 1 != now.year or not any(
+            r["kind"] == "industry_trend" and r["ids"] == [sid, old.sid]
+            for r in numeric_rows(run, visible))):
+        return None
+    rising = change in ("加快", "加速", "提高", "上升", "回升", "提升")
+    if (now.percent > old.percent) - (now.percent < old.percent) != (0 if change == "持平" else 1 if rising else -1):
+        return None
+    return f"对照 [{old.sid}] {old.text}，[{sid}] {now.text}。比较的是两期公报各自公布的同比增速。"
+
+
 def _industry_slot(raw, row, docs):
     """A single-product table can disambiguate a bare, structured second line.
 
@@ -600,6 +626,8 @@ def _industry_slot(raw, row, docs):
     if not topic or not row["quote"].startswith(topic):
         return None
     line = _LINE.sub("", _second_line(raw), count=1)
+    if _PACE.match(line):
+        return line, topic+line
     if (re.match(r"产量(?:同比)?(?:增长|下降|上升|下滑|持平|回落|减少)(?:不代表|不等于|并非|未必|不能)", line)
             and not re.search(r"[｜|\d]", line)):
         return line, topic + line
@@ -721,7 +749,12 @@ def _read(run, rec, raw, docs):
     premise = re.split(r"[，,；;。]", body, maxsplit=1)[0]
     remainder = _remaining_claims(view, quote, source["excerpt"]) if ref else view
     notes = []
-    if assigned and (ratio := _RATIO.match(view)):
+    if assigned and topics and len(set(topics)) == 1 and (pace := _PACE.match(view.removeprefix(topics[0]))):
+        note = _pace_note(run, rec, sid, topics[0], pace[1])
+        if not note:
+            return "判断存在口径或事实疑点，需回看原文"
+        notes.append(note)
+    elif assigned and (ratio := _RATIO.match(view)):
         note = _ratio_note(source, sid, quoted, ratio[1])
         if not note:
             return "判断存在口径或事实疑点，需回看原文"

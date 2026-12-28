@@ -66,7 +66,7 @@ class _Metric(NamedTuple):
     sector: bool
 
 
-def _verified(run, visible):
+def _verified(run, visible, *, previous_industry=False):
     """Hidden originals can veto an inconsistency, never supply the correction."""
     joint = run.get("joint") or {}
     study = joint.get("professional_basis", run.get("study")) or {}
@@ -86,6 +86,10 @@ def _verified(run, visible):
     if len(years) > 1:
         return
     sector = scope.get("kind") == "industry"
+    if previous_industry:
+        if not sector or len(years) != 1:
+            return
+        years = {next(iter(years)) - 1}
     issuer = re.split(r"[ (]", target)[0]
     base = re.sub(r"^(?:全国|中国|国内)", "", label or issuer)
     base = re.sub(r"(?:行业|产业|市场|赛道)$", "", base)
