@@ -559,12 +559,32 @@ def _ratio_note(source, sid, quote, change):
             "合并经营现金流与归母净利润的归属范围不同。")
 
 
+_CONDITION = re.compile(r"(?:若|一旦|如能|如果|除非|仅当|只有|取决于|待|当).{2,}")
+_INPUT = (r"(?:在手订单|订单|渠道库存|库存|销量|终端交付|回款|回款周期|现金流|客户需求|"
+          r"产能利用率|开工率|成本|周转率|毛利率|应收账款|经营现金流|存货)")
+_DEPENDENCY = re.compile(
+    r"[\u3400-\u9fff]{2,24}(?:可参考|仅供参考|仅作参考)?[，,；;]?(?:但)?"
+    r"(?:不能|无法|不足以)(?:单独|直接)?(?:指导|决定|代表|证明|推断|判断|支持|反映)"
+    r"[\u3400-\u9fff]{2,16}[，,；;。](?:应|需|须|还需|应当)(?:先)?(?:结合|核实|核对|参考)"
+    + _INPUT + r"(?:[和与及、]" + _INPUT + r"){0,3}[，,；;。]"
+    r"建议(?:先|重点|优先)?(?:关注|核查|核实|核对|检查|监测|跟踪|复核|验证)"
+    r"[\u3400-\u9fff、]{2,32}[。.]?"
+)
+
+
+def _has_condition(line):
+    # A limit + named prerequisites + a verification step is a decision rule.
+    # "Consider other factors", a bare opinion and an action alone are not.
+    return bool(_CONDITION.search(line) or (_DEPENDENCY.fullmatch(line) and not re.search(
+        r"已|大幅|增长|下降|放缓|加快|扩大|萎缩|翻倍|持续(?!性)|回落|上升|下滑|证实|几倍|[一二三四五六七八九十]倍", line)))
+
+
 def _bare_view(raw, row, docs):
     """Omitting the label is safe only in the single, preassigned response slot."""
     line = _second_line(raw)
     if (not line or not row or row["sid"] not in docs or _LINE.match(line)
             or re.search(r"[\d\[\]｜|]|同意|退回|保留|待核|https?://", line)
-            or not re.search(r"(?:若|如能|一旦|如果|除非|仅当|只有|取决于|待|当).{2,}", line)):
+            or not _has_condition(line)):
         return ""
     metric = _metric(row["quote"])
     if line.startswith(metric) or _RATIO.match(line):
@@ -626,6 +646,9 @@ def _industry_slot(raw, row, docs):
     if not topic or not row["quote"].startswith(topic):
         return None
     line = _LINE.sub("", _second_line(raw), count=1)
+    if (re.match(r"产量(?:增速|同比)?(?:可参考|仅供参考|仅作参考|不能|不足以|无法)", line)
+            and _DEPENDENCY.fullmatch(line)):
+        return line, topic + line
     if _PACE.match(line):
         return line, topic+line
     if (re.match(r"产量(?:同比)?(?:增长|下降|上升|下滑|持平|回落|减少)(?:不代表|不等于|并非|未必|不能)", line)
@@ -684,7 +707,7 @@ def _read(run, rec, raw, docs):
             # Keep the explicit uncertainty in the published sentence.
             pending = _PENDING_CASH.sub("", field, count=1)
         if (re.search(r"具体条件|具体行动|若条件|建议行动|指标影响|待核|^无法判断|^证据不足", pending)
-                or not re.search(r"(?:若|一旦|如能|如果|除非|仅当|只有|取决于|待|当).{2,}", field)
+                or not _has_condition(field)
                 or not re.search(r"(?:建议|宜|应|可|先|再|暂缓|推迟|需|维持|优先|谨慎).{2,}", field)
                 or re.search(r"[QS]\d", field)):
             return "缺少与引句相关的判断、影响或适用条件"
