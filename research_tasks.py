@@ -142,6 +142,14 @@ def _advance(project, visitor):
     advance_research(project, visitor)
 
 
+def _release_foreground(run, visitor):
+    # The persistent driver owns its own pause/resume policy. Volatile
+    # visits have no such driver to return unused capacity on a stop.
+    if not run.get('job_generation') and (run.get('joint') or {}).get('route') == 'cloud':
+        from joint_runtime import discard
+        discard(run, visitor)
+
+
 class ResearchTasks:
     def __init__(self, *, advance=None, clock=time.monotonic,
                  deadline_seconds=65, max_workers=2):
@@ -204,7 +212,10 @@ class ResearchTasks:
             with self._lock:
                 task.result = task.project
                 task.finished_at = self.clock()
+                abandoned = task.abandoned
                 task.done.set()
+            if abandoned:
+                _release_foreground(task.project['run'], task.key[0])
 
     def abandon(self, project, visitor, *, keep_completed=False):
         """Stop accepting this result without pretending to cancel the HTTP call."""
@@ -228,8 +239,13 @@ class ResearchTasks:
                 task.cancelled.set()
                 if not task.done.is_set():
                     project['run']['async_request_outcome_unknown'] = True
+                    # The worker may still be reserving capacity or awaiting
+                    # a receipt. It retires the turn after its final step.
+                    return
                 else:
                     self._tasks.pop(task.key, None)
+        if not keep_completed:
+            _release_foreground(project['run'], visitor)
 
     def wait_for_step(self, project, visitor, timeout):
         """Used by the background driver only. Never hold the slot lock while waiting."""

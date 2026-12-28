@@ -97,13 +97,21 @@ def _handshake():
 def _reset(message, *, revoke=''):
     state = st.session_state
     from research_tasks import TASKS
+    library = state.get('_library')
+    visitor = library.visitor if library else state.get('workspace_visitor')
     for p in state.get('workspace_projects', {}).values():
-        if (p.get('run') or {}).get('status') == 'running':
-            if p['run'].get('job_generation') and state.get('_library'):
+        run = p.get('run') or {}
+        if run.get('status') == 'running':
+            if run.get('job_generation') and library:
                 from background_jobs import JOBS
-                JOBS.detach(p, state._library)
+                JOBS.detach(p, library)
             else:
-                TASKS.abandon(p, state.workspace_visitor)
+                TASKS.abandon(p, visitor)
+        elif run.get('status') == 'paused' and run.get('joint') and visitor and run.get('id'):
+            # The worker keeps unused slots for a possible resume. This visit
+            # has ended, so release only its lease, never its billed tickets.
+            from joint_runtime import discard
+            discard(run, visitor)
     state.clear()
     state['_rotate_guest'] = True
     state['_revoke_guest'] = revoke

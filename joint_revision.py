@@ -87,7 +87,37 @@ def _new_ids(r):
     return list(dict.fromkeys(sid for row in r["log"] for sid in row["new_ids"]))
 
 
-def _repairable_view(run):
+_REPAIRABLE_PREFIXES = (
+    "缺少与引句", "引句编号与本轮", "判断另含", "判断存在口径", "计划或其他", "前置比较",
+)
+
+
+def _recorded_repair(run, first):
+    """Only for reading a completed edition, after _first_run checked both hashes."""
+    from joint_opinions import repairable_slot
+
+    j = run["joint"]
+    review = j["review"]
+    if review.get("stage") != "done" or review.get("revised") is not True or len(j["calls"]) != 32:
+        return False
+    # The first gaps are part of the immutable revision packet and seal.
+    # A reader upgrade can now accept a once-unreadable response. Never
+    # infer a past gap from current votes, sign the draft or trigger a poll.
+    affected = set()
+    for vote in first["votes"]:
+        prefix = vote["seat"] + " "
+        for gap in first["gaps"]:
+            if not gap.startswith(prefix):
+                continue
+            issue = gap[len(prefix):]
+            if issue.startswith(_REPAIRABLE_PREFIXES) or (
+                issue.startswith("缺少独立判断") and repairable_slot(vote["raw"])
+            ):
+                affected.add(vote["seat"])
+    return 0 < len(affected) < 6
+
+
+def _repairable_view(run, *, readback=False):
     """Re-open one *narrower* question only if the original fact can be re-sent.
 
     Lack of an opinion, a genuine request for missing evidence, a failed
@@ -113,13 +143,13 @@ def _repairable_view(run):
     ):
         return False
     review = assess_checked(first_run)
-    if review["gaps"] or not 0 < review["count"] < 6:
+    if review["gaps"] or not review["count"]:
         return False
+    if review["count"] == 6:
+        return readback and _recorded_repair(run, j)
     for row, vote in zip(review["rows"], j["votes"]):
         issue = row.get("issue", "")
-        if not issue or issue.startswith((
-            "缺少与引句", "引句编号与本轮", "判断另含", "判断存在口径", "计划或其他", "前置比较"
-        )):
+        if not issue or issue.startswith(_REPAIRABLE_PREFIXES):
             continue
         if (issue.startswith("缺少独立判断") and row["seat"] == vote["seat"]
                 and repairable_slot(vote["raw"])):
@@ -128,7 +158,7 @@ def _repairable_view(run):
     return True
 
 
-def _reassessment(run):
+def _reassessment(run, *, readback=False):
     """A new, consented follow-up can narrow a disputed conclusion without new filings."""
     j = run["joint"]
     r = j["review"]
@@ -136,7 +166,7 @@ def _reassessment(run):
             and j.get("route") == "cloud" and r.get("supplement_protocol") == 1
             and not j.get("continuation") and not _new_ids(r)
             and r.get("log") and len(r["log"]) == len(r["tasks"])):
-        return _repairable_view(run)
+        return _repairable_view(run, readback=readback)
     if (r.get("supplement_protocol") != 1 or not j.get("continuation")
             or not any(v["choice"] in ("退回", "保留") for v in r["first"]["votes"])):
         return False

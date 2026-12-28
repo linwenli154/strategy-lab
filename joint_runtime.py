@@ -92,7 +92,7 @@ def _create(route, config, visitor):
 
 
 _NOTICES = {
-    "turn_daily_limit": "今天剩余的调用次数不够完成这一轮。可先保存问题，北京时间次日零点后再试。",
+    "turn_daily_limit": "今天剩余的调用次数不够完成这一轮。可先保存问题。每天北京时间零点重置次数，启动研究还需服务授权有效、余额充足。",
     "turn_busy": "有其他研究正在使用本轮所需的额度。请稍后再试，已有报告仍可下载。",
     "turn_budget": "当前可用额度不足以完成这一轮。请联系网站维护者，已有报告仍可下载。",
     "turn_expired": "本轮中断时间过长，未使用的额度已释放。请查看已保留的研究进度。",
@@ -104,6 +104,8 @@ _NOTICES = {
 
 
 def explain(code):
+    if code in ("http_401", "key_invalid", "expired", "key_limit"):
+        return "六模型研究的服务授权暂不可用，请联系网站维护者。问题与已有资料已保留，无需重复提交。"
     return _NOTICES.get(code, "")
 
 

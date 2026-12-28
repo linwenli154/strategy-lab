@@ -377,7 +377,41 @@ def _selected(run, rec, docs, ref, sid, view, *, bound=False):
     return "".join(clauses)
 
 
-def _remaining_claims(view, quote, source):
+def _inline_cash(source, quote, target):
+    """Verify the exact inline-unit cash cell and any paired profit on that page."""
+    from joint_cross import _filing
+    from joint_factcheck import _source
+
+    if not source.get("published_at") or source.get("text") != source["excerpt"] or not _source(source, target):
+        return None
+    rows = {r["metric"]: r for r in _filing(source, date.fromisoformat(source["published_at"]))
+            if r["consistent"]}
+    cash = rows.get("经营活动产生的现金流量净额")
+    if not cash:
+        return None
+    cells = {}
+    for m in _EXTENDED.finditer(source["excerpt"]):
+        name = _compact(m["name"])
+        row = rows.get(name)
+        if not row or row["unit"] != cash["unit"]:
+            continue
+        if (name in cells or _compact(m[0]) != _compact(
+                f"{name}({row['unit']}){row['amount']}{row['prior']}{row['growth']}%")):
+            return None
+        cells[name] = m[0]
+    if _compact(cells.get(cash["metric"], "")) != quote:
+        return None
+    return cash, cells
+
+
+def _cash_profit(source, inline):
+    if inline:
+        profit = inline[1].get("归属于上市公司股东的净利润")
+        return [profit] if profit else []
+    return [m[0] for m in _SERIES.finditer(source) if m["name"].startswith("归属于上市公司股东")]
+
+
+def _remaining_claims(view, quote, source, *, inline=None):
     """Only remove the already recomputed cash rate from the general cash check.
 
     In a summary and an annual report with identical cash cells, the general
@@ -394,9 +428,9 @@ def _remaining_claims(view, quote, source):
         return None
     if tail.startswith("与"):
         pair = re.match(r"与(?:归母)?(?:净)?利润(下滑|下降|增长|上升)方向(不一致|相反|一致)(?=[，,；;。])", tail)
-        profits = [m[0] for m in _SERIES.finditer(source) if m["name"].startswith("归属于上市公司股东")]
+        profits = _cash_profit(source, inline)
         if (not pair or len(profits) != 1 or
-                not _series_claim(profits[0], source, "净利润" + pair[1])):
+                not _series_claim(profits[0], source, "净利润" + pair[1], bound=bool(inline))):
             return None
         from decimal import Decimal
         rate = Decimal(match[1].replace("−", "-").replace(",", ""))
@@ -408,7 +442,20 @@ def _remaining_claims(view, quote, source):
     return tail
 
 
-def _cross_checks(view, quote, source, sid, docs, allowed):
+def _matching_sales(doc, sid, cash):
+    """Do not combine a differently dated or scaled cash statement with a bound table."""
+    from joint_factcheck import _cash_rows, _source
+    from joint_checks import _UNIT
+
+    checked = _source(doc, cash["issuer"])
+    if not checked or checked[1] != cash["year"]:
+        return False
+    unit = _UNIT.search(checked[2])
+    rows = list(_cash_rows(sid, cash["year"], checked[2]))
+    return bool(unit and unit[1] == cash["unit"] and rows and all(r["verified"] for r in rows))
+
+
+def _cross_checks(view, quote, source, sid, docs, allowed, *, inline=None):
     """Attach secondary table cells actually available to this reviewer.
 
     An unverified causal inference is never represented as a financial fact.
@@ -429,12 +476,17 @@ def _cross_checks(view, quote, source, sid, docs, allowed):
                 notes.append(note)
         cash = re.match(r"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?同比(改善|增长|下滑|下降)", view)
         if cash:
-            anchor = next((m[0] for m in _SERIES.finditer(source) if _compact(m[0]) == quote), None)
+            anchor = (inline[1]["经营活动产生的现金流量净额"] if inline else
+                      next((m[0] for m in _SERIES.finditer(source) if _compact(m[0]) == quote), None))
             if not anchor or change(anchor) != (1 if cash[1] in ("改善", "增长") else -1):
                 return None, []
             remaining = view[cash.end():]
         other = re.match(r"(?:但|而|且)销售收现(下降|下滑|增长|上升)(?=[，,。；;])", remaining)
         if cash and other:
+            if inline and any(not _matching_sales(doc, k, inline[0]) for k, (doc, _) in docs.items()
+                              if k in allowed and "合并现金流量表" in doc["excerpt"]
+                              and "销售商品、提供劳务收到的现金" in doc["excerpt"]):
+                return None, []
             lines = [(k, m[0]) for k, (doc, _) in docs.items()
                      if k in allowed and "合并现金流量表" in doc["excerpt"]
                      for m in _SERIES.finditer(doc["excerpt"]) if m["name"] == "销售商品、提供劳务收到的现金"]
@@ -445,7 +497,7 @@ def _cross_checks(view, quote, source, sid, docs, allowed):
                          "具体成因仍需查证，不能仅凭现金流推定付款节奏或需求。")
             remaining = remaining[other.end():]
         if re.search(r"^(?:未改变|[，,]但)(?:归母)?(?:净)?利润下滑", remaining):
-            profits = [m[0] for m in _SERIES.finditer(source) if m["name"].startswith("归属于上市公司股东")]
+            profits = _cash_profit(source, inline)
             if len(profits) != 1 or change(profits[0]) >= 0:
                 return None, []
             notes.append(f"对照 [{sid}] 「{profits[0]}」。")
@@ -770,7 +822,13 @@ def _read(run, rec, raw, docs):
     body = f"[{sid}] {view}"
     # Do not let a later hypothetical condition hide a false opening assertion.
     premise = re.split(r"[，,；;。]", body, maxsplit=1)[0]
-    remainder = _remaining_claims(view, quote, source["excerpt"]) if ref else view
+    inline = None
+    if (assigned and re.match(r"经营活动产生的现金流量净额\((?:千|万|百万|亿)元\)", quote)
+            and re.match(r"经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?[，,]?同比", view)):
+        inline = _inline_cash(source, quote, normalize("NFKC", run["joint"]["target"]))
+        if not inline:
+            return "判断存在口径或事实疑点，需回看原文"
+    remainder = _remaining_claims(view, quote, source["excerpt"], inline=inline) if ref else view
     notes = []
     if assigned and topics and len(set(topics)) == 1 and (pace := _PACE.match(view.removeprefix(topics[0]))):
         note = _pace_note(run, rec, sid, topics[0], pace[1])
@@ -787,7 +845,7 @@ def _read(run, rec, raw, docs):
         notes.append(note)
     elif remainder is not None and ref:
         allowed = set(rec["available"]).intersection(run["joint"]["publication"]["opinion_sources"])
-        remainder, notes = _cross_checks(remainder, quote, source["excerpt"], sid, docs, allowed)
+        remainder, notes = _cross_checks(remainder, quote, source["excerpt"], sid, docs, allowed, inline=inline)
     if (remainder is None or unsupported(run, f"[{sid}] {remainder}", [sid])
             or paired_issues(run["joint"]["checks"], body)
             or audit(run, body, [sid]) or (premise != body and audit(run, premise, [sid]))):

@@ -313,7 +313,7 @@ def _check(run, *, interrupted=False):
                     or _new_ids(review) != [s["id"] for s in added]
                     or any(not s.get("original_read") or s.get("joint_upload") or s.get("joint_archive")
                            for s in added)
-                    or not added and not _reassessment(run)
+                    or not added and not _reassessment(run, readback=True)
                     or review["visible"] != _packet(run)[1]
                     or review["rulings"] != decide(run, review["visible"])
                     or review["author_prompt"] != digest(prompt(run, "修订")[0])
