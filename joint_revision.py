@@ -117,11 +117,30 @@ def _recorded_repair(run, first):
     return 0 < len(affected) < 6
 
 
+def _header_only(vote, votes, report, quote):
+    """A valid cover response with a missing tail may prompt a *new* edition.
+
+    Never count its reason as a view. Only one omission on a common, checked
+    source is eligible. A request for evidence must await new material.
+    """
+    from joint_opinions import _related
+
+    raw = vote["raw"].strip()
+    return bool(
+        report["count"] == 5
+        and all(v["choice"] in ("同意", "保留", "退回") for v in votes)
+        and vote["choice"] == "同意"
+        and re.fullmatch(r"同意｜[\u3400-\u9fff，、。]{6,40}", raw)
+        and not re.search(r"缺|待|需|不足|不全|不够|不明|无法|未|存疑|不确定|补查|补充|补证|异议", raw)
+        and _related(quote, vote["reason"])
+    )
+
+
 def _repairable_view(run, *, readback=False):
     """Re-open one *narrower* question only if the original fact can be re-sent.
 
-    Lack of an opinion, a genuine request for missing evidence, a failed
-    transport or a disputed source is not a reason to charge for another poll.
+    Missing responses, requests for evidence, failed transport and disputed
+    sources cannot authorize another poll.
     """
     from joint_publication import _first_run
     from joint_opinions import assess_checked, binding, choices, eligible_sources, repairable_slot
@@ -152,7 +171,8 @@ def _repairable_view(run, *, readback=False):
         if not issue or issue.startswith(_REPAIRABLE_PREFIXES):
             continue
         if (issue.startswith("缺少独立判断") and row["seat"] == vote["seat"]
-                and repairable_slot(vote["raw"])):
+                and (repairable_slot(vote["raw"])
+                     or _header_only(vote, j["votes"], review, rows[ref]["quote"]))):
             continue
         return False
     return True
