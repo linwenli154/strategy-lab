@@ -682,6 +682,32 @@ def _pace_note(run, rec, sid, topic, change):
     return f"对照 [{old.sid}] {old.text}，[{sid}] {now.text}。比较的是两期公报各自公布的同比增速。"
 
 
+def _metric_slot(raw, row, docs):
+    """Recognize a metric in place of the label only in the bound second line.
+
+    Check the two visible values and any reported direction before treating
+    this single separator as punctuation. Preserve the literal line for display.
+    """
+    if not row or row["sid"] not in docs or docs[row["sid"]][1]:
+        return None
+    quote = row["quote"]
+    if not _EXTENDED.fullmatch(quote):
+        return None
+    line = _second_line(raw)
+    match = re.fullmatch(
+        re.escape(_metric(quote)) + r"(?:同比)?(下降|下滑|减少|增长|上升|增加|持平)"
+        r"[｜|](若[\u3400-\u9fff、]{2,40}[，,]建议[\u3400-\u9fff、，,]{2,75}[。]?)", line)
+    if not match:
+        return None
+    current, previous, *rates = _amounts(quote)
+    sign = (current > previous) - (current < previous)
+    expected = 0 if match[1] == "持平" else -1 if match[1] in ("下降", "下滑", "减少") else 1
+    if (previous <= 0 or sign != expected or
+            any((rate > 0) - (rate < 0) != sign for rate in rates)):
+        return None
+    return line, line[:match.start(2) - 1] + "，" + match[2]
+
+
 def _industry_slot(raw, row, docs):
     """A single-product table can disambiguate a bare, structured second line.
 
@@ -735,7 +761,7 @@ def _read(run, rec, raw, docs):
         # Do not mine reasons or sub-votes when the dedicated slot is missing.
         _, field = split(raw)
         selected = pub["quote_choices"].get(assigned)
-        slot = _industry_slot(raw, selected, docs)
+        slot = _industry_slot(raw, selected, docs) or _metric_slot(raw, selected, docs)
         if slot:
             literal, field = slot
             text = field
