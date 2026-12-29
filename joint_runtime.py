@@ -49,6 +49,12 @@ def _resolve():
     return "", None
 
 
+def _turn_limit(cfg):
+    # The service has one cumulative budget, while each individual study
+    # retains the original, stricter admission and per-request checks.
+    return min(0.30, cfg.budget_usd) if cfg else 0
+
+
 def settings():
     route, cfg = _resolve()
     if not route:
@@ -68,7 +74,7 @@ def settings():
         search_authorized=False,
         purpose="public",
         estimated_request_usd=0,
-        max_cost_usd=cfg.budget_usd if cfg else 0,
+        max_cost_usd=_turn_limit(cfg),
         auto_review=review,
         **({"opinion_protocol": 1, "opinion_format": 2} if review else {}),
         max_model_calls=32 if review or (route == "local" and getenv("STRATEGY_LOCAL_MLX") == "1") else 25,
@@ -92,6 +98,9 @@ def _create(route, config, visitor):
 
 
 _NOTICES = {
+    "visitor_limit": "每位访客每天可发起 2 次完整研究，当前名额已用完或已预留。北京时间零点重置，仍可保存问题和阅读已有报告。",
+    "http_402": "平台研究余额不足，已暂停新的模型请求。可先保存问题，已有报告仍可下载。",
+    "http_403": "云端服务暂未授权本次请求，请联系网站维护者。",
     "turn_daily_limit": "今天剩余的调用次数不够完成这一轮。可先保存问题。每天北京时间零点重置次数，启动研究还需服务授权有效、余额充足。",
     "turn_busy": "有其他研究正在使用本轮所需的额度。请稍后再试，已有报告仍可下载。",
     "turn_budget": "当前可用额度不足以完成这一轮。请联系网站维护者，已有报告仍可下载。",
@@ -117,7 +126,22 @@ def capacity_message(*, refresh=False):
     from joint_provider import availability
 
     slots = 7 if refresh else (32 if getattr(cfg, "auto_review", False) else 25)
-    return explain(availability(cfg, slots))
+    code = availability(cfg, slots)
+    if code in ('expired', 'key_invalid'):
+        return '六模型服务授权暂不可用。可先选择「仅创建项目」保存问题，已有报告仍可下载。'
+    if not code and not refresh and getattr(cfg, 'public_lifetime', False):
+        import streamlit as st
+        import joint_visitor_quota as quota
+        from cloud_transport import CloudError
+        if st.session_state.get('_quota_unavailable'):
+            return explain("ledger_unavailable")
+        visitor = st.session_state.get('workspace_visitor')
+        try:
+            if visitor and not quota.available(visitor):
+                return explain("visitor_limit")
+        except CloudError as exc:
+            return explain(exc.code)
+    return explain(code)
 
 
 def _release(services):
@@ -157,7 +181,7 @@ def advance(p, visitor):
     ):
         raise ServiceError("联合研究配置已更改，请重新开始。", code="service_changed")
     epoch = sha256(config._key.encode()).digest() if config else None
-    if config and config.budget_usd != run["config"]["max_cost_usd"]:
+    if config and _turn_limit(config) != run["config"]["max_cost_usd"]:
         raise ServiceError("预算已更改。", code="service_changed")
     key = (visitor, run["id"], route)
     now = monotonic()
@@ -189,7 +213,8 @@ def advance(p, visitor):
             current_route == route
             and current is not None
             and sha256(current._key.encode()).digest() == epoch
-            and current.budget_usd == run["config"]["max_cost_usd"]
+            and _turn_limit(current) == run["config"]["max_cost_usd"]
+            and current.budget_usd == config.budget_usd
             and bool(run["joint"].get("auto_review")) == (getattr(current, "auto_review", False) is True)
             and p.get("run") is run and binding and p.get("service_binding") == binding
             and run.get("input_version") == p.get("data_version")
@@ -202,7 +227,7 @@ def advance(p, visitor):
         def create_turn():
             from joint_provider import admit_turn
             pair = _create(route, config, visitor)
-            admit_turn(pair[0], run)
+            admit_turn(pair[0], run, visitor=visitor)
             return pair
         services = preflight(run, create_turn, validate=validate)
     else:

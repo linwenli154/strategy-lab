@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING
 import hashlib
+from itertools import count
 import json
 import re
 import threading
@@ -16,6 +17,8 @@ from time import monotonic
 import cloud_catalog as catalog
 import cloud_transport as wire
 import service_usage
+import joint_public_budget
+import joint_visitor_quota as visitor_quota
 from cloud_budget import MAX_INPUT, MAX_OUTPUT, TOTAL, check_account, token_cost
 from cloud_transport import CloudError
 from providers import ServiceError
@@ -40,21 +43,25 @@ _PLAN_INPUTS = {
     '修订': (5120, 5120), '复审': (5120, 6400),
 }
 _RECENT_PLAN = None
+_AUTH_LOCK = threading.Lock()
+_AUTH_ORDER = count(1)
+_AUTH_HINTS = {}  # process-only, keyed by the same digest as usage
 _SENSITIVE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]')
 
 
 class _Config:
     """Do not put the backend config into a project, widget or serialized job."""
-    __slots__ = ('_key', 'budget_usd', 'allow_public', 'auto_review')
+    __slots__ = ('_key', 'budget_usd', 'allow_public', 'auto_review', 'public_lifetime')
     enabled = True
 
-    def __init__(self, key, limit, public, *, auto_review=False):
+    def __init__(self, key, limit, public, *, auto_review=False, public_lifetime=False):
         if type(auto_review) is not bool:
             raise ValueError('Invalid review setting')
         object.__setattr__(self, '_key', key)
         object.__setattr__(self, 'budget_usd', limit)
         object.__setattr__(self, 'allow_public', public)
         object.__setattr__(self, 'auto_review', auto_review)
+        object.__setattr__(self, 'public_lifetime', public_lifetime)
 
     def __setattr__(self, name, value):
         raise AttributeError('Read-only server configuration')
@@ -67,7 +74,10 @@ def load_config():
     """Read on the app thread. No env, legacy configuration or borrowed keys."""
     try:
         import streamlit as st
-        settings = st.secrets['STRATEGY_JOINT_AI']
+        # Presence of the production section disables legacy credentials,
+        # even when the new section is malformed or explicitly switched off.
+        standalone = 'STRATEGY_LAB_PUBLIC' in st.secrets
+        settings = st.secrets['STRATEGY_LAB_PUBLIC' if standalone else 'STRATEGY_JOINT_AI']
         if (not isinstance(settings, Mapping) or settings.get('enabled') is not True
                 or settings.get('dedicated_key') is not True):
             return None
@@ -79,11 +89,21 @@ def load_config():
         key = active['api_key']
         limit = settings['budget_usd']
         public = settings.get('allow_public', False)
+        public_lifetime = settings.get('public_lifetime', False)
+        if standalone and public_lifetime is not True:
+            return None
+        if type(public_lifetime) is not bool or settings.get('budget_reset','lifetime') != 'lifetime':
+            return None
         if (type(public) is not bool or type(limit) not in (int, float)
-                or not 0 < limit <= float(TOTAL) or not isinstance(key, str)
+                or not isinstance(key, str)
                 or not re.fullmatch(r'sk-or-v1-[A-Za-z0-9_-]{32,192}', key)):
             return None
-        return _Config(key, limit, public, auto_review=settings.get('auto_review', False))
+        if public_lifetime:
+            if limit != float(joint_public_budget.LIMIT) or not public or settings.get('auto_review') is not True:
+                return None
+        elif not 0 < limit <= float(TOTAL):
+            return None
+        return _Config(key, limit, public, auto_review=settings.get('auto_review', False), public_lifetime=public_lifetime)
     except Exception:
         return None
 
@@ -181,9 +201,36 @@ def _eligible(rows, key):
     return _read_metadata(lambda: wire.eligible_families(rows, key))
 
 
+def _observe_auth(scope, order, *, expires=None, denied=False):
+    # A slower, older account read must not overwrite the newer result.
+    with _AUTH_LOCK:
+        last, known, _ = _AUTH_HINTS.get(scope, (0, None, 0))
+        if order <= last:
+            return
+        if len(_AUTH_HINTS) >= 8 and scope not in _AUTH_HINTS:
+            del _AUTH_HINTS[next(iter(_AUTH_HINTS))]
+        _AUTH_HINTS[scope] = (order, known if denied else expires,
+                              monotonic() + 60 if denied else 0)
+
+
 def _account(config):
-    response = _catalog_read(_KEY_URL, key=config._key)
-    status = check_account(response, required_usd='0.000001')
+    scope = _scope(config)
+    with _AUTH_LOCK:
+        order = next(_AUTH_ORDER)
+    try:
+        response = _catalog_read(_KEY_URL, key=config._key)
+    except CloudError as exc:
+        if exc.code in ('http_401', 'key_invalid'):
+            _observe_auth(scope, order, denied=True)
+        raise
+    if config.public_lifetime:
+        status = joint_public_budget.check_account(response)
+    else:
+        status = check_account(response, required_usd='0.000001')
+    if status['ok'] or status['status'] == 'expired':
+        # check_account has already validated the timezone and format.
+        stamp = response['data']['expires_at']
+        _observe_auth(scope, order, expires=datetime.fromisoformat(stamp) if stamp else None)
     if not status['ok']:
         raise CloudError(status['status'])
     data = response['data']
@@ -193,11 +240,14 @@ def _account(config):
 
 
 def _scope(config):
-    return 'joint-v1-' + hashlib.sha256(config._key.encode()).hexdigest()
+    base = 'joint-v1-' + hashlib.sha256(config._key.encode()).hexdigest()
+    return base
 
 
 def _limits(config):
-    return dict(global_daily_limit=100, visitor_daily_limit=100, max_model_calls=1_000_000,
+    # Production uses the per-guest full-study gate and shared lifetime USD limit.
+    requests = 1_000_000 if config.public_lifetime else 100
+    return dict(global_daily_limit=requests, visitor_daily_limit=requests, max_model_calls=1_000_000,
                 max_cost_usd=config.budget_usd, daily_cost_usd=config.budget_usd)
 
 
@@ -210,12 +260,18 @@ def availability(config, slots):
     """Local hint only. Do not create a ledger or contact a supplier on page view."""
     if type(config) is not _Config or not config.allow_public:
         return ''
+    scope = _scope(config)
+    with _AUTH_LOCK:
+        _, expires, retry_at = _AUTH_HINTS.get(scope, (0, None, 0))
+    if expires is not None and expires <= datetime.now(timezone.utc):
+        return 'expired'
+    if retry_at and monotonic() < retry_at:
+        return 'key_invalid'
     path = service_usage.workspace_directory() / 'joint-usage.sqlite3'
     marker = path.with_name('.' + path.name + '.initialized')
     if not path.exists() and not marker.exists():
         return ''
     try:
-        scope = _scope(config)
         recent = _RECENT_PLAN
         planned = None
         if recent and recent[0] == scope and monotonic() < recent[1]:
@@ -288,6 +344,8 @@ def _ledger(config, account):
     scope = _scope(config)
     path = service_usage.workspace_directory() / 'joint-usage.sqlite3'
     with _INIT_LOCK:
+        if config.public_lifetime:
+            return joint_public_budget.ledger(path, scope, account), scope
         try:
             if account['usage'] > 0:
                 _carry_verified_balance(config, account, path, scope)
@@ -340,7 +398,7 @@ def _cache_plans(scope, rows, auto_review):
     _RECENT_PLAN = (scope, monotonic() + 300, amounts)
 
 
-def admit_turn(client, run):
+def admit_turn(client, run, *, visitor=None):
     """A lease belongs to a live in-memory client only, never to an imported project."""
     if not isinstance(client, _Client):
         return
@@ -350,12 +408,30 @@ def admit_turn(client, run):
         count, planned = _plan(client._rows.values(), client._config.auto_review, 'refresh' in run['joint'])
         if run['config'].get('max_model_calls') != count:
             raise CloudError('service_changed')
+        if client._config.public_lifetime:
+            if not visitor:
+                raise CloudError('visitor_limit')
+            if 'refresh' not in run['joint']:
+                client._visitor_hold = visitor_quota.reserve(visitor)
         try:
             client._hold = client._ledger.hold_model_turn(
                 client._scope, 'server', 'lifetime', _limits(client._config),
                 calls=count, planned_usd=float(planned))
         except ServiceError as exc:
             raise CloudError(_capacity_code(exc)) from None
+        finally:
+            if not client._hold:
+                _release_visitor(client)
+
+
+def _release_visitor(client):
+    if client._visitor_hold:
+        try:
+            visitor_quota.release(client._visitor_hold)
+            client._visitor_hold = None
+        except CloudError:
+            # A failed release keeps its reservation until expiration.
+            pass
 
 
 def release_turn(client):
@@ -363,6 +439,7 @@ def release_turn(client):
     if not isinstance(client, _Client):
         return
     with client._lock:
+        _release_visitor(client)
         if client._hold:
             client._stopped = True
             try:
@@ -384,7 +461,8 @@ def make_client(config, *, operator=False):
             raise CloudError('catalog_unverified')
         if config.auto_review and _review_reservation(rows) > TOTAL:
             raise CloudError('joint_limit')
-        ledger, scope = _ledger(config, _account(config))
+        account = _account(config)
+        ledger, scope = _ledger(config, account)
         if _eligible(rows, config._key) != frozenset(_COUNTS):
             raise CloudError('model_access')
         _cache_plans(scope, rows, config.auto_review)
@@ -427,6 +505,7 @@ class _Client:
         self._ledger = ledger
         self._scope = scope
         self._hold = None
+        self._visitor_hold = None
         self._lock = threading.Lock()
         self._responses = set()
         self._dispatched_phases = set()
@@ -445,6 +524,9 @@ class _Client:
 
     def _chat(self, family, messages, on_send):
         from research_tasks import publish_request_progress
+        if self._config.public_lifetime:
+            if not self._hold:
+                raise CloudError('joint_disabled')
         if self._stopped or not self._remaining.get(family):
             raise CloudError('joint_limit')
         if on_send is not None and not callable(on_send):
@@ -462,6 +544,8 @@ class _Client:
             raise CloudError('joint_limit')
         wire._step_seconds()
         account = _account(self._config)
+        if self._config.public_lifetime:
+            joint_public_budget.reconcile(self._ledger, self._scope, account)
         wire._step_seconds()
         if Decimal(str(account['limit_remaining'])) < reserve:
             raise CloudError('insufficient')
@@ -497,6 +581,9 @@ class _Client:
                 except ServiceError as exc:
                     allowed = ('joint_budget', 'research_cancelled', 'background_timeout')
                     raise CloudError(exc.code if exc.code in allowed else 'joint_unavailable') from None
+            if self._visitor_hold:
+                visitor_quota.commit(self._visitor_hold)
+                self._visitor_hold = None
             progress = publish_request_progress('model', 'started', requested_model=spec['model'])
             self._remaining[family] -= 1
             if phase:

@@ -37,13 +37,28 @@ def _open_visit(token, *, fresh, current_store=False):
     return library, restored
 
 
+def _bind_quota(state, reply):
+    from cloud_transport import CloudError
+    from joint_visitor_quota import bind
+    if not reply.get('browserQuota'):
+        return
+    try:
+        bind(state.setdefault('workspace_visitor', secrets.token_hex(16)), reply['browserQuota'])
+    except CloudError as exc:
+        if exc.code != 'visitor_limit':
+            state['_quota_unavailable'] = True
+
+
 def _handshake():
     """Only ask for the credential while opening a new server session."""
     state = st.session_state
     seed = state.setdefault('_visitor_seed', secrets.token_hex(32))
     challenge = state.setdefault('_visitor_nonce', secrets.token_hex(16))
+    from joint_provider import load_config
+    public_plan = getattr(load_config(), 'public_lifetime', False)
+    quota = state.setdefault('_quota_seed', secrets.token_hex(16)) if public_plan else ''
     result = _bridge(key='visitor_' + challenge,
-                     data=dict(challenge=challenge, seed=seed, rotate=state.get('_rotate_guest', False),
+                     data=dict(challenge=challenge, seed=seed, quotaSeed=quota, rotate=state.get('_rotate_guest', False),
                                revoke=state.get('_revoke_guest', '')),
                      on_reply_change=lambda: None)
     reply = result.reply
@@ -55,13 +70,14 @@ def _handshake():
         st.stop()
     if reply.get('blocked'):
         state['_guest_volatile'] = True
+        if public_plan:
+            _bind_quota(state, reply)
         return
     try:
         token = reply.get('token')
         library, restored = _open_visit(token, fresh=token == seed,
                                         current_store=reply.get('currentStore') is True)
         if token != seed:
-            from joint_provider import load_config
             config = load_config()
             archive = False
             if config is not None and config.allow_public and not state.get('_rotate_guest'):
@@ -78,7 +94,9 @@ def _handshake():
                 state['_visitor_notice'] = '已找回本标签页已交付的研究报告。原上传文件和授权未恢复，未重新发起研究。'
         state['_library'] = library
         state.workspace_visitor = library.visitor
-        for key in ('_visitor_seed', '_visitor_nonce', '_rotate_guest', '_revoke_guest'):
+        if public_plan:
+            _bind_quota(state, reply)
+        for key in ('_visitor_seed', '_visitor_nonce', '_rotate_guest', '_revoke_guest', '_quota_seed'):
             state.pop(key, None)
     except (ValueError, StoreError):
         if token == seed:

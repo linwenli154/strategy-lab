@@ -232,6 +232,17 @@ export default function ({data, setStateValue}) {
     return;
   }
   openVisitor({data, setStateValue(field, reply) {
+    // A separate random quota identifier conveys no rights to a workspace.
+    // Never copy the tab token, report, or billing capsule into localStorage.
+    if (/^[a-f0-9]{32}$/.test(data.quotaSeed || "")) {
+      try {
+        const quota = name + ".public.daily";
+        if (!/^[a-f0-9]{32}$/.test(localStorage.getItem(quota) || "")) {
+          localStorage.setItem(quota, data.quotaSeed);
+        }
+        reply.browserQuota = localStorage.getItem(quota);
+      } catch { /* Private storage can still use a per-workspace quota. */ }
+    }
     if (reply.token && !reply.blocked) {
       try {
         if (data.rotate || reply.token === data.seed) clear();

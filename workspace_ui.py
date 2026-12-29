@@ -245,6 +245,10 @@ def public_input():
     from joint_runtime import settings, capacity_message
     joint = settings()
     blocked = capacity_message() if joint else ''
+    if joint and joint.get('joint_route') == 'cloud':
+        from joint_provider import load_config
+        if getattr(load_config(), 'public_lifetime', False):
+            st.caption('每位访客每天可发起 2 次完整研究，含重新研究和完整追问。北京时间零点重置，平台总额度用完即停。')
     if blocked:
         st.info(blocked)
     with st.container(horizontal=True, vertical_alignment='center', key='ai_actions'):
@@ -1238,7 +1242,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261228.45.7">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261229.46.0">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):
