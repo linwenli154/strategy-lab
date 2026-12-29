@@ -708,6 +708,93 @@ def _metric_slot(raw, row, docs):
     return line, line[:match.start(2) - 1] + "，" + match[2]
 
 
+_FOLLOW_DATA = re.compile(
+    r"(?<=。)待核(?:(?:渠道)?库存(?:绝对额|库龄)?|产能利用率|订单|周转率|回款周期)"
+    r"(?:[及和与、](?:(?:渠道)?库存(?:绝对额|库龄)?|产能利用率|订单|周转率|回款周期)){0,3}数据[。.]?$"
+)
+_PREREQUISITE = re.compile(
+    r"(?:但|仍)?需(?:订单|库存|产能利用率|回款)(?![^，,。；]*已)[\u3400-\u9fff、]{2,40}的前提[，,]建议先核实"
+)
+_HYPOTHESIS = re.compile(
+    r"经营现金流同比(?:大增|增长|上升)可能(?:源于|来自)"
+    r"(?:回款加速|回款加快|销售收现增加|采购支出减少|压降采购)"
+    r"或(?:压降采购|采购支出减少|付款放缓|回款加速|回款加快)(?=[，,]未必)"
+)
+
+
+def _verified_movement(row):
+    """Annual current, prior and disclosed change, including 100% total rows."""
+    from decimal import Decimal
+    values = _amounts(row)
+    if len(values) == 5 and _REVENUE_TOTAL.fullmatch(row):
+        values = values[::2]
+    if len(values) != 3 or values[1] <= 0:
+        return None
+    now, old, stated = values
+    if abs((now - old) * 100 / old - stated) > Decimal("0.5").scaleb(stated.as_tuple().exponent):
+        return None
+    direction = (now > old) - (now < old)
+    return direction if direction == (stated > 0) - (stated < 0) else None
+
+
+def _fragment_checks(run, docs, allowed, sid, row, view, remaining):
+    """Check a split annual cash row without relying on the user's excerpt.
+
+    Only consume movement claims verified against a row from the same filing.
+    Leave other claims for the usual inference, cash and timing checks.
+    """
+    from joint_factcheck import _source
+    src = docs[sid][0]
+    target = normalize("NFKC", run["joint"]["target"])
+    filing = _source(src, target)
+    invalid = (None, [])
+    if (not filing or filing[0] != "filing" or sid not in allowed
+            or not _EXTENDED.fullmatch(row) or not src["excerpt"].startswith(row)
+            or not re.match(rf"\s+{_NUM}\s+基本每股收益", src["excerpt"][len(row):])
+            or src["excerpt"].count("经营活动产生的现金流量净额") != 1
+            or re.search("调整前|调整后|重述|追溯|季度|半年", src["excerpt"])):
+        return invalid
+    direction = _verified_movement(row)
+    if direction is None:
+        return invalid
+    notes = [f"对照 [{sid}] {src['location']}，经营现金净额两期原值与披露同比相符。"
+             "净额变化不能单独证明回款速度或经营质量变化。"]
+    change = re.match(r"经营现金流(?:同比)?(改善|增长|下降|下滑)(?!率)", remaining)
+    if change:
+        if direction != (1 if change[1] in ("改善", "增长") else -1):
+            return invalid
+        remaining = remaining[change.end():]
+    if _HYPOTHESIS.search(remaining):
+        if direction != 1 or len(_HYPOTHESIS.findall(remaining)) != 1:
+            return invalid
+        notes.append("所列现金流变动原因是待验证的假设，仍需查对现金流入和流出明细。")
+        remaining = _HYPOTHESIS.sub("", remaining, count=1)
+    if _PREREQUISITE.search(view):
+        notes.append("订单和库存为决策前提，尚需查证。")
+    for claim in re.finditer(r"(营收|营业收入|归母净利润)(?:同比)?(下滑|下降|增长|上升)", view):
+        name = "归属于上市公司股东的净利润" if claim[1] == "归母净利润" else "营业收入"
+        expected = 1 if claim[2] in ("增长", "上升") else -1
+        hits = []
+        for k, (other, topics) in docs.items():
+            if k not in allowed or topics or other.get("url") != src["url"]:
+                continue
+            record = _source(other, target)
+            if not record or record[1] != filing[1]:
+                continue
+            body = other["excerpt"]
+            series = [x[0] for x in _EXTENDED.finditer(body) if _compact(x["name"]) == name]
+            if name == "营业收入":
+                series.extend(_REVENUE_TOTAL.findall(body))
+            for cell in series:
+                if _verified_movement(cell) != expected or not _anchor(_compact(cell), body):
+                    return invalid
+                hits.append((k, cell))
+        if not hits:
+            return invalid
+        notes.append(f"对照 [{hits[0][0]}] 「{hits[0][1]}」，已复核{claim[1]}变动方向。")
+    return remaining, notes
+
+
 def _industry_slot(raw, row, docs):
     """A single-product table can disambiguate a bare, structured second line.
 
@@ -755,18 +842,28 @@ def _read(run, rec, raw, docs):
         return "该席认为资料不足，见原始回复"
     pub = run["joint"]["publication"]
     assigned = pub.get("opinion_binding") if run["joint"].get("opinion_format") == 2 else None
+    cash_fragment = False
     literal = ""
     secondary = None
     if assigned:
         # Do not mine reasons or sub-votes when the dedicated slot is missing.
         _, field = split(raw)
         selected = pub["quote_choices"].get(assigned)
+        cash_fragment = bool(selected and selected["sid"] in docs
+                             and _compact(selected["quote"]).startswith("经营活动产生的现金流量净额(元)")
+                             and docs[selected["sid"]][0]["excerpt"].startswith(selected["quote"]))
         slot = _industry_slot(raw, selected, docs) or _metric_slot(raw, selected, docs)
         if slot:
             literal, field = slot
             text = field
         elif not field and not text:
             field = text = _bare_view(raw, selected, docs)
+        if (field == text and 10 <= len(field) <= 210 and cash_fragment
+                and _FOLLOW_DATA.search(field)):
+            # An explicit checklist is not a second recommendation. Preserve
+            # it verbatim, but never discard a factual claim after the advice.
+            literal = field
+            field = text = _FOLLOW_DATA.sub("", field)
         if not field or field != text or not 10 <= len(field) <= 160:
             return "缺少独立判断或可定位的原文短引"
         if pick := _PICK.fullmatch(field):
@@ -785,7 +882,7 @@ def _read(run, rec, raw, docs):
             # Keep the explicit uncertainty in the published sentence.
             pending = _PENDING_CASH.sub("", field, count=1)
         if (re.search(r"具体条件|具体行动|若条件|建议行动|指标影响|待核|^无法判断|^证据不足", pending)
-                or not _has_condition(field)
+                or not (_has_condition(field) or (cash_fragment and _PREREQUISITE.search(field)))
                 or not re.search(r"(?:建议|宜|应|可|先|再|暂缓|推迟|需|维持|优先|谨慎).{2,}", field)
                 or re.search(r"[QS]\d", field)):
             return "缺少与引句相关的判断、影响或适用条件"
@@ -842,7 +939,9 @@ def _read(run, rec, raw, docs):
     ):
         for clause in re.split(r"[，。；]", view):
             trigger = re.fullmatch(r"(?:在手|外销|新增)?(?:订单|产能利用率)(?:改善|恢复|回升|提升|增长)方可.{1,24}", clause)
-            if not trigger and re.search(pattern, clause) and not re.search("若|假如|待|须|需要|仅当|未必|不能|不代表|无法|尚未|假设|一旦", clause):
+            condition = _PREREQUISITE.search(view) if cash_fragment else None
+            conditional = condition and clause == re.split("[，,]", condition[0], maxsplit=1)[0]
+            if not trigger and not conditional and re.search(pattern, clause) and not re.search("若|假如|待|须|需要|仅当|未必|不能|不代表|无法|尚未|假设|一旦", clause):
                 if evidence not in quote or re.search("拟|力争|争取|计划|目标|有望", quote):
                     return "计划或其他经营指标无法证明订单或利用率的实际变化"
     body = f"[{sid}] {view}"
@@ -856,7 +955,12 @@ def _read(run, rec, raw, docs):
             return "判断存在口径或事实疑点，需回看原文"
     remainder = _remaining_claims(view, quote, source["excerpt"], inline=inline) if ref else view
     notes = []
-    if assigned and topics and len(set(topics)) == 1 and (pace := _PACE.match(view.removeprefix(topics[0]))):
+    if (cash_fragment and ref and remainder is not None
+            and (re.match(r"经营现金流(?:同比)?(?:增|改善|上升|下降|下滑)", view)
+                 or _HYPOTHESIS.search(view) or _PREREQUISITE.search(view))):
+        allowed = set(rec["available"]).intersection(pub["opinion_sources"], pub.get("visible", []))
+        remainder, notes = _fragment_checks(run, docs, allowed, sid, quoted, view, remainder)
+    elif assigned and topics and len(set(topics)) == 1 and (pace := _PACE.match(view.removeprefix(topics[0]))):
         note = _pace_note(run, rec, sid, topics[0], pace[1])
         if not note:
             return "判断存在口径或事实疑点，需回看原文"
