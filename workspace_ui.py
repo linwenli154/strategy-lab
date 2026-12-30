@@ -405,6 +405,14 @@ def _prepare_background(p):
             checkpoint()
             st.warning('已停止当前任务，暂时无法清除旧进度。请刷新后确认。')
             st.stop()
+    if p and (p.get('run') or {}).get('ballot_continuation'):
+        from joint_ballot_resume import restore_unclaimed
+        try:
+            if restore_unclaimed(p, library):
+                return
+        except (ValueError, StoreError):
+            st.warning('暂时无法核对原任务，未发出新的请求。')
+            st.stop()
     if not p or (p.get('run') or {}).get('status') != 'running':
         return
     if not prepare_job(p):
@@ -1371,7 +1379,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.48.6">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.48.7">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

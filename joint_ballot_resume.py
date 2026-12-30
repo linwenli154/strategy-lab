@@ -98,3 +98,28 @@ def prepare(p, library, *, sending=False):
 
 def next_generation(run):
     return engine.digest(["web-ballots", run["ballot_continuation"], run["id"]])[:32]
+
+
+def restore_unclaimed(p, library):
+    """An interrupted UI save does not imply a worker claim. Never send on read."""
+    run = p.get("run") or {}
+    prior = run.get("ballot_continuation")
+    if (not prior or not run.get("job_generation") or run.get("status") not in ("running", "paused")
+            or run.get("async_request_outcome_unknown") or run.get("data_stale")
+            or run.get("job_generation") != next_generation(run)
+            or run.get("metrics", {}).get("model_calls") != 19
+            or not library.store.job_active(library.token, prior)):
+        return False
+    # A successful atomic claim has already replaced this exact predecessor.
+    blob = library.store.load_job(library.token, prior)
+    if not blob:
+        return False
+    saved = load_project(blob)
+    old = saved["run"]
+    if (saved["id"] != p["id"] or saved["data_version"] != p["data_version"]
+            or old.get("job_generation") != prior or not _eligible(old)
+            or old["id"] != run["id"] or run["joint"].get("held_edition") != old["joint"]["seal"]
+            or old["joint"]["calls"] != run["joint"]["calls"]):
+        return False
+    p.update(run=old, service_binding=None, workspace_error="")
+    return True

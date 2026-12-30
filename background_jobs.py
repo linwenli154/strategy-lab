@@ -98,6 +98,11 @@ class BackgroundJobs:
                 from joint_ballot_resume import prepare
                 from joint_runtime import authorize_ballots
                 from providers import ServiceError
+                from visitor_store import VisitorStore
+                # Streamlit can keep an instance of the previous implementation
+                # in an already open tab even after the module has been updated.
+                if not isinstance(job.store, VisitorStore):
+                    job.store = VisitorStore(job.store.path, clock=job.store.clock)
                 if not prepare(p, library, sending=True):
                     raise ConflictError('原稿或此前回执无法核对，未继续审议。')
                 job.store.start_job(job.token, generation, _snapshot(p), expected_revision=library.revision,
