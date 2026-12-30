@@ -54,7 +54,7 @@ def _index(index, name, *, timeout):
         raise ServiceError('公开检索主题无效。', code='joint_search_term')
     host, path = _INDEXES[index]
     params = dict(q=name, searchField='title') if index == 'cns' else dict(qtext=name, type='web')
-    budget = _OfficialDeadline(min(timeout, 4))
+    budget = _OfficialDeadline(min(timeout, 6))
     conn = None
     try:
         conn = _DeadlineHTTPSConnection(host, budget=budget, context=ssl.create_default_context())
@@ -162,7 +162,7 @@ def _rank(source, rows, name, query, terms):
     return sorted(results, key=lambda pair: pair[0], reverse=True)
 
 
-def discover(subject, focus, *, request, limit=6):
+def discover(subject, focus, *, request, limit=6, trace=None):
     """Use at most two metered index reads and return diverse article URLs only."""
     name = _public_name(subject)
     if not name or type(limit) is not int or limit <= 0:
@@ -178,14 +178,22 @@ def discover(subject, focus, *, request, limit=6):
         try:
             data = request(_index, source, query)
         except ServiceError as exc:
+            if trace is not None:
+                trace[source] = str(exc.http_status or exc.code)
             # Quota, cancellation and ledger errors must terminate the operation.
             if exc.code not in ('network_error', 'joint_search_http', 'joint_search_partial',
                                 'request_deadline_exceeded', 'timeout', 'service_error'):
                 raise
             continue
         try:
-            groups.append(_rank(source, _rows(source, data), name, query, terms))
+            rows = _rows(source, data)
+            group = _rank(source, rows, name, query, terms)
+            if trace is not None:
+                trace[source] = f'{len(rows)} 条，匹配 {len(group)} 条'
+            groups.append(group)
         except (ValueError, RecursionError):
+            if trace is not None:
+                trace[source] = '页面格式变化'
             continue
     # Interleave publishers within a recent window before older archives.
     newest = max((int(key[2][0]) for group in groups for key, _ in group), default=0)

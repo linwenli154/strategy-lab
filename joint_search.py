@@ -448,6 +448,13 @@ class SearchSession:
                 from research_tasks import remaining_request_seconds
                 remaining_request_seconds()
                 batch = self(target, q, limit=2)
+            if group and group.leads and len(group.articles) < 2 and group.issue == 'lookup_limit':
+                from research_tasks import remaining_request_seconds
+                remaining_request_seconds()
+                group.issue = ''
+                batch = self(target, q, limit=2)
+            if group:
+                j['public_lookup'] = group.summary()
             for row in batch:
                 if row.get('original_read') is True:
                     _source(scratch, row)
@@ -469,7 +476,9 @@ class SearchSession:
             if any(code.startswith(('usage_', 'free_')) for code in self._failures.values()):
                 j['source_probe_issue'] = 'quota'
                 return False
-        if background:
+        if group and (group.issue or any('条' not in x for x in group.trace.values())):
+            issue = 'unavailable'
+        elif background:
             issue = 'background'
         elif self._failures and any(x.startswith(('official_', 'network_', 'timeout', 'request_'))
                                     for x in self._failures.values()):

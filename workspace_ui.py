@@ -625,6 +625,8 @@ def _source_gap_notice(run):
         'unavailable': '部分公开来源暂时无法读取，不能据此判断企业没有披露。',
         'coverage': '在可读取的公开来源中，未找到与该对象及期间匹配的原文。',
     }.get(joint.get('source_probe_issue'), '')
+    if lookup := joint.get('public_lookup'):
+        why += f'预检记录 · {lookup}。'
     summary = ('可核对的相关报道不足两篇，暂时无法交叉核验。'
                if joint.get('source_probe_issue') == 'limited_articles' else '未取得可读的公开资料，')
     return (summary + '本轮已停止，未进入分析、讨论和会签。' + why + detail
@@ -1330,7 +1332,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.48.1">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.48.2">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

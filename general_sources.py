@@ -244,6 +244,25 @@ class ArticleSet:
         self.leads = None
         self.articles = []
         self.issue = ''
+        self.trace = {}
+        self.reads = 0
+        self.rejected = 0
+
+    def summary(self):
+        errors = {'request_deadline_exceeded': '超时', 'network_error': '连接失败',
+                  'official_address': '来源不可用', 'joint_search_http': '页面不可读',
+                  'lookup_limit': '已达单次读取上限', 'timeout': '超时'}
+        def describe(code):
+            if str(code).isdigit():
+                return f'网站返回 {code}'
+            return errors.get(code, code if '条' in code or code == '页面格式变化' else '暂不可用')
+        parts = [label + ' ' + describe(self.trace[key]) for key, label in
+                 [('cns', '中新网'), ('cctv', '央视网')] if key in self.trace]
+        parts.append(f'读取 {self.reads} 篇，正文符合条件 {len(self.articles)} 篇')
+        if self.issue:
+            parts.append(describe(self.issue))
+        return ' · '.join(parts)
+
 
     def collect(self, target, focus, *, request, limit):
         from general_discovery import discover
@@ -251,7 +270,7 @@ class ArticleSet:
 
         if self.leads is None:
             subject = _target(target, '')[0]
-            self.leads = [r['url'] for r in discover(subject, focus, request=request, limit=9)
+            self.leads = [r['url'] for r in discover(subject, focus, request=request, limit=9, trace=self.trace)
                           if _route(r.get('url')) and _scope(target, _route(r['url'])[1])]
         # Retrieve distinct articles first. Do not call the network six times for
         # the same URL or count syndicated text twice. Bound material per prompt.
@@ -261,10 +280,11 @@ class ArticleSet:
             url = self.leads[0]
             try:
                 raw = request(read_article, url)
+                self.reads += 1
             except ServiceError as exc:
                 if exc.code.startswith(('lookup_', 'usage_', 'free_')):
                     raise
-                self.issue = exc.code
+                self.issue = str(exc.http_status or exc.code)
                 self.leads.pop(0)
                 continue
             self.leads.pop(0)
