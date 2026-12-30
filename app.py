@@ -11,7 +11,7 @@ from streamlit import config as _streamlit_config
 # messages. This does not disable project persistence or alter upload limits.
 _streamlit_config.set_option('global.minCachedMessageSize', 2**31)
 
-st.set_page_config(page_title='Strategy Lab', page_icon='◈', layout='wide', initial_sidebar_state='collapsed')
+st.set_page_config(page_title='Strategy Lab 3.0', page_icon='◈', layout='wide', initial_sidebar_state='collapsed')
 st.html(Path(__file__).parent / 'assets' / 'workspace.css')
 
 
