@@ -479,6 +479,9 @@ def _biblio(run, prefer=()):
 def _selection(run):
     j = run["joint"]
     revision = {}
+    for key in ("web_writer", "web_guidance", "held_edition"):
+        if key in j:
+            revision[key] = j[key]
     if "opinion_protocol" in j:
         revision["opinion_protocol"] = j["opinion_protocol"]
     if "opinion_format" in j:
@@ -790,6 +793,11 @@ def _prompt(run, phase, i):
         from joint_cross import visible_checks
 
         head += visible_checks(j, re.findall(r"(?m)^\[(S[1-9]\d*)\] ", packet))
+    if media and j.get("web_guidance") == 2 and phase == "主笔":
+        request += ("\n可引用的全部原文编号为 " + "、".join(f"[{sid}]" for sid in visible)
+                    + "。从中逐字复制一个编号作为首句开头。每个事实句只写一项事实并逐句注明编号，"
+                      "多个编号请分开写。席位数和原文数没有对应关系。只采用清单中的编号，"
+                      "不要把预测当成实际交付。只写三段，限三百字。")
     # Budget is measured in bytes; a vote never sees a truncated manuscript.
     user = head + "证据包（摘要须复核，用户资料未经独立核验）\n" + packet + "\n" + request
     messages = [dict(role="system", content=system), dict(role="user", content=user)]
@@ -1535,7 +1543,7 @@ def _move(j, run):
             from joint_recheck import begin as amend
 
             amend(run)
-        if j.get("auto_review") and (not j["signed"] or j.get("opinion_protocol") == 1):
+        if not j.get("held_edition") and j.get("auto_review") and (not j["signed"] or j.get("opinion_protocol") == 1):
             from joint_revision import begin
 
             begin(run)
@@ -1634,6 +1642,9 @@ def step(run, client, searcher):
     else:
         if phase == 5 and digest(_selection(run)) != j["seal"]:
             raise ServiceError("稿件发生变化。", code="service_changed")
+        if (phase == 4 and j.get("opinion_protocol") == 1 and j["route"] == "cloud"
+                and any(s.get("article_binding") for s in run["sources"])):
+            j.update(web_writer=2, web_guidance=2)
         text, visible = _call(run, client, i, ("检索", "", "分析", "讨论", "主笔", "表决")[phase])
         if phase == 0:
             q = clean(text, 68)
@@ -1669,7 +1680,7 @@ def step(run, client, searcher):
                 run.update(
                     status="failed",
                     stage="主笔未返回可审议稿件",
-                    error="正文不足 45 字或未引用本轮可见资料，未发起会签。原文和各席意见已保留。",
+                    error="可核对的正文不足，未发起会签。已保留原文和各席意见。",
                 )
                 return
         else:

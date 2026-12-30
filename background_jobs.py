@@ -39,7 +39,11 @@ def prepare_job(p):
     if not run.get('config') or not p.get('service_binding'):
         pause_research(p, interrupted=True)
         return False
-    run['job_generation'] = uuid4().hex
+    if run.get('ballot_continuation'):
+        from joint_ballot_resume import next_generation
+        run['job_generation'] = next_generation(run)
+    else:
+        run['job_generation'] = uuid4().hex
     run.setdefault('steps_saved', 0)
     return True
 
@@ -90,8 +94,23 @@ class BackgroundJobs:
                 pause_research(p)
                 p['workspace_error'] = '后台任务已满，进度已保留。请稍后继续。'
                 return
-            job.store.start_job(job.token, generation, _snapshot(p),
-                                expected_revision=library.revision)
+            if run.get('ballot_continuation'):
+                from joint_ballot_resume import prepare
+                from joint_runtime import authorize_ballots
+                from providers import ServiceError
+                if not prepare(p, library, sending=True):
+                    raise ConflictError('原稿或此前回执无法核对，未继续审议。')
+                job.store.start_job(job.token, generation, _snapshot(p), expected_revision=library.revision,
+                                    predecessor=run['ballot_continuation'])
+                try:
+                    authorize_ballots(job.project, job.visitor)
+                except ServiceError:
+                    pause_research(p)
+                    p['workspace_error'] = '未取得本轮剩余六席的授权，没有重发前序请求。'
+                    return
+            else:
+                job.store.start_job(job.token, generation, _snapshot(p),
+                                    expected_revision=library.revision)
             self._jobs[job.visitor] = job
         try:
             threading.Thread(target=self._drive, args=(job,), daemon=True,

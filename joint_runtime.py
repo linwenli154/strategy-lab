@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from os import getenv
+import re
 from threading import Lock
 from time import monotonic
 
@@ -9,6 +10,8 @@ from providers import ServiceError
 
 _LOCK = Lock()
 _LIVE = {}
+_BALLOT_GRANTS = {}
+_BALLOT_USED = set()
 
 
 def _checkpoint(p):
@@ -16,10 +19,67 @@ def _checkpoint(p):
     from joint_engine import digest
 
     run = p["run"]
-    return digest([p["id"], p["data_version"], *(run.get(k) for k in (
+    pin = [p["id"], p["data_version"], *(run.get(k) for k in (
         "id", "input_version", "question", "study", "resume_policy", "sources", "joint",
         "metrics", "joint_recovery", "report",
-    ))])
+    ))]
+    if run.get("ballot_continuation"):
+        pin.extend([run["ballot_continuation"], run.get("job_generation"),
+                    run.get("config"), p.get("service_binding")])
+    return digest(pin)
+
+
+def authorize_ballots(p, visitor):
+    """Only BackgroundJobs may issue this after claiming the verified server job.
+
+    No client creation or network here. The persistent job slot is the cross-
+    process lock. A process-local tombstone also prevents reissuing a spent grant.
+    """
+    from cloud_transport import CloudError
+    from engine import prepare_run_config
+    from joint_ballot_resume import next_generation
+    from joint_provider import _ballot_receipts
+    from joint_publication import interrupted_draft
+    from research_workspace import _resume_policy, service_binding
+
+    denied = ServiceError("无法核对原稿与剩余六席授权，未发出新请求。", code="service_changed")
+    try:
+        run = p["run"]
+        j = run["joint"]
+        route, config = _resolve()
+        if (route != "cloud" or getattr(config, "public_lifetime", False) is not True
+                or not config.auto_review or not isinstance(visitor, str) or not visitor.strip()):
+            raise denied
+        cfg = settings()
+        limits = prepare_run_config(cfg)
+        if run["config"]["max_model_calls"] == 25:
+            limits["max_model_calls"] = 25
+        if (not run["id"] or p["workspace_kind"] != "ai" or p.get("research_case") or p.get("study_example")
+                or run["status"] != "running" or run.get("step_open") or run.get("async_request_outcome_unknown")
+                or run.get("data_stale") or run["input_version"] != p["data_version"]
+                or not re.fullmatch("[a-f0-9]{32}", run["ballot_continuation"])
+                or run["job_generation"] != next_generation(run)
+                or run["job_generation"] == run["ballot_continuation"]
+                or p["service_binding"] != service_binding(cfg) or run["config"] != limits
+                or run["resume_policy"] != _resume_policy(cfg, limits)
+                or run.get("report") or j["route"] != "cloud" or j["auto_review"] is not True
+                or j.get("private") or j["preflight"] is not True or j.get("source_probe_pending")
+                or j["phase"] != 5 or j["pos"] != 0 or j["votes"] or "refresh" in j or "review" in j
+                or j["web_writer"] != 2 or not j.get("held_edition") or not j["publication"].get("web_report")
+                or j["opinion_protocol"] != 1 or not interrupted_draft(dict(run, status="failed"))):
+            raise denied
+        _ballot_receipts(run)
+        pin = _checkpoint(p)
+        epoch = sha256(config._key.encode()).digest()
+        key = visitor, run["id"], route
+        with _LOCK:
+            if run["id"] in _BALLOT_USED or any(k[1] == run["id"] for k in _LIVE):
+                raise denied
+            _BALLOT_USED.add(run["id"])
+            _BALLOT_GRANTS[key] = (monotonic(), epoch, pin)
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError, OverflowError, CloudError):
+        raise denied from None
+    return True
 
 
 def resumable(p):
@@ -155,6 +215,7 @@ def _release(services):
 def discard(run, visitor):
     if (run.get("joint") or {}).get("route") == "cloud":
         with _LOCK:
+            _BALLOT_GRANTS.pop((visitor, run["id"], "cloud"), None)
             entry = _LIVE.pop((visitor, run["id"], "cloud"), None)
         if entry:
             _release(entry[2])
@@ -209,6 +270,10 @@ def advance(p, visitor):
     if config and _turn_limit(config) != run["config"]["max_cost_usd"]:
         raise ServiceError("预算已更改。", code="service_changed")
     key = (visitor, run["id"], route)
+    continuing = bool(run.get("ballot_continuation"))
+    if continuing and (route != "cloud" or getattr(config, "public_lifetime", False) is not True
+                       or run["joint"]["phase"] != 5 or run["metrics"]["model_calls"] >= 25):
+        raise ServiceError("仅可继续原稿尚未发送的表决。", code="service_changed")
     now = monotonic()
     # The existing task pool serializes steps for the same visitor. Do not
     # block other visitors while preflighting a cloud key or loading weights.
@@ -218,6 +283,7 @@ def advance(p, visitor):
             if now - entry[0] > 900 or (k[0] == visitor and k != key):
                 retired.append(_LIVE.pop(k)[2])
         active = _LIVE.get(key)
+        grant = _BALLOT_GRANTS.pop(key, None) if continuing and not active else None
         if active and active[1] != epoch:
             retired.append(_LIVE.pop(key)[2])
     for old in retired:
@@ -227,7 +293,10 @@ def advance(p, visitor):
     cloud = route == "cloud"
     if cloud and active and active[3] != _checkpoint(p):
         raise ServiceError("当前资料或进度与已保存的研究不一致，请重新开始。", code="service_changed")
-    if cloud and not active and (run["joint"].get("preflight") or run["joint"]["calls"]):
+    if continuing and not active:
+        if not grant or now - grant[0] > 900 or grant[1:] != (epoch, _checkpoint(p)):
+            raise ServiceError("本轮续审授权已失效，未重发此前请求。", code="service_changed")
+    elif cloud and not active and (run["joint"].get("preflight") or run["joint"]["calls"]):
         raise ServiceError("旧授权会话已结束，已停止以免重复计费。", code="service_changed")
 
     binding = p.get("service_binding")
@@ -240,6 +309,7 @@ def advance(p, visitor):
             and sha256(current._key.encode()).digest() == epoch
             and _turn_limit(current) == run["config"]["max_cost_usd"]
             and current.budget_usd == config.budget_usd
+            and (not continuing or getattr(current, "public_lifetime", False) is True)
             and bool(run["joint"].get("auto_review")) == (getattr(current, "auto_review", False) is True)
             and p.get("run") is run and binding and p.get("service_binding") == binding
             and run.get("input_version") == p.get("data_version")
@@ -250,15 +320,22 @@ def advance(p, visitor):
         services = active[2]
     elif cloud:
         def create_turn():
-            from joint_provider import admit_turn
+            from joint_provider import _admit_ballots, admit_turn
             pair = _create(route, config, visitor)
-            admit_turn(pair[0], run, visitor=visitor)
+            if continuing:
+                _admit_ballots(pair[0], run)
+            else:
+                admit_turn(pair[0], run, visitor=visitor)
             return pair
         services = preflight(run, create_turn, validate=validate)
     else:
         services = _create(route, config, visitor)
     try:
-        if cloud and not run["joint"].get("preflight"):
+        if continuing and not active:
+            run["metrics"].setdefault("model_switches", 0)
+            run["stage"] = "原稿与剩余六席费用核对完成"
+            run["revision"] += 1
+        elif cloud and not run["joint"].get("preflight"):
             # The task pool merges both absolute counters after a dispatch.
             # Pin the zero baseline now so that merge cannot invalidate an
             # otherwise unchanged checkpoint after the first provider reply.

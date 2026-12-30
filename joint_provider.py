@@ -424,6 +424,71 @@ def admit_turn(client, run, *, visitor=None):
                 _release_visitor(client)
 
 
+def _ballot_receipts(run):
+    """Reconcile all nineteen previous charges. Never create a replacement receipt."""
+    calls, metrics = run['joint']['calls'], run['metrics']
+    ids = set()
+    charged = Decimal(0)
+    tokens = reported = 0
+    if len(calls) != 19 or metrics['model_calls'] != 19:
+        raise CloudError('service_changed')
+    for call in calls:
+        rid = call['response_id_hash']
+        usage = call['usage']
+        cost = usage['cost']
+        if (call['code'] != 'ok' or not re.fullmatch('[0-9a-f]{64}', rid) or rid in ids
+                or type(cost) not in (int, float) or not 0 <= cost <= .30
+                or type(usage['total_tokens']) is not int or usage['total_tokens'] <= 0):
+            raise CloudError('service_changed')
+        ids.add(rid)
+        tokens += usage['total_tokens']
+        reported = round(reported + cost, 10)
+        charged += Decimal(str(cost)).quantize(Decimal('0.000001'), rounding=ROUND_CEILING)
+    if (metrics['actual_reported_usd'] != reported or metrics['tokens'] != tokens
+            or charged >= Decimal(str(run['config']['max_cost_usd']))):
+        raise CloudError('service_changed')
+    return charged, ids
+
+
+def _admit_ballots(client, run):
+    """Worker only, following a one-use server grant for an already counted start."""
+    from joint_engine import _prompt, digest
+
+    if not isinstance(client, _Client) or not client._config.public_lifetime:
+        raise CloudError('service_changed')
+    with client._lock:
+        j = run['joint']
+        if (client._hold or client._stopped or client._visitor_hold or not client._config.auto_review
+                or not run.get('ballot_continuation') or not j.get('held_edition')
+                or j['phase'] != 5 or j['pos'] != 0 or j['votes'] or 'review' in j or 'refresh' in j
+                or run['config']['max_model_calls'] not in (25, 32)
+                or run['config']['max_cost_usd'] != min(.30, client._config.budget_usd)
+                or j['roster'] != [dict(name=f, model=m) for f, m in client.models.items()]):
+            raise CloudError('service_changed')
+        charged, ids = _ballot_receipts(run)
+        planned = Decimal(0)
+        ballots = []
+        for idx, family in enumerate(client.models):
+            messages, _ = _prompt(run, '表决', idx)
+            text = messages[1]['content']
+            if not text.startswith('任务：表决\n') or not j['draft'] or j['draft'] not in text:
+                raise CloudError('service_changed')
+            _, reserve = _request(client._rows[family], messages, client._config._key, auto_review=True)
+            planned += reserve.quantize(Decimal('0.000001'), rounding=ROUND_CEILING)
+            ballots.append((family, digest(messages)))
+        if len(ballots) != 6 or charged + planned > Decimal(str(run['config']['max_cost_usd'])):
+            raise CloudError('turn_budget')
+        try:
+            client._hold = client._ledger.hold_model_turn(
+                client._scope, 'server', 'lifetime', _limits(client._config),
+                calls=6, planned_usd=float(planned))
+        except ServiceError as exc:
+            raise CloudError(_capacity_code(exc)) from None
+        client._ballots = ballots
+        client._prior_receipts = ids
+        client._remaining = dict.fromkeys(client.models, 1)
+
+
 def _release_visitor(client):
     if client._visitor_hold:
         try:
@@ -508,6 +573,8 @@ class _Client:
         self._visitor_hold = None
         self._lock = threading.Lock()
         self._responses = set()
+        self._ballots = None
+        self._prior_receipts = set()
         self._dispatched_phases = set()
         self._remaining = (_REVIEW_COUNTS if config.auto_review else _COUNTS).copy()
         self._stopped = False
@@ -534,6 +601,10 @@ class _Client:
         spec = self._rows[family]
         key = self._config._key
         body, reserve = _request(spec, messages, key, auto_review=self._config.auto_review)
+        if self._ballots is not None:
+            from joint_engine import digest
+            if not self._ballots or self._ballots[0] != (family, digest(messages)):
+                raise CloudError('service_changed')
         payload = json.loads(body)
         cap = payload['max_tokens']
         header = payload['messages'][1]['content']
@@ -586,6 +657,8 @@ class _Client:
                 self._visitor_hold = None
             progress = publish_request_progress('model', 'started', requested_model=spec['model'])
             self._remaining[family] -= 1
+            if self._ballots is not None:
+                self._ballots.pop(0)
             if phase:
                 self._dispatched_phases.add(phase)
             sent = True
@@ -596,7 +669,7 @@ class _Client:
             cost = receipt['usage']['cost']
             if Decimal(str(cost)) > reserve:
                 raise CloudError('cost_exceeded', **receipt)
-            if response_id in self._responses:
+            if response_id in self._responses or (self._prior_receipts and digest(response_id) in self._prior_receipts):
                 raise CloudError('duplicate', **receipt)
             self._responses.add(response_id)
             settlement.update(actual_model=receipt['actual_model'], cost_usd=cost, error_code='')

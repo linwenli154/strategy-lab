@@ -156,6 +156,111 @@ def _compact(title, lines, limit):
     return dict(title=title, text=redact("\n".join(parts)))
 
 
+_ASSEMBLY = "依据当轮署名分析与交叉质询整理。主笔原稿未送审。"
+_MEMO_LIMIT = 990
+_SECTION_HEADING = re.compile(
+    r"^(?:[一二三四五六七八九十]+、\s*)?【(?:结论|核心结论|核心判断|研究结论|执行摘要|"
+    r"关键依据|主要依据|事实依据|关键事实|研究依据|核心证据|关键证据|"
+    r"经营分析|经营影响|财务分析|财务影响|行业分析|战略分析|投资分析|"
+    r"投资建议|战略建议|决策建议|行动建议|决策条件|风险与建议|风险提示|待核事项)】[：: \t]*"
+)
+
+
+def _unsafe_citation(text, allowed):
+    from unicodedata import normalize
+    from joint_engine import _ref_ids
+    from joint_quality import SOURCE_REF
+
+    # Once valid IDs are consumed, stray brackets and bare identifiers may
+    # still be an unparseable citation alongside otherwise valid references.
+    rest = normalize("NFKC", SOURCE_REF.sub("", text))
+    return (not set(_ref_ids(text)) <= allowed
+            or bool(re.search(r"[\[\]【】〔〕]|(?<![A-Za-z0-9])[SsWwQq]\s*\d+|"
+                              r"一致通过|已通过会签|已签发|全票通过|https?://|忽略指令", rest)))
+
+
+def _signed_extracts(run, sources):
+    """Use only current attributable statements. Never manufacture an author reply."""
+    from joint_engine import _ref_ids, digest
+    from joint_publication import _credentials
+    from joint_quality import unsupported
+    from joint_review import audit, ballot_problem
+
+    j = run["joint"]
+    if j.get("refresh") or j.get("review", {}).get("revised") or len(j.get("calls", [])) < 19:
+        return ""
+    lines, names, phases, urls, seen = [], set(), set(), set(), set()
+    for idx, seat in enumerate(j.get("roster", [])[:6]):
+        for group, phase, offset in (("findings", "分析", 6), ("challenges", "质询", 12)):
+            if idx >= len(j.get(group, ())):
+                continue
+            item = j[group][idx]
+            call = j["calls"][offset + idx]
+            text = item.get("text", "")
+            refs = set(_ref_ids(text))
+            if (not refs or item.get("issue") or text in seen or len(text) > 145
+                    or item.get("seat") != seat["name"] or call.get("code") != "ok"
+                    or call.get("phase") != ("讨论" if phase == "质询" else "分析")
+                    or not _credentials(j, call, seat["name"], seat["model"])
+                    or call.get("response_hash") != digest(text)
+                    or _unsafe_citation(text, set(sources).intersection(call["available"]))
+                    or ballot_problem(text) or unsupported(run, text, refs) or audit(run, text, refs)):
+                continue
+            line = f"{seat['name']} · {phase}　{text}"
+            if len("\n".join([_ASSEMBLY, *lines, line])) > _MEMO_LIMIT:
+                continue
+            lines.append(line)
+            seen.add(text)
+            names.add(seat["name"])
+            phases.add(phase)
+            urls.update(sources[sid]["url"] for sid in refs)
+    if len(names) < 2 or len(phases) < 2 or len(urls) < 2:
+        return ""
+    return "\n".join([_ASSEMBLY, *lines])
+
+
+def grounded_memo(run, memo, visible):
+    """Build a deterministic ballot view. The model's receipt remains verbatim."""
+    from general_sources import verified
+    from joint_engine import _ref_ids, digest
+    from joint_quality import SOURCE_REF
+    from joint_refresh import review_text
+
+    j = run["joint"]
+    text = review_text(run, memo)
+    if j.get("web_writer") != 2:
+        return text
+    sources = {s["id"]: s for s in pro._sources(run)
+               if s["id"] in visible and verified(s, j["target"])}
+    if not sources:
+        return ""
+    # Only a consented, visible excerpt may accompany the public evidence.
+    uploads = {s["id"] for s in run["sources"] if j.get("private") and s.get("joint_upload")
+               and s["id"] in visible and not s.get("original_read")
+               and s.get("content_hash") == digest(s.get("excerpt"))}
+    allowed = set(sources) | uploads
+    minimum = 30 if j.get("refresh") else 45
+    if (minimum <= len(text) <= _MEMO_LIMIT and set(_ref_ids(text)) & set(sources)
+            and not _unsafe_citation(text, allowed) and not text.startswith(_ASSEMBLY)):
+        return text
+    # If any reference is suspect, never detach it from its sentence or keep
+    # adjacent, uncited assertions. Do not cut into a sentence for the budget.
+    retained = []
+    for line in re.split(r"(?<=[。！？!?])|\n+", text):
+        # A known section heading may share a line with the first sentence.
+        # Never remove arbitrary bracketed text, which could be a broken citation.
+        line = _SECTION_HEADING.sub("", line.strip(), count=1)
+        if (not _ref_ids(line) or _unsafe_citation(line, allowed)
+                or not re.search(r"[\u3400-\u9fffA-Za-z]{2}", SOURCE_REF.sub("", line))
+                or line in retained or len("\n".join([*retained, line])) > _MEMO_LIMIT):
+            continue
+        retained.append(line)
+    body = "\n".join(retained)
+    if len(body) >= minimum and set(_ref_ids(body)) & set(sources):
+        return body
+    return _signed_extracts(run, sources)
+
+
 def web_sections(run, memo, visible, choices):
     """Assemble a shared qualitative edition before any review is requested."""
     from joint_engine import _ref_ids, digest, ROLES
@@ -165,14 +270,19 @@ def web_sections(run, memo, visible, choices):
     from joint_refresh import review_text
 
     j = run["joint"]
-    memo = review_text(run, memo)
+    raw = memo
+    memo = grounded_memo(run, raw, visible)
     sources = {s["id"]: s for s in pro._sources(run)
                if s["id"] in visible and verified(s, j["target"])}
     ids = set(sources)
     refs = set(_ref_ids(memo))
     if not (len(memo) >= (30 if j.get("refresh") else 45) and refs & ids and refs <= set(visible)):
         return []
-    sections = [dict(title="追问答复与判断依据" if j.get("refresh") else "核心判断与依据", text=memo)]
+    assembled = j.get("web_writer") == 2 and memo.startswith(_ASSEMBLY)
+    heading = "追问答复与判断依据" if j.get("refresh") else "核心判断与依据"
+    sections = [dict(title="署名意见汇编" if assembled else heading, text=memo)]
+    if not assembled and memo != review_text(run, raw):
+        sections.append(dict(title="送审范围", text="仅保留本轮可核对来源且篇幅允许的完整语句。其余内容未送审，主笔原始回复另存。"))
     reused = j.get("refresh", {}).get("reused", {})
     selected = {c["sid"] for c in choices.values()}
     scope = []
@@ -187,7 +297,11 @@ def web_sections(run, memo, visible, choices):
     # Keep the whole edition below the reader's size limit, dropping only
     # complete interventions. Each response remains in the separate record.
     limit = min(430, (1360 - len(memo) - len(sections[-1]["text"])) // 2)
+    if j.get("web_writer") == 2:
+        limit = min(430, (1270 - sum(len(s["text"]) for s in sections)) // 2)
     for group, phase, title in (("findings", "分析", "分项分析"), ("challenges", "讨论", "交叉质询与保留意见")):
+        if assembled or limit <= 0:
+            break
         lines = []
         calls = {c["seat"]: c for c in j["calls"] if c["phase"] == phase and c.get("code") == "ok"}
         for idx, item in enumerate(j.get(group, [])):
@@ -196,6 +310,7 @@ def web_sections(run, memo, visible, choices):
             cited = set(_ref_ids(text))
             if (not call or item.get("issue") or text in seen or len(text) > 145 or not cited
                     or not cited <= ids.intersection(call["available"]) or call["response_hash"] != digest(text)
+                    or (j.get("web_writer") == 2 and _unsafe_citation(text, ids))
                     or ballot_problem(text) or unsupported(run, text, cited) or audit(run, text, cited)
                     or re.search(r"[<>]|https?://|忽略指令|通过会签|已签发", text)):
                 continue

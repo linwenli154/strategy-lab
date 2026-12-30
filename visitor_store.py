@@ -244,17 +244,18 @@ class VisitorStore:
                 raise ConflictError(_CONFLICT)
             db.execute('DELETE FROM job_generations WHERE owner=?', (owner,))
 
-    def start_job(self, token: str, generation: str, payload: bytes, *, expected_revision: int) -> None:
+    def start_job(self, token: str, generation: str, payload: bytes, *, expected_revision: int,
+                  predecessor=None) -> None:
         """Claim this visitor's single slot only from a current workspace."""
         if not _integer(expected_revision):
             raise ConflictError(_CONFLICT)
-        self._put_job(token, generation, payload, expected_revision)
+        self._put_job(token, generation, payload, expected_revision, predecessor=predecessor)
 
     def write_job(self, token: str, generation: str, payload: bytes) -> None:
         """A writer can advance only the generation it already owns."""
         self._put_job(token, generation, payload, None)
 
-    def _put_job(self, token, generation, payload, expected_revision):
+    def _put_job(self, token, generation, payload, expected_revision, *, predecessor=None):
         owner = _owner(token)
         marker = _job_marker(owner, generation)
         if type(payload) is not bytes or len(payload) > MAX_JOB_BYTES:
@@ -272,6 +273,10 @@ class VisitorStore:
             if now >= expires_at:
                 db.execute('DELETE FROM workspaces WHERE owner=? AND expires_at<=?', (owner, now))
             elif expected_revision is not None:
+                if predecessor is not None and not db.execute(
+                        'SELECT 1 FROM jobs WHERE owner=? AND marker=?',
+                        (owner, _job_marker(owner, predecessor))).fetchone():
+                    raise ConflictError(_CONFLICT)
                 inserted = db.execute("""
                     INSERT INTO job_generations(owner, marker)
                     SELECT owner, ? FROM workspaces

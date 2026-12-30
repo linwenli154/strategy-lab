@@ -104,6 +104,8 @@ def freeze(run, memo, visible):
             bound = j.get("opinion_format") == 2
             if web_choices:
                 j["publication"].update(web_choices=web_choices, web_report=True, web_format=2)
+                if j.get("web_writer") == 2:
+                    j["publication"]["web_writer"] = 2
             rows = {} if web_choices else choices(eligible, visible, bound=bound)
             j["publication"]["quote_choices"] = rows
             if bound and rows:
@@ -252,6 +254,7 @@ def _check(run, *, interrupted=False):
 
             web = web_rows(allowed, pub["visible"], j["target"])
             if (not web or pub.get("web_choices") != web or pub.get("web_report") is not True
+                    or pub.get("web_writer") != j.get("web_writer")
                     or pub.get("qualitative") is not True or pub.get("quote_choices") != {}
                     or pub["sections"] != web_sections(run, j["author_raw"], pub["visible"], web)):
                 return None

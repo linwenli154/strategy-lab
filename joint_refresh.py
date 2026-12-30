@@ -208,6 +208,8 @@ def _prepare(p, version, seal, archive_sha256=None, *, previous=None):
             p["workspace_error"] = "无法核对上版原文与当前研究对象，未开始复审。"
             return False
         j["refresh"].update(protocol=2, reused=reused, citation_format=2)
+        if any(s.get("article_binding") for s in run["sources"]):
+            j["web_writer"] = 2
     if archive_sha256:
         j["refresh"]["archive_sha256"] = archive_sha256
     run.update(stage="补查公开原文 · " + plan[0]["topic"])
@@ -426,7 +428,7 @@ _IDS = re.compile(rf"{_ID}(?:[ \t]*[,、;][ \t]*{_ID})*")
 def review_text(run, raw):
     """Normalize explicit IDs only. Keep the wire text for the original receipt."""
     a = run["joint"].get("refresh", {})
-    if a.get("protocol") != 2 or a.get("citation_format") != 2:
+    if run["joint"].get("web_writer") != 2 and (a.get("protocol") != 2 or a.get("citation_format") != 2):
         return raw
 
     def converted(match):
@@ -438,13 +440,22 @@ def review_text(run, raw):
     return _BRACKET.sub(converted, raw)
 
 
+def _reviewed(run, raw, visible):
+    if run["joint"].get("web_writer") == 2:
+        from joint_manuscript import grounded_memo
+        return grounded_memo(run, raw, visible)
+    return review_text(run, raw)
+
+
 def _issue(run, raw, visible):
     from joint_quality import SOURCE_REF
     j = run["joint"]
-    memo = review_text(run, raw)
+    memo = _reviewed(run, raw, visible)
     refs = set(engine._ref_ids(memo))
-    if not memo or j["calls"][0]["code"] != "ok":
+    if not raw or j["calls"][0]["code"] != "ok":
         return "主笔未返回完整修订稿"
+    if not memo:
+        return "剔除无法核对的引文后，缺少可送审的答复"
     if not 30 <= len(memo) <= 1600:
         return "修订稿长度不符合送审要求"
     if re.search("一致通过|已通过会签|已签发|全票通过", memo):
@@ -523,7 +534,7 @@ def valid_inputs(run, *, interrupted=False):
              and j["parent"] == "导入稿 " + a["parent_seal"][:12] and j["version"] == a["base_version"] + 1))
         and re.fullmatch("[0-9a-f]{64}", a["parent_seal"]) and a["parent_seal"] != j["seal"]
         and len(a["log"]) == len(a["tasks"]) and 1 <= len(a["tasks"]) <= 6
-        and j["publication"]["sections"][0]["text"] == review_text(run, j["author_raw"])
+        and j["publication"]["sections"][0]["text"] == _reviewed(run, j["author_raw"], j["publication"]["visible"])
         and (a.get("citation_format") != 2 or not _issue(run, j["author_raw"], j["publication"]["visible"]))
         and j["checks"] == for_run(run)
         and (not j["private"] or sources[0]["id"] in engine._ref_ids(j["draft"]))

@@ -1062,6 +1062,19 @@ def _launch(p, running):
     if not joint and not inference_options('local' if local or p.get('research_case') else 'public')[0]:
         st.caption('AI 暂不可用。项目内计算、补充资料和现有报告仍可使用。')
         return
+    if joint and run.get('status') == 'failed' and run.get('stage') == '主笔未返回可审议稿件':
+        from joint_ballot_resume import prepare
+        try:
+            pending = prepare(p, st.session_state.get('_library'))
+        except StoreError:
+            pending = None
+        if pending:
+            st.info('已核对原有 19 条回执。含无效引文的整句已隔离，可沿用原稿中其余有依据的内容。'
+                    '只提交剩余 6 席审议，费用计入原研究，不重新检索、不另占完整研究名额。')
+            if st.button('继续六席审议', key='held_ballots_' + run['id'], type='primary'):
+                p.update(pending)
+                st.rerun()
+            return
     label = '重试研究' if run or p.get('workspace_error') else ('开始分析' if local else '开始研究')
     if run.get('panel_requested'):
         label = '改用单模型研究'
@@ -1358,7 +1371,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.48.5">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.48.6">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):
