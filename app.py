@@ -1,4 +1,4 @@
-"""Strategy Lab's two research entry points share a project workspace."""
+"""Strategy Lab workspace for independent public research and local analysis."""
 from pathlib import Path
 import sys
 from time import sleep

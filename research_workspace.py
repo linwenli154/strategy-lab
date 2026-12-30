@@ -240,6 +240,11 @@ def joint_study(p, text):
     old = p.get('run') or {}
     prior = old.get('study', {}).get('scope') or {}
     scope = study['scope']
+    if (old.get('joint', {}).get('route') == 'cloud' and prior
+            and not pending(prior) and not pending(scope)):
+        from joint_followup import named_subject
+        if selected := named_subject(text, prior):
+            return study_for(p, text, selected=selected)
     # Short-name inference sometimes treats question words before “风险” as
     # a company. Keep the earlier subject only for plain follow-up phrases.
     if (old.get('joint', {}).get('route') == 'cloud'
@@ -264,7 +269,8 @@ def start_research(p, question=None, *, consent=False, panel=False, joint_parts=
                              joint_parts=joint_parts, reuse_private=reuse_private)
 
 
-def _start_configured(p, text, cfg, *, consent=False, panel=False, joint_parts=(), reuse_private=False):
+def _start_configured(p, text, cfg, *, consent=False, panel=False, joint_parts=(), reuse_private=False,
+                      fresh_public=False):
     """Only trusted operators can pass a resolved, credential-free service policy."""
     if (p.get('run') or {}).get('status') in ACTIVE:
         p['workspace_error']='当前研究正在进行，请等待完成或先停止。'; return False
@@ -287,6 +293,9 @@ def _start_configured(p, text, cfg, *, consent=False, panel=False, joint_parts=(
         p['workspace_error'] = '此项目使用本机模型。服务已切换，为避免向外发送历史资料，请另建项目。'
         return False
     route = cfg.get('joint_route')
+    if fresh_public and (route != 'cloud' or panel or consent or joint_parts or reuse_private or case or kind != 'ai'):
+        p['workspace_error'] = '完整追问研究只能使用本轮重新取得的公开资料。'
+        return False
     if (joint_parts or reuse_private) and (not route or not consent):
         p['workspace_error'] = '请确认本轮允许六席使用所选资料。'
         return False
@@ -357,11 +366,14 @@ def _start_configured(p, text, cfg, *, consent=False, panel=False, joint_parts=(
         run['sources']=[dict(s, retrieved_at=s.get('read_date','')) for s in case.get('sources',[])]
         run['stage']='基于研究档案分析'
     bind_study(p, run, study)
-    _prepare_evidence(p, run, panel=panel)
+    # A fresh follow-up keeps the project's library intact, but supplies no
+    # prior originals or audit exhibits as evidence for the new investigation.
+    if not fresh_public:
+        _prepare_evidence(p, run, panel=panel)
     if route:
         p['route']='本机六席联合研究' if route=='local' else '云端六席联合研究'
         from joint_engine import initialize
-        initialize(run, route, previous=None if changed else old, supplements=joint_parts,
+        initialize(run, route, previous=None if changed or fresh_public else old, supplements=joint_parts,
                    reuse_private=reuse_private)
         # Freeze the publication policy for this turn before its first call.
         # Provider settings are not part of a saved project.
@@ -450,6 +462,11 @@ def _reconnect(p):
         return False
     cfg = _service_config(p)
     if cfg is None:
+        return False
+    if run.get('full_followup') and (
+            run['full_followup']['autonomous'] != (cfg.get('public_joint_study') == 1)
+            or cfg.get('joint_route') != 'cloud' or not cfg.get('auto_review')):
+        p['workspace_error'] = '完整研究方式已变更，未重发已完成的请求。请重新确认范围与额度。'
         return False
     if run.get('panel_requested') and not _panel_limits(p, cfg):
         return False

@@ -72,36 +72,46 @@ def _same_topic(old, question):
 def _seat_context(previous):
     """Carry attributed public observations, not old source IDs, ballots or authorizations."""
     from joint_quality import MALFORMED_SOURCE_REF
+    from joint_followup import requested_evidence
     from reporting import public_text
 
     j = previous["joint"]
     if j.get("autonomous") != 1:
-        return {k: j["refresh"][k] for k in ("seat_followup", "seat_views", "seat_gaps")}
+        return {k: j["refresh"][k] for k in ("seat_followup", "seat_views", "seat_gaps", "seat_issues")
+                if k in j["refresh"]}
 
     def note(text, size):
         text = MALFORMED_SOURCE_REF.sub("", public_text(text))
         return engine.clean(text, size)
 
-    views, gaps = [], []
+    views, gaps, issues = [], [], []
     for t in j["seat_traces"]:
         name = t["seat"]
         if t.get("opinion"):
             views.append(name + " " + note(t["opinion"], 40))
-        for key, query in (("", "more_query"), ("challenge_", "challenge_query")):
-            if t.get(key+"decision") == "补查":
-                gaps.append(name + " " + note(t.get(query, "") + " " + t.get(key+"gap", ""), 33))
-    return dict(seat_followup=1, seat_views=" / ".join(views), seat_gaps=engine.clean(" / ".join(gaps), 210))
+        if objection := note(t.get("challenge", ""), 38):
+            if not any(entry.endswith(objection) for entry in issues):
+                issues.append(name + " " + objection)
+        for request in requested_evidence(j, t):
+            gaps.append(name + " " + note(request, 33))
+    return dict(seat_followup=1, seat_views=" / ".join(views), seat_gaps=engine.clean(" / ".join(gaps), 210),
+                seat_issues=engine.clean(" / ".join(issues), 130))
 
 
 def followup_base(p, question=None):
     """Ordinary chat never silently switches to a different historical version."""
     from research_brief import pending
     from research_workspace import joint_study
+    from joint_followup import intent
+
+    if question is not None and intent(question):
+        return None
 
     current = old = p.get("run") or {}
     j = current.get("joint") or {}
     amendment = j.get("refresh") or {}
-    if (current.get("status") in ("failed", "cancelled") and amendment.get("protocol") == 2
+    anchor = amendment if amendment.get("protocol") == 2 else (current.get("full_followup") or {})
+    if (current.get("status") in ("failed", "cancelled") and anchor.get("parent_seal")
             and not j.get("private") and not current.get("async_request_outcome_unknown")
             and not current.get("data_stale")):
         # Only an explicit new question may restart a failed review, anchored
@@ -109,7 +119,7 @@ def followup_base(p, question=None):
         previous = next((r for r in reversed(p.get("run_history", []))
                          if r.get("id") == j.get("parent")), None)
         prior = (previous or {}).get("joint") or {}
-        if (previous and prior.get("seal") == amendment.get("parent_seal")
+        if (previous and prior.get("seal") == anchor["parent_seal"]
                 and prior.get("target") == j.get("target")):
             old = previous
     scope = old.get("study", {}).get("scope", {})
@@ -136,6 +146,9 @@ def followup_base(p, question=None):
 def candidate(p, question):
     """No match on a code alone. Do not infer a new identity from file contents."""
     from research_brief import study_for
+    from joint_followup import intent
+    if intent(question):
+        return None
     if not question.strip() or (p.get("run") or {}).get("status") not in ("completed", "complete", "partial"):
         return None
     st = engine.scoped_study(p, question, study_for(p, question))
@@ -365,6 +378,8 @@ def _followup_prompt(run, phase):
     if a.get("seat_followup") == 1:
         user += ("首轮独立意见（仅作背景）：" + a["seat_views"] + "\n首轮曾要求补查（请依据本次所见原文重新判断）："
                  + (a["seat_gaps"] or "无明确补查记录") + "\n")
+        if a.get("seat_issues"):
+            user += "上轮质疑（仅作背景，请核对是否仍成立）：" + a["seat_issues"] + "\n"
     if phase == "复审":
         body = ballot_prompt(j)
         allowed = j["publication"]["visible"]

@@ -1,7 +1,7 @@
 """Uncredentialled public index discovery, never a source of verified facts.
 
-Only an independently resolved public name reaches the two fixed search forms.
-Use the question locally to choose a ranking vocabulary. Search hits are leads,
+Use a resolved public name and optional approved facets on fixed search forms.
+Never submit raw questions. Search hits are leads,
 not excerpts: the caller must read and verify each article separately.
 """
 import http.client
@@ -163,10 +163,11 @@ def _rank(source, rows, name, query, terms):
     return sorted(results, key=lambda pair: pair[0], reverse=True)
 
 
-def discover(subject, focus, *, request, limit=6, trace=None):
+def discover(subject, focus, *, request, limit=6, trace=None, channel=None):
     """Use at most two metered index reads and return diverse article URLs only."""
     name = _public_name(subject)
-    if not name or type(limit) is not int or limit <= 0:
+    if (not name or type(limit) is not int or limit <= 0
+            or channel is not None and channel not in tuple(_INDEXES)):
         return []
     stem = re.sub(r'(?:行业|产业|赛道|市场|股份有限公司|有限责任公司|有限公司)$', '', name)
     if len(stem) >= 2 and not name.endswith('银行业'):
@@ -174,7 +175,7 @@ def discover(subject, focus, *, request, limit=6, trace=None):
     short = re.sub(r'(?:创新|科技|集团)$', '', name)
     terms = tuple(t for t in _TERMS if isinstance(focus, str) and t in focus[:500])
     groups = []
-    for source in _INDEXES:
+    for source in (channel,) if channel else _INDEXES:
         query = short if source == 'cns' and len(short) >= 2 else name
         try:
             data = request(_index, source, query)

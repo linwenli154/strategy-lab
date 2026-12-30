@@ -43,7 +43,10 @@ def followup_tasks(run):
         # original question, private excerpts and model prose never do.
         from joint_seat_sources import _focus
         terms = _focus(question)
-        missing = [word for word in _focus(amendment["seat_gaps"]) if word not in terms]
+        gaps = amendment["seat_gaps"]
+        if amendment.get("seat_issues"):
+            gaps += " " + amendment["seat_issues"]
+        missing = [word for word in _focus(gaps) if word not in terms]
         if terms:
             chosen[0] = ("追问重点 · " + "、".join(terms[:3]), " ".join(terms[:4]), "")
         if missing:

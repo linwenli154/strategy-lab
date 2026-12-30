@@ -37,11 +37,15 @@ def _lookup(trace, prefix, sources):
     error = _text(get('error'))
     if prefix and not (query or leads or read or rule or error):
         return []
+    if prefix and prefix + "plan" in trace and not get("plan") and not get("selected") and not error:
+        return ["未触发新查询或补读"]
     title = {'': '初次检索', 'retry_': '选读补查', 'more_': '分析补查', 'challenge_': '讨论补查'}[prefix]
     lines = [' · '.join(filter(None, (title, query or '未记录检索词', rule)))]
     if terms := get("terms"):
         lines.append("用于筛选的主题词　" + "、".join(map(_text, terms)))
-    for event in get("index_events") or []:
+    if prefix and prefix+"plan" in trace:
+        lines.append("补读取得原文" if read else "已选择，未取得原文" if get("selected") else "仅查到候选，未补读" if leads else "未获候选")
+    for event in [*(get("index_events") or []), *(get("read_events") or [])]:
         lines.append("  " + _text(event))
     selected = {n for n in get('selected') or [] if type(n) is int}
     for index, row in enumerate(leads, 1):
@@ -86,6 +90,8 @@ def seat_records(run):
         lines = _lookup(trace, '', sources)
         for prefix, label, field, title in (('', '分析决定', 'opinion', '独立观点'),
                                             ('challenge_', '讨论决定', 'challenge', '交叉讨论')):
+            if prefix and trace.get("responds_to"):
+                lines.append("回应对象　" + _text(trace["responds_to"]))
             if statement := _text(trace.get(field)):
                 lines.append('\n' + title + '　' + statement)
             elif field in trace:

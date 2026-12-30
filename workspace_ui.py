@@ -1131,8 +1131,65 @@ def _launch(p, running):
     if blocked and not run.get('joint'):
         st.info(blocked)
     if st.button(label, key='retry_' + p['id'], type='primary', disabled=bool(blocked) or (local and not p['material_consent'])):
+        if run.get('full_followup'):
+            _stage_full_followup(p, run['question'])
+            return
         start_research(p, p.get('submitted_question'), consent=p.get('material_consent', False))
         st.rerun()
+
+
+def _stage_full_followup(p, question):
+    from joint_followup import plan
+    try:
+        preview = plan(p, question)
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    key = 'followup_preview_' + p['id']
+    st.session_state[key] = (uuid4().hex, st.session_state.get('workspace_visitor'), preview)
+    st.rerun()
+
+
+def _confirm_followup(p, key, blocked):
+    """A preview is session-only, never a persisted job or permission to retry."""
+    from joint_followup import begin
+    from joint_runtime import capacity_message
+    from joint_visitor_quota import _LIMIT
+    from joint_search import LIMITS
+    run = p['run']
+    token, visitor, preview = st.session_state[key]
+    if (preview['project'] != p['id'] or preview['run'] != run['id']
+            or preview['seal'] != run['joint'].get('seal') or preview['data'] != p['data_version']
+            or visitor != st.session_state.get('workspace_visitor')):
+        st.session_state.pop(key, None)
+        st.warning('研究状态已变更。上一次确认已取消，未发出请求。')
+        return
+    with st.container(border=True):
+        st.write('**完整研究待确认** · ' + preview['reason'])
+        st.text('研究对象　' + preview['target'])
+        st.text(preview['question'])
+        if preview['parent']:
+            st.caption(f"第 {preview['version']} 版的公开摘要、意见和质疑仅供理解问题。本轮重新取证，不沿用旧票或附件。")
+        else:
+            st.caption('本轮单独研究，不引用上版内容、旧票或附件。')
+        terms = (f"六席各自检索、选读和讨论，计划 31 次模型调用。首次发送占今日 {_LIMIT} 次完整研究中的 1 次。"
+                 f"公开查阅与其他研究共用每日 {LIMITS['visitor_daily_limit']} 次额度。"
+                 if preview['autonomous'] else '六席重新检索、分析和讨论。')
+        st.caption(terms + f"单轮上限 {preview['calls']} 次模型调用、{preview['price']:.2f} 美元，按实际用量扣平台额度。")
+        if st.button('确认开始完整研究', key='confirm_full_' + token, type='primary', disabled=bool(blocked)):
+            st.session_state.pop(key, None)
+            if notice := capacity_message():
+                st.warning('未发出请求。' + notice)
+                return
+            try:
+                begin(p, preview)
+            except ValueError as exc:
+                st.warning(str(exc))
+                return
+            st.rerun()
+        if st.button('取消本次研究', key='cancel_full_' + token):
+            st.session_state.pop(key, None)
+            st.rerun()
 
 
 def _followup(p, running):
@@ -1145,6 +1202,10 @@ def _followup(p, running):
     cloud = not running and j.get('route') == 'cloud'
     blocked = capacity_message() if cloud else ''
     from joint_refresh import followup_base, start as start_review
+    from joint_followup import intent
+    preview_key = 'followup_preview_' + p['id']
+    if not cloud:
+        st.session_state.pop(preview_key, None)
     base = followup_base(p) if cloud and j.get('auto_review') else None
     short_blocked = capacity_message(refresh=True) if base else ''
     if base and blocked and not short_blocked:
@@ -1160,7 +1221,9 @@ def _followup(p, running):
         if base:
             st.caption(f'追问 {base["joint"]["target"]} 时，沿用第 {base["joint"]["version"]} 版的公开原文与讨论摘要，'
                        '补查后由主笔修订、六席重新复审，最多 7 次模型调用，按实际用量扣平台额度。'
-                       '更换对象或期间会另做完整研究，首次调用占 1 次名额。')
+                       '要求重新取证、独立研究或更换范围时，会先确认完整研究的费用和名额。')
+        elif cloud and j.get('auto_review') and not reuse:
+            st.caption('本轮没有可直接复审的公开底稿。发送后先确认完整研究的范围、费用和名额。')
         elif cloud:
             st.caption('本轮没有可直接复审的公开底稿。发送问题会发起完整研究，'
                        '首次调用占 1 次名额，按实际用量扣平台额度。')
@@ -1179,19 +1242,25 @@ def _followup(p, running):
             st.caption(hold_reason())
         if mode=='更新报告':
             st.caption('答复会加入待审稿。未重新通过会签前，正式版保持不变。')
+    if preview_key in st.session_state:
+        _confirm_followup(p, preview_key, blocked)
     question = st.chat_input('继续追问这个研究…', key='followup_' + p['id'],
                              disabled=running or (bool(short_blocked) if base else bool(blocked))
                              or (local and not p.get('material_consent')))
     if question:
+        st.session_state.pop(preview_key, None)
         if base:
             if followup_base(p, question) is base:
                 if start_review(p, base, question):
                     st.rerun()
                 st.error(p['workspace_error'])
                 return
+        if cloud and j.get('auto_review') and (not reuse or intent(question)):
             if blocked:
-                st.warning('问题未匹配上版的对象或期间，需要完整研究，未发出请求。' + blocked)
+                st.warning('这次追问需要完整研究，未发出请求。' + blocked)
                 return
+            _stage_full_followup(p, question)
+            return
         if linked:
             try:
                 sent=ask_or_hold(p,question,remaining,mode=mode)
@@ -1419,7 +1488,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.49.2">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.50.0">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

@@ -1,8 +1,8 @@
 """Per-seat public research, with replayable choices and no hidden model calls.
 
 Search, selection, independent evaluation and cross examination each belong
-to their calling seat. A follow-on search may use an explicit ranking policy
-chosen by that seat. No absent response is replaced with a synthetic choice.
+to their calling seat. New runs require explicit title choices. Only old records
+retain the original ranking protocol. No absent response is replaced with a synthetic choice.
 """
 
 import json
@@ -137,6 +137,9 @@ def prompt(run, phase, i):
     if j.get("context"):
         head += "前文仅供理解，不作证据：" + engine.clean(j["context"], 330) + "\n"
     ids = []
+    if j.get("seat_protocol") == 2 and phase != "表决":
+        from joint_seat_rounds import compose
+        return compose(run, phase, i, head)
     if phase == "检索":
         text = (
             f"根据问题自己制定公开检索方向。可核实{goal}，也可另选更合适的问题。"
@@ -153,7 +156,16 @@ def prompt(run, phase, i):
             [sid for sid in engine._ref_ids(j["draft"]) if sid in pub["visible"]],
             pub["visible"],
         )
+        if j.get("seat_protocol") == 2:
+            trace = j["seat_traces"][i]
+            ordered = _unique(trace.get("challenge_read", []), trace.get("more_read", []), ordered)
         request = ballot_prompt(j)
+        if j.get("seat_protocol") == 2:
+            from joint_seat_rounds import _gap_note
+            if note := _gap_note(trace):
+                request += "\n本人关键缺口与补读编号：" + note + "。若有直接依据，务必在观点中引用对应的新原文并明确回答该缺口，不足时直说。"
+        if j.get("seat_protocol") == 2 and trace.get("challenge_read"):
+            request += "\n请核对你本人为争议选读的新增材料，据此复核或修正观点，仍按指定格式回答。"
         if options:
             request += (
                 "\n请选择能支撑你自己意见的引文。第二行必须保留“观点”和一个W编号。"
@@ -253,7 +265,7 @@ def prompt(run, phase, i):
     return messages, ids
 
 
-def _get(session, run, operation, *args):
+def _get(session, run, operation, *args, **kwargs):
     from research_tasks import remaining_request_seconds, publish_request_progress
 
     remaining_request_seconds()
@@ -262,7 +274,7 @@ def _get(session, run, operation, *args):
     token = publish_request_progress("search", "started")
     rows = []
     try:
-        rows = operation(session, run["joint"]["target"], *args)
+        rows = operation(session, run["joint"]["target"], *args, **kwargs)
         return rows, "" if rows else "没有符合条件的可读资料"
     except ServiceError as exc:
         # This function wraps public search and reads only. Provider/billing
@@ -290,7 +302,7 @@ def _find(session, run, t, prefix, query):
         return []
     session.index_events = []
     leads, err = _get(session, run, web.discover, query)
-    t[prefix + "index_events"] = session.index_events[:10]
+    t[prefix + "index_events"] = session.index_events[:24]
     t[prefix + "terms"] = list(web._focus(query))
     t[prefix + "error"] = err
     return leads
@@ -301,7 +313,11 @@ def _read(session, run, t, prefix):
     if not chosen:
         return []
     query = t["more_query" if prefix == "more_" else prefix + "query"]
-    rows, err = _get(session, run, web.read, query, leads, chosen)
+    session.index_events = []
+    options = {"max_choices": 3} if len(chosen) == 3 and run["joint"].get("seat_protocol") == 2 else {}
+    rows, err = _get(session, run, web.read, query, leads, chosen, **options)
+    if run["joint"].get("seat_protocol") == 2:
+        t[prefix + "read_events"] = session.index_events[:24]
     urls = {leads[k - 1]["url"] for k in chosen}
     out = []
     for row in rows[: len(chosen)]:
@@ -491,14 +507,17 @@ def step(run, client, searcher):
     j = run["joint"]
     session = getattr(searcher, "seat_session", searcher)
     phase = _STAGES[j["phase"]]
-    if _step(run, client, session, phase, j["pos"]) is not False:
+    advance = _step
+    if j.get("seat_protocol") == 2:
+        from joint_seat_rounds import advance
+    if advance(run, client, session, phase, j["pos"]) is not False:
         engine._move(j, run)
     run["revision"] += 1
 
 
 def _link(run, t, prefix, seen):
     selected, leads, read = (t[prefix + k] for k in ("selected", "leads", "read"))
-    if prefix:
+    if prefix and run["joint"].get("seat_protocol") != 2:
         excluded = {s["url"] for s in run["sources"] if s["id"] in seen}
         if selected != _by_rule(leads, t[prefix + "rule"], excluded):
             return False
@@ -526,6 +545,10 @@ def valid(run):
         or run["metrics"]["model_calls"] != len(j["calls"]) + 6
     ):
         return False
+    modern = j.get("seat_protocol") == 2
+    entry = _entry
+    if modern:
+        from joint_seat_rounds import entry, linked, select
     for i, t in enumerate(j["seat_traces"]):
         seat = j["roster"][i]
         if (
@@ -533,7 +556,8 @@ def valid(run):
             or t["query"] != _query(t["query_raw"])
             or j["queries"][i] != dict(seat=t["seat"], query=t["query"], fallback=False)
             or j["search_log"][i]["ids"] != t["read"]
-            or t["selected"] != _selector(t["selector"], t["leads"])
+            or t["selected"] != (select if modern else _selector)(t["selector"], t["leads"])
+            or (modern and not linked(run, t))
         ):
             return False
         if "retry_read" in t:
@@ -571,7 +595,7 @@ def valid(run):
             ):
                 return False
             if phase in ("分析", "讨论"):
-                info, item = _entry(run, t, phase, i, t[key], visible)
+                info, item = entry(run, t, phase, i, t[key], visible)
                 if (
                     any(t[k] != v for k, v in info.items())
                     or j["findings" if phase == "分析" else "challenges"][i] != item
@@ -603,6 +627,8 @@ def incomplete(j):
             reasons.append("未独立选读到原文")
         if not t.get("opinion"):
             reasons.append("缺少有依据的独立判断")
+        if j.get("seat_protocol") == 2 and not t.get("responds_to"):
+            reasons.append("没有明确回应其他席位")
         if not t.get("challenge"):
             reasons.append("未提供可引用的讨论意见")
         if "未明确" in (t.get("decision"), t.get("challenge_decision")):
@@ -612,8 +638,11 @@ def incomplete(j):
     return gaps
 
 
-def unresolved_queries(j):
+def unresolved_queries(j, *, docs=None, reviews=()):
     """A failed supplementary search is a factual limit, not an absent seat."""
+    if j.get("seat_protocol") == 2:
+        from joint_seat_rounds import limitations
+        return limitations(j, critical=True, docs=docs, reviews=reviews)
     gaps = []
     for t in j["seat_traces"]:
         for prefix, stage in (("more_", "分析"), ("challenge_", "质询")):
@@ -623,3 +652,9 @@ def unresolved_queries(j):
                     f"{t['seat']} · {stage}补查未取得新依据 · {t[prefix + 'query']}（{reason}）"
                 )
     return gaps
+
+def supplement_limits(j):
+    if j.get("seat_protocol") != 2:
+        return []
+    from joint_seat_rounds import limitations
+    return limitations(j, critical=False)

@@ -7,6 +7,7 @@ Only public index data and unmodified original bytes are cached for this turn.
 from hashlib import sha256
 import re
 from time import monotonic
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import general_discovery as media
@@ -46,8 +47,31 @@ _TERMS = tuple(dict.fromkeys((
     '增长','风险','机会','监管','立法','经营','利润','投资','需求','消费','国际',
     '生产','安全','市场','战略','合作','创新','监管','专利','行业','政策','业务',
     '转型','品牌','产值','产品','数据','营收','收入','应用','落地','出货','量产',
-    '海外','规模','盈利','标准','竞争力','增速','影响','经济','设备','成本','进展')))
+    '海外','规模','盈利','标准','竞争力','增速','影响','经济','设备','成本','进展',
+    '采购','供应商','零部件','原材料','库存','回款','应收账款','产销','经销商','渠道',
+    '产能利用率','毛利率','净利率','净利润','净资产','负债','偿债','资本开支','估值',
+    '市场集中度','价格战','渗透率','替代','壁垒','对手','并购','新业务','出海','关税',
+    '合规','制裁','反垄断','补贴','进出口','出口限制','认证','招标','中标','合同',
+    '试点','产业化','商业模式','制造','自动化','效率','可靠性','性能','测试','研发投入',
+    '能源','能耗','减排','环保','碳排放','可持续','人才','薪酬','劳动力','培训',
+    '利率','通胀','汇率','利息','零售','消费需求','客流','门店','选址','租金')))
 _PATTERN = re.compile('|'.join(map(re.escape, sorted(_TERMS, key=len, reverse=True))))
+_BROAD = frozenset('行业 市场 业务 重点 经济 影响 趋势 进展 发展 数据'.split())
+_GENERAL = frozenset('风险 机会 竞争 挑战'.split())
+# The full noun is never invented from suffixes. Only take an exact,
+# bounded match from the validated title, not a URL, snippet or saved lead.
+_NOUN_END = re.compile(
+    r'(?:平台|体系|框架|管理|规则|机制|系统|中心|项目|试点|基地|集群|服务|协议|'
+    r'标准|规范|模式|成本|规模|生态|技术|应用|工程|工艺|设备|材料|器件|部件|'
+    r'制造|供货|交付|产线|工厂|算法|算力|设施|网络|产业|结构件|组件|租赁|'
+    r'产能|产量|出货量|增长率|普及率|占比|储能|测试|协同|效率|产值)$')
+_PRIVATE_NOUN = re.compile(
+    r'个人|名字|姓名|联系方式|身份|证件|地址|住处|住所|财产|个人|保密|私有|'
+    r'口令|密文|编号|档案|花名册|授权码|合同号|验证|指令|敏感|地址|账号|帐户|名单')
+_REGULATION = frozenset('监管 立法 合规 反垄断 政策 制裁 关税 出口管制 出口限制 补贴'.split())
+_INDUSTRY = frozenset('技术 研发 产能 量产 生产 交付 产量 安全 标准 试点 产业化 应用 落地 '
+                      '自动化 认证 可靠性 测试 能源 能耗 减排 环保 碳排放 人才 就业 劳动力'.split())
+_CHANNELS = {'cns':'中国新闻网', 'cctv':'央视网', 'finance':'每日经济新闻'}
 
 
 _PREAMBLE = re.compile(
@@ -138,35 +162,92 @@ def topic_for(question):
     return media._public_name(name)
 
 
-def _focus(keywords):
+def _keyword_text(keywords):
     if isinstance(keywords, (tuple, list)):
         keywords = ' '.join(t[:120] for t in keywords[:8] if isinstance(t, str))
-    if not isinstance(keywords, str):
-        return ()
-    return tuple(dict.fromkeys(_PATTERN.findall(keywords[:500])))[:8]
+    if (not isinstance(keywords, str) or _PRIVATE.search(keywords)
+            or search._UNSAFE.search(keywords)
+            or re.search(r'(?i)机密|保密|密码|密钥|令牌|api.?key|sk-|bearer|\d{7,}',keywords)):
+        return ''
+    return keywords[:500]
+
+
+def _focus(keywords):
+    text = re.sub(r'替代(?:解释|假设|论证)', ' ', _keyword_text(keywords))
+    return tuple(dict.fromkeys(_PATTERN.findall(text)))[:8]
+
+
+def _title_term(target, name, keywords, common_leads):
+    """Allow at most one extra topical term grounded in the current public index."""
+    text = _keyword_text(keywords)
+    if not text or _PRIVATE_NOUN.search(text):
+        return '', ''
+    explicit = text.replace(name, ' ')
+    tokens = re.findall(r'[\u4e00-\u9fff]+', explicit + ' ' + _PATTERN.sub(' ', explicit))
+    words = [w for w in dict.fromkeys(tokens) if 4 <= len(w) <= 8 and _NOUN_END.search(w)
+             and len(_PATTERN.sub('',w)) >= 2 and not _UNRESOLVED.search(w)
+             and w not in name and media._public_name(w)]
+    if not words:
+        return '', ''
+    for item in common_leads:
+        route = originals._route(item['url'])
+        title = item['title']
+        if (not route or not originals._plain(title) or not originals._mentions(title, name)
+                or _PRIVATE.search(title) or _PRIVATE_NOUN.search(title)
+                or originals.seat_scope(target,route[1]) != name):
+            continue
+        for word in words:
+            start = title.find(word)
+            if start >= 0 and media._public_name(f'{name} {word}'):
+                return title[start:start+len(word)], route[0]
+    return '', ''
+
+
+def _direction(name, terms, *, title_term=''):
+    """Route only pre-approved facets, keeping the full public name intact."""
+    facets = [title_term] if title_term else []
+    priority = lambda t: (t in _BROAD, len(terms)>2 and t in _GENERAL)
+    for t in sorted(terms, key=priority):
+        if t not in _TERMS or t in name or any(t in x or x in t for x in facets):
+            continue
+        if media._public_name(' '.join((name, *facets, t))):
+            facets.append(t)
+        if len(facets) == 2:
+            break
+    # Single-facet requests retain their existing business-index route.
+    channel = 'finance'
+    if len(facets) == 2:
+        if _REGULATION.intersection(facets):
+            channel = 'cns'
+        elif facets[0] in _INDUSTRY or facets[1] in _INDUSTRY:
+            channel = 'cctv'
+    return channel, ' '.join((name, *facets)) if facets else ''
 
 
 def _requester(searcher):
     turn = uuid4().hex
     end, calls = monotonic() + search._MAX_SECONDS, 0
 
-    def request(func, *args):
+    def request(func, *args, event=''):
         nonlocal calls
         left = end - monotonic()
         if left < 0.05 or calls >= search.LIMITS['max_search_calls']:
             raise ServiceError('本次公开查阅已到上限。', code='lookup_limit')
         calls += 1
         with search.metered_request('public-originals', searcher._visitor, turn, 'search', search.LIMITS):
+            if event:
+                searcher.index_events.append(event)
             return func(*args, timeout=min(8, left))
 
     return request
 
 
-def _key(target, terms, leads):
+def _key(target, keywords, leads):
     # Different reviewers can share a normalized topic while receiving
     # different editions or orderings during a live index update.
     from joint_engine import digest
-    return sha256(target.encode('utf-8')).hexdigest(), terms, digest(leads)
+    return (sha256(target.encode('utf-8')).hexdigest(),
+            sha256(_keyword_text(keywords).encode('utf-8')).hexdigest(), digest(leads))
 
 
 def _directory(searcher, target, name, focus):
@@ -185,6 +266,8 @@ def _directory(searcher, target, name, focus):
         return []
     if (company, target) in searcher._media and ('directory', scope) not in searcher._cache:
         return []
+    if ('directory', scope) in searcher._cache:
+        searcher.index_events.append(f"本轮索引复用 · 官方目录 · {name}")
     rows = searcher(target, focus or '主营业务', directory_only=True)
     return [dict(title=r['title'], url=r['url'], publisher=r['publisher'], published=r['published_at'])
             for r in rows if originals._plain(r['title']) and search.original_url(r['url'])]
@@ -229,12 +312,12 @@ def discover(searcher, target, keywords):
     """A fresh topic-specific index search plus reusable general index pages."""
     if not isinstance(searcher, search.SearchSession) or not searcher._public_search:
         return []
+    searcher.index_events = []
     name = topic_for(target)
     if not name:
         return []
     terms = _focus(keywords)
     focus = ' '.join(terms)
-    searcher.index_events = []
     official = _directory(searcher, target, name, focus)
     if official:
         searcher.index_events.append(f"官方目录匹配 · {name} · {len(official)} 条")
@@ -248,16 +331,43 @@ def discover(searcher, target, keywords):
             searcher._seat_choices = {}
             searcher._seat_originals = {}
             searcher._seat_index_errors = {}
+            searcher._seat_denials = set()
+
+        def query(func, *args, mode):
+            channel = _CHANNELS['finance' if len(args)==1 else args[0]]
+            host = finance._HOST if len(args)==1 else media._INDEXES[args[0]][0]
+            if host in searcher._blocked_addresses:
+                searcher.index_events.append(f"地址未通过校验 · {channel} · 本轮暂停")
+                raise ServiceError('目录地址不可用。',code='network_error')
+            if channel in searcher._seat_denials:
+                searcher.index_events.append(f"本轮该目录暂停查阅 · {channel}")
+                raise ServiceError('本轮该公共目录暂不可用。', code='network_error')
+            event = f"{mode} · {channel} · {args[-1]}"
+            start = len(searcher.index_events)
+            try:
+                return request(func, *args, event=event)
+            except ServiceError as exc:
+                if exc.code == 'official_address':
+                    searcher._blocked_addresses.add(host)
+                    searcher.index_events[start:] = [f"地址未通过校验 · {channel} · 本轮暂停"]
+                    # Treat this provider as unavailable, not the whole
+                    # discovery. Do not retry or connect to another address.
+                    raise ServiceError('目录地址不可用。',code='network_error') from exc
+                if len(searcher.index_events) > start and searcher.index_events[start] == event:
+                    searcher.index_events[start] = event + ' · 未取得目录'
+                if exc.http_status in (401,403,429,451):
+                    searcher._seat_denials.add(channel)
+                raise
 
         def common(func, *args):
             key = (func, args)
-            channel = "每日经济新闻" if func is finance._index else ("中国新闻网" if args[0]=="cns" else "央视网")
+            channel = _CHANNELS['finance' if len(args)==1 else args[0]]
             if key not in searcher._seat_indexes:
                 if searcher._seat_index_errors.get(key, 0) >= 2:
+                    searcher.index_events.append(f"本轮该目录暂停查阅 · {channel}")
                     raise ServiceError('本轮该公共目录暂不可用。', code='network_error')
-                searcher.index_events.append(f"检索 · {channel} · {args[-1]}")
                 try:
-                    raw = request(func, *args)
+                    raw = query(func, *args, mode='检索')
                 except ServiceError as exc:
                     if exc.code in ('network_error', 'timeout', 'joint_search_partial',
                                     'joint_search_http', 'request_deadline_exceeded', 'service_error'):
@@ -273,12 +383,10 @@ def discover(searcher, target, keywords):
                 searcher.index_events.append(f"本轮索引复用 · {channel} · {args[-1]}")
             return searcher._seat_indexes[key]
 
-        def specific(func, subject):
-            # Only allowlisted terms, never raw model output.
-            word = next((w for w in terms if w not in subject), '')
-            scoped = media._public_name(f'{subject} {word}'.strip()) or subject
-            searcher.index_events.append(f"定向检索 · 每日经济新闻 · {scoped}")
-            return request(func, scoped)
+        def specific(func, *args):
+            # The index must see this reviewer's actual intent. Parse its
+            # response against the subject, not an exact multi-word title.
+            return query(func, *args[:-1], scoped, mode='定向检索')
 
         domestic = (not name.startswith('中国') and re.search('中国|国内|全国', target)
                     and re.search('行业|产业|市场|赛道', target))
@@ -286,9 +394,32 @@ def discover(searcher, target, keywords):
         # Media results alone cannot establish a ticker/name pair.
         targeted, basic, other = [], [], []
         if not code:
-            targeted = finance.discover(qualified, focus, request=specific, limit=8)
+            # Ground a possible extra term only in public, same-subject titles
+            # resolved by this turn's authorized publisher requests. Reuse the
+            # original dispatch budget even if none of the static terms match.
             basic = media.discover(name, focus, request=common, limit=10)
-            other = finance.discover(qualified, focus, request=common, limit=8) if terms else []
+            _, preset = _direction(name, terms)
+            if preset or (finance._index, (qualified,)) in searcher._seat_indexes:
+                other = finance.discover(qualified, focus, request=common, limit=8)
+            extra, publisher = _title_term(target, name, keywords, basic + other)
+            if extra:
+                searcher.index_events.append(f"题名核对 · {publisher} · {extra}")
+            channel, scoped = _direction(name, terms, title_term=extra)
+            if scoped:
+                trace = {}
+                if channel == 'finance':
+                    targeted = finance.discover(name, focus, request=specific, limit=8, trace=trace)
+                else:
+                    targeted = media.discover(name, focus, request=specific, limit=8, channel=channel, trace=trace)
+                if any('条，匹配' in status for status in trace.values()):
+                    searcher.index_events.append(f"定向目录匹配 · {_CHANNELS[channel]} · {len(targeted)} 条")
+                elif '页面格式变化' in trace.values():
+                    searcher.index_events.append(f"定向目录格式变化 · {_CHANNELS[channel]}")
+            elif not preset and not other:
+                other = finance.discover(qualified, focus, request=common, limit=8)
+        else:
+            extra = ''
+        ranking_terms = (*terms,extra) if extra else terms
         pool = {}
         for group, bonus in ((targeted, 1), (basic, 0), (other, 0)):
             for pos, lead in enumerate(group):
@@ -297,7 +428,7 @@ def discover(searcher, target, keywords):
                 if (not route or url in pool or not originals._plain(title)
                         or not originals.seat_scope(target, route[1])):
                     continue
-                score = (sum(t in title for t in terms), bonus, -pos, route[1])
+                score = (sum(t in title for t in ranking_terms), bonus, -pos, route[1])
                 pool[url] = (score, dict(title=title, url=url, publisher=route[0],
                                          published=route[1].isoformat()))
         # A generic annual bulletin is only a lead. Rank it below a specific
@@ -307,8 +438,15 @@ def discover(searcher, target, keywords):
                    and name not in searcher._cache.get(item['url'], {}).get('text', '')]
         early = [item for item in official if item not in delayed]
         ranked = [row for _,row in sorted(pool.values(), key=lambda pair: pair[0], reverse=True)]
-        found = early + ranked[:8-len(official)] + delayed
-        key = _key(target, terms, found)
+        # Keep a representative of each publisher, then fill by relevance.
+        representatives = {}
+        for item in ranked:
+            representatives.setdefault(item['publisher'],item)
+        room = max(0, 8-len(official))
+        kept = list(representatives.values())[:room]
+        kept.extend([item for item in ranked if item not in kept][:room-len(kept)])
+        found = early + [item for item in ranked if item in kept] + delayed
+        key = _key(target, keywords, found)
         if len(searcher._seat_choices) >= 32:
             searcher._seat_choices.pop(next(iter(searcher._seat_choices)))
         searcher._seat_choices[key] = [dict(r) for r in found]
@@ -326,7 +464,7 @@ def _safe_lead(row):
 
 
 def _chosen(searcher, target, keywords, leads, indices):
-    key = _key(target, _focus(keywords), leads)
+    key = _key(target, keywords, leads)
     choices = getattr(searcher, '_seat_choices', {})
     current = choices.get(key)
     if current is None:
@@ -349,20 +487,35 @@ def _article(searcher, request, target, focus, url):
     try:
         cache = searcher._seat_originals
         if url not in cache:
-            raw = request(originals.read_article, url)
+            host = urlsplit(url).hostname
+            if host in searcher._blocked_addresses:
+                searcher.index_events.append(f"地址未通过校验 · {host} · 本轮暂停")
+                return None
+            start = len(searcher.index_events)
+            try:
+                raw = request(originals.read_article, url, event=f"选读原文 · {url}")
+            except ServiceError as exc:
+                if exc.code != 'official_address':
+                    raise
+                searcher._blocked_addresses.add(host)
+                searcher.index_events[start:] = [f"地址未通过校验 · {host} · 本轮暂停"]
+                return None
             if len(cache) >= 18:
                 cache.pop(next(iter(cache)))
             cache[url] = raw
+        else:
+            searcher.index_events.append(f"本轮原文复用 · {url}")
         return originals.parse_article(url, cache[url], target, focus, seat=True)
     finally:
         searcher._lock.release()
 
 
-def read(searcher, target, keywords, leads, indices):
+def read(searcher, target, keywords, leads, indices, *, max_choices=2):
     """Read selected positions only. Revalidate an interrupted turn against the index."""
     if (not isinstance(searcher, search.SearchSession) or not searcher._public_search
             or not isinstance(leads, list) or not isinstance(indices, (tuple, list))
-            or not 1 <= len(indices) <= 2 or not 1 <= len(leads) <= 8
+            or type(max_choices) is not int or max_choices not in (2,3)
+            or not 1 <= len(indices) <= max_choices or not 1 <= len(leads) <= 8
             or not all(type(i) is int and 1 <= i <= len(leads) for i in indices)
             or len(set(indices)) != len(indices) or not topic_for(target)
             or not all(_safe_lead(r) for r in leads)
@@ -376,8 +529,11 @@ def read(searcher, target, keywords, leads, indices):
         url = lead['url']
         try:
             if search.original_url(url):
+                cached = url in searcher._cache
                 row = next(iter(searcher(target, focus or '主营业务', limit=1, selected_url=url)), None)
                 if row and row['url'] == url:
+                    mode = '本轮原文复用' if cached else '选读原文'
+                    searcher.index_events.append(f"{mode} · {url}")
                     row['directory_binding'] = _binding(target,row)
             else:
                 row = _article(searcher,request,target,focus,url)

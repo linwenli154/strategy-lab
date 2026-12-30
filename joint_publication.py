@@ -313,6 +313,8 @@ def _check(run, *, interrupted=False):
         or any(len(j[group]) != (0 if refresh else 6) for group in ("queries", "findings", "challenges", "search_log"))
     ):
         return None
+    if "seat_protocol" in j and (type(j["seat_protocol"]) is not int or j["seat_protocol"] != 2 or j.get("autonomous") != 1):
+        return None
     if any(k in j for k in ("autonomous", "read_calls", "seat_traces")):
         from joint_autonomous import valid
         if not valid(run):

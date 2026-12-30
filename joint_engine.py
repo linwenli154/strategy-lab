@@ -85,7 +85,8 @@ def _source(run, row):
     for s in run["sources"]:
         if s.get("url") == url and _excerpt(s) == excerpt:
             return s["id"]
-    if len(run["sources"]) >= (24 if run.get("joint", {}).get("autonomous") == 1 else 18):
+    j = run.get("joint", {})
+    if len(run["sources"]) >= (30 if j.get("seat_protocol") == 2 else 24 if j.get("autonomous") == 1 else 18):
         return None
     sid = "S" + str(1 + max([int(s["id"][1:]) for s in run["sources"]] or [0]))
     run["sources"].append(
@@ -494,7 +495,7 @@ def _selection(run):
         revision.update(autonomous=j["autonomous"], read_calls=j["read_calls"],
                         seat_traces=j["seat_traces"],
                         directory_origins=[s.get("directory_binding") for s in run["sources"]])
-    for key in ("web_writer", "web_guidance", "held_edition"):
+    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol"):
         if key in j:
             revision[key] = j[key]
     if "opinion_protocol" in j:

@@ -476,6 +476,10 @@ def appendix(run):
     if report and report.get("synthesis"):
         result = report["synthesis"]
         rows.extend(result["gaps"])
+        if "limits" in result:
+            rows.extend(item for item in result["incomplete"] if item not in rows)
+            if result["limits"]:
+                rows.append(f"另有 {len(result['limits'])} 项补查局限，详见报告中的「补查局限」。")
         rows.extend(r["seat"] + " " + r["issue"] for r in result["rows"] if "issue" in r)
         if result["ready"] and run.get("status") == "partial":
             rows.append("保留首次运行记录。本次按原文重新核对各席意见，原始回执及整稿票未变。")
@@ -509,8 +513,12 @@ def appendix(run):
         for field in ("findings", "challenges"):
             if i < len(j[field]):
                 item = j[field][i]
+                intervention = "独立意见" if field == "findings" else "回应 " + (item.get("target") or "")
+                if (field == "challenges" and j.get("autonomous") == 1
+                        and j.get("seat_protocol") == 2 and not item.get("target")):
+                    intervention = "讨论"
                 text.append(
-                    ("独立意见" if field == "findings" else "回应 " + item["target"])
+                    intervention
                     + "　"
                     + (item["text"] or "没有完整答复")
                     + ("（" + item["issue"] + "）" if item["issue"] else "")
@@ -850,7 +858,7 @@ def meeting(p):
             st.text(public_text(report["summary"]))
         for pos, part in enumerate(report["sections"]):
             highlight = "六席意见综合与分歧" if report.get("synthesis") else _VOTE_TITLE
-            expanded = part["title"] == highlight or (pos == 0 and first_is_summary)
+            expanded = part["title"] in (highlight, "影响交付的关键缺口", "补查局限") or (pos == 0 and first_is_summary)
             with st.expander(public_text(part["title"]), expanded=expanded):
                 if part["title"] == _VOTE_TITLE:
                     st.markdown(public_text(part["text"]))

@@ -86,6 +86,7 @@ def _index(name, *, timeout):
 def _rank(rows, name, terms):
     from general_discovery import _UNSAFE
     from general_sources import _mentions
+    short = re.sub(r'(?:股份有限公司|有限责任公司|有限公司|集团|科技|创新)$', '', name)
     seen, titles, results = set(), set(), []
     for row in rows[:8]:
         if not isinstance(row, dict):
@@ -99,8 +100,17 @@ def _rank(rows, name, terms):
             continue
         title = unescape(re.sub(r'<em class="highlight">|</em>', '', title)).strip()
         if (not 3 <= len(title) <= 160 or title in titles or _UNSAFE.search(title)
-                or redact(title) != title or not _mentions(title, name) or _PRICE.search(title)):
+                or redact(title) != title or _PRICE.search(title)):
             continue
+        if not _mentions(title, name):
+            # A short headline can become a lead only with an explicit
+            # full-name match in the index. The original is checked afresh.
+            if len(short) < 2 or short == name or not _mentions(title, short):
+                continue
+            previews = (unescape(re.sub(r'<em class="highlight">|</em>', '', row[k][:600]))
+                        for k in ('digest','content') if isinstance(row.get(k), str))
+            if not any(not _UNSAFE.search(pre) and _mentions(pre, name) for pre in previews):
+                continue
         # Listings without a preview are often video-only. Never use the
         # preview as evidence or pass it to a model.
         has_text = any(isinstance(row.get(k), str) and row[k].strip()

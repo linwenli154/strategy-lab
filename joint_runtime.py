@@ -23,6 +23,8 @@ def _checkpoint(p):
         "id", "input_version", "question", "study", "resume_policy", "sources", "joint",
         "metrics", "joint_recovery", "report",
     ))]
+    if "full_followup" in run:
+        pin.append(run["full_followup"])
     if run.get("ballot_continuation"):
         pin.extend([run["ballot_continuation"], run.get("job_generation"),
                     run.get("config"), p.get("service_binding")])
@@ -137,6 +139,7 @@ def settings():
         estimated_request_usd=0,
         max_cost_usd=_turn_limit(cfg),
         auto_review=review,
+        **({"public_joint_study": 1} if route == "cloud" and _autonomous_service(cfg) else {}),
         **({"opinion_protocol": 1, "opinion_format": 2} if review else {}),
         max_model_calls=32 if review or (route == "local" and getenv("STRATEGY_LOCAL_MLX") == "1") else 25,
         max_tools=9 if review else 6,
@@ -340,6 +343,11 @@ def advance(p, visitor):
         raise ServiceError("旧授权会话已结束，已停止以免重复计费。", code="service_changed")
 
     j = run["joint"]
+    if "full_followup" in run and (
+        not isinstance(run["full_followup"], dict)
+        or run["full_followup"].get("autonomous") is not bool(cloud and _autonomous_study(run, config))
+    ):
+        raise ServiceError("追问的研究方式已更改，未继续发出请求。", code="service_changed")
     # Admit a fresh public study once. Existing sessions keep their original
     # protocol. The 18 logical tool tasks use the same per-GET meter as before.
     if cloud and not active and _autonomous_study(run, config):
@@ -356,7 +364,7 @@ def advance(p, visitor):
             run.update(status="failed", stage="公开查阅暂不可用", error=notice)
             run["revision"] += 1
             return
-        j.update(autonomous=1, read_calls=[])
+        j.update(autonomous=1, seat_protocol=2, read_calls=[])
         run["config"]["max_tools"] = run["resume_policy"]["max_tools"] = 18
     autonomous = j.get("autonomous") == 1
     if autonomous and (not _autonomous_study(run, config)

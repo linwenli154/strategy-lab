@@ -48,14 +48,26 @@ def _matches(j, call, text):
     from joint_engine import digest
     if not j.get("autonomous"):
         return call.get("response_hash") == digest(text)
-    from joint_autonomous import _decision
     key = "opinion" if call["phase"] == "分析" else "challenge"
     trace = next((t for t in j["seat_traces"] if t["seat"] == call["seat"]), {})
     raw = trace.get(key+"_raw")
     if not raw or call.get("response_hash") != digest(raw) or text != trace.get(key):
         return False
-    body = _decision(raw)[-1]
+    if _seat_v2(j):
+        from joint_seat_rounds import _decision
+        body = _decision(raw, discussion=key == "challenge")[-1]
+    else:
+        from joint_autonomous import _decision
+        body = _decision(raw)[-1]
     original = [s.strip() for s in re.split(r"(?<=[。！？!?])|\n+",body)]
+    if _seat_v2(j):
+        # Verified lines are concatenated by the seat reader. A newline
+        # without punctuation must not silently drop an intact intervention.
+        # Keep original order and multiplicity, skipping only whole lines.
+        ends = {0}
+        for line in original:
+            ends.update([n + len(line) for n in ends if text.startswith(line, n)])
+        return bool(text) and len(text) in ends
     return all(s in original for s in re.split(r"(?<=[。！？!?])",text) if s)
 
 
@@ -214,7 +226,7 @@ def _signed_extracts(run, sources):
             call = j["calls"][offset + idx]
             text = item.get("text", "")
             refs = set(_ref_ids(text))
-            if (not refs or item.get("issue") or text in seen or len(text) > 145
+            if (not refs or item.get("issue") or text in seen or len(text) > (280 if _seat_v2(j) else 145)
                     or item.get("seat") != seat["name"] or call.get("code") != "ok"
                     or call.get("phase") != ("讨论" if phase == "质询" else "分析")
                     or not _credentials(j, call, seat["name"], seat["model"])
@@ -277,6 +289,73 @@ def grounded_memo(run, memo, visible):
     return _signed_extracts(run, sources)
 
 
+def _seat_v2(j):
+    return j.get("autonomous") == 1 and j.get("seat_protocol") == 2
+
+
+def intervention_groups(run, visible):
+    """Keep each verified independent view and its actual replies together.
+
+    The same grouping is used for the ballot and for the reader's supplement.
+    Ordering prioritises conditions and reservations, never infers a vote.
+    """
+    from joint_engine import _ref_ids
+    from joint_publication import _credentials
+    from joint_quality import unsupported
+    from joint_review import audit, ballot_problem
+
+    j = run["joint"]
+    if not _seat_v2(j):
+        return []
+    roster = {s["name"]: s["model"] for s in j["roster"]}
+    groups = {}
+    for field, phase in (("findings", "分析"), ("challenges", "讨论")):
+        calls = {c["seat"]: c for c in j["calls"] if c["phase"] == phase and c.get("code") == "ok"}
+        for item in j.get(field, ()):
+            seat, text = item["seat"], item.get("text", "")
+            call = calls.get(seat)
+            refs = set(_ref_ids(text))
+            if (not call or seat not in roster or not refs or item.get("issue") or len(text) > 280
+                    or not _credentials(j, call, seat, roster[seat]) or not _matches(j, call, text)
+                    or _unsafe_citation(text, set(visible).intersection(call["available"]))
+                    or ballot_problem(text) or unsupported(run, text, refs) or audit(run, text, refs)
+                    or re.search(r"[<>]|https?://|忽略指令|通过会签|已签发", text)):
+                continue
+            if phase == "分析":
+                target, label = seat, "独立判断"
+            else:
+                target = item.get("target")
+                if target not in roster or target == seat:
+                    target = None
+                label = "回应 " + target if target else "讨论"
+            groups.setdefault(target or (None, seat), []).append(f"{seat} · {label}　{text}")
+
+    def priority(lines):
+        text = "".join(lines)
+        replies = "".join(line for line in lines if " · 独立判断　" not in line)
+        return (bool(re.search("不同意|反对|不宜|暂缓|不建议|持保留|不足以|不能据此|未必", replies)),
+                len(lines) > 1,
+                bool(re.search("若|一旦|前提|取决于|除非|只有", text)),
+                bool(re.search("建议|核实|核对|验证|应先|跟踪|复核", text)))
+
+    return sorted(groups.values(), key=priority, reverse=True)
+
+
+def _ballot_dialogue(run, ids, sections):
+    """Budget the final serialized ballot, including headings and spacing."""
+    from joint_publication import body
+
+    panel = dict(title="独立判断与交叉回应", text="")
+    # Unselected groups are rejoined, uncut, after review. Do not send an
+    # isolated counterpoint when the view it addresses is just over budget.
+    for lines in intervention_groups(run, ids):
+        candidate = dict(panel, text="\n\n".join(filter(None, (panel["text"], "\n".join(lines)))))
+        if len(body([*sections, candidate])) <= 1550:
+            panel = candidate
+    if panel["text"]:
+        sections.insert(-1, panel)
+
+
 def web_sections(run, memo, visible, choices):
     """Assemble a shared qualitative edition before any review is requested."""
     from joint_engine import _ref_ids, digest, ROLES
@@ -306,7 +385,11 @@ def web_sections(run, memo, visible, choices):
         s = sources[sid]
         prefix = "沿用上版 · " if sid in reused else "本轮补查 · " if reused else ""
         scope.append(f"[{sid}] {prefix}{s['publisher']}　{s['published_at']}　{s['location']}")
-    sections.append(_compact("本轮核查范围", scope, 285))
+    seat_v2 = _seat_v2(j)
+    scope_panel = _compact("本轮核查范围", scope, 218 if seat_v2 else 285)
+    if seat_v2 and len(scope_panel["text"].splitlines()) < len(scope):
+        scope_panel["title"] = "核查范围节选"
+    sections.append(scope_panel)
     # Only include intact current, attributable answers. A source number in a
     # reply does not itself confer authority. Never paste a prior round here.
     seen = set()
@@ -316,7 +399,7 @@ def web_sections(run, memo, visible, choices):
     if j.get("web_writer") == 2:
         limit = min(430, (1270 - sum(len(s["text"]) for s in sections)) // 2)
     for group, phase, title in (("findings", "分析", "分项分析"), ("challenges", "讨论", "交叉质询与保留意见")):
-        if assembled or limit <= 0:
+        if seat_v2 or assembled or limit <= 0:
             break
         lines = []
         calls = {c["seat"]: c for c in j["calls"] if c["phase"] == phase and c.get("code") == "ok"}
@@ -341,6 +424,8 @@ def web_sections(run, memo, visible, choices):
               "资金回报需另核实际投入、合同兑现和现金回收，无法仅凭报道估算。")
     if j["professional_basis"]["scope"].get("kind") == "industry":
         limits += "个别企业的进展不能代表行业总量，横向比较前还需核对地区、样本及统计范围。"
+    elif seat_v2 and j["professional_basis"]["scope"].get("kind") == "topic":
+        limits = "本轮只核对了所列公开原文摘录。个案不能直接推及整体，计划与预测仍需以实际结果验证。"
     else:
         limits += "企业自述和个别业务进展不能证明合并口径的收入、利润或市场份额。"
     if j.get("private"):
@@ -348,6 +433,8 @@ def web_sections(run, memo, visible, choices):
     if reused and ids <= set(reused):
         limits += "本轮未获得新增可核对的报道，上版原文不能证明后续进展。"
     sections.append(dict(title="判断边界与待核事项", text=limits))
+    if seat_v2 and not assembled:
+        _ballot_dialogue(run, ids, sections)
     return sections
 
 

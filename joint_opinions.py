@@ -1075,16 +1075,48 @@ def assess_checked(run):
     if j.get("autonomous") == 1:
         from joint_autonomous import incomplete as missing, unresolved_queries
         incomplete.extend(missing(j))
-        gaps.extend(unresolved_queries(j))
+        gaps.extend(unresolved_queries(j, docs=docs, reviews=rows))
     pub = j["publication"]
     limited = bool(pub.get("qualitative")) or len(pub.get("sections", [])) == 1
+    extra = {}
+    if j.get("autonomous") == 1 and j.get("seat_protocol") == 2:
+        from joint_autonomous import supplement_limits
+        from joint_manuscript import intervention_groups
+
+        # The submitted manuscript and receipts stay sealed. Rejoin any
+        # complete exchanges left out of the ballot for space, with the
+        # same checks and original source numbers, separately from votes.
+        extra["limits"] = list(dict.fromkeys(supplement_limits(j)))
+        extra["discussion"] = []
+        if pub.get("web_report"):
+            from general_sources import verified
+            from joint_engine import _ref_ids
+
+            sent = next((s["text"] for s in pub["sections"] if s["title"] == "独立判断与交叉回应"), "")
+            eligible = {sid for sid, (doc, topics) in docs.items()
+                        if topics is None and verified(doc, j["target"])}
+            indexed = set(pub["opinion_sources"])
+            for lines in intervention_groups(run, eligible):
+                group = "\n".join(lines)
+                if group in sent:
+                    continue
+                # A seat may have read evidence outside the writer's packet.
+                # Index it locally rather than credit it to the ballot.
+                for sid in _ref_ids(group):
+                    if sid not in indexed:
+                        doc = docs[sid][0]
+                        group += f"\n[{sid}] {doc['publisher']}　{doc['published_at']}　{doc['location']}　{doc['title']}\n{doc['url']}"
+                        indexed.add(sid)
+                extra["discussion"].append(group)
     return dict(count=count, ready=count == 6 and not gaps and not (j.get("autonomous") and incomplete), rows=rows, gaps=gaps,
-                incomplete=incomplete, qualitative=limited,
+                incomplete=incomplete, qualitative=limited, **extra,
                 **({"web_report": True} if pub.get("web_report") else {}))
 
 
 def label(result):
     extra = " · 前序有回复未完整" if result.get("incomplete") else ""
+    if result.get("limits"):
+        extra += " · 有补查局限"
     if result["ready"]:
         name = "定性研究简报" if result.get("qualitative") else "综合报告"
         if result.get("web_report"):
@@ -1097,6 +1129,9 @@ def sections(result, decisions):
     """Synthesize by subject and decision, never infer a vote or majority verdict."""
     panels = defaultdict(list)
     pending = list(result["gaps"])
+    seat_v2 = "limits" in result
+    if seat_v2:
+        pending.extend(result["incomplete"])
     for row in result["rows"]:
         if "issue" in row:
             pending.append(row["seat"] + "　" + row["issue"])
@@ -1135,12 +1170,24 @@ def sections(result, decisions):
         block = [topic]
         for (sid, location, _), views in by_quote.items():
             block.append(f"依据 [{sid}] {location}　「{views[0]['quote']}」")
+            if seat_v2 and len({_compact(r["text"]) for r in views}) > 1:
+                block.append("同一依据下的判断与行动条件")
             for r in views:
                 tag = f"〔{r['ref']}〕" if r.get("ref") else ""
                 block.append(f"{r['seat']}　{tag}{r['text']}")
         summary.append("\n\n".join(block))
     if not admitted:
         summary = ["尚无符合原文核对条件的独立意见，以下列出需补查的事项。"]
-    if pending:
+    if pending and not seat_v2:
         summary.append("待补证或核对\n\n" + "\n\n".join(pending))
-    return [dict(title="六席意见综合与分歧", text="\n\n".join(summary))]
+    parts = [dict(title="六席意见综合与分歧", text="\n\n".join(summary))]
+    if seat_v2 and pending:
+        parts.append(dict(title="影响交付的关键缺口", text="\n\n".join(dict.fromkeys(pending))))
+    if result.get("limits"):
+        parts.append(dict(title="补查局限", text="以下事项仍待验证。没有找到新依据，不能据此断定相关说法成立或不成立。\n\n"
+                          + "\n\n".join(result["limits"])))
+    if result.get("discussion"):
+        parts.append(dict(title="独立判断与交叉回应补录",
+                          text="按本轮实际回应对象汇列原话。送审正文未收录的部分不在整稿表决范围内。\n\n"
+                          + "\n\n".join(result["discussion"])))
+    return parts

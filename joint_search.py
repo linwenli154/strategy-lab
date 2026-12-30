@@ -15,7 +15,7 @@ import ssl
 from threading import Lock
 from time import monotonic
 import unicodedata
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -437,6 +437,8 @@ class SearchSession:
         self._lock = Lock()
         self._public_search = False
         self._media = {}
+        self.index_events = []
+        self._blocked_addresses = set()
 
     def enable_public_search(self):
         """Only the authorized public joint route opts into external indexes."""
@@ -570,9 +572,18 @@ class SearchSession:
             kwargs['timeout'] = min(remaining(), kwargs.get('timeout', 8))
             calls += 1
             with metered_request('public-originals', self._visitor, turn, 'search', LIMITS):
+                if directory_only and call is official_request:
+                    label = '官方统计' if industry else '官方披露'
+                    self.index_events.append(f"检索 · {label} · {code or name} · {year} 年")
                 return call(*args, **kwargs)
 
         def transport(url, **kwargs):
+            host = urlsplit(url).hostname
+            if host in self._blocked_addresses:
+                if scoped:
+                    self.index_events.append(f"地址未通过校验 · {host} · 本轮暂停")
+                raise ServiceError('官方来源地址不可用。', code='official_address')
+            start = len(self.index_events)
             # Keep index/html reads small. The annual PDF reader requests an
             # explicit size and still enforces its page and decoded-text limits.
             cap = 8_000_000 if (url.startswith('https://static.cninfo.com.cn/finalpage/')
@@ -583,6 +594,11 @@ class SearchSession:
                     document_reads.add(url)
                 return request(official_request, url, **kwargs)
             except ServiceError as exc:
+                if exc.code == 'official_address':
+                    self._blocked_addresses.add(host)
+                    if scoped:
+                        self.index_events[start:] = [f"地址未通过校验 · {host} · 本轮暂停"]
+                    raise
                 # A single article's socket deadline is distinct from the
                 # enclosing step's deadline. Never retry a POST or a denial.
                 if (exc.code == 'request_deadline_exceeded' and original_url(url)

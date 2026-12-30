@@ -207,6 +207,9 @@ def parse_article(url, html_bytes, target, focus='', *, seat=False):
     if not title or not _plain(title):
         return None
     words = set(re.findall(r'研发|技术|风险|销售|产量|客户|海外|价格|订单|市场|应用|成本|出口|竞争|投资|规模|产品|政策|利润|业务|商业化', focus))
+    if seat:
+        from joint_seat_sources import _focus
+        words.update(_focus(focus))
     hits = []
     for i, paragraph in enumerate(reader.paragraphs[:240]):
         hit = _mentions(paragraph, name)
