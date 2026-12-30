@@ -968,7 +968,10 @@ def _activity(p):
             from joint_publication import review_view
             run = review_view(run)
         if run.get('status') not in ('completed','complete') and run.get('gaps'):
-            st.caption('未完成的原因（研究诊断，不是分析报告）：')
+            if run.get('joint', {}).get('publication', {}).get('web_report'):
+                st.caption('首次运行的诊断记录。按原回复复核后的意见数见研究报告。')
+            else:
+                st.caption('未完成的原因（研究诊断，不是分析报告）：')
             for gap in run['gaps'][-8:]:
                 st.caption(str(gap))
         if run is not p['run'] and run.get('study', {}).get('brief'):
@@ -1186,6 +1189,8 @@ def _remember_note(pid):
 def _discussion(p):
     if p['chat']:
         st.subheader('研究对话')
+        if ((p.get('run') or {}).get('joint') or {}).get('publication', {}).get('web_report'):
+            st.caption('聊天保留当时的研究状态，最新原文核对结果见研究报告。')
         for message in p['chat']:
             with st.chat_message(message['role']):
                 if message['role'] == 'user':
@@ -1332,7 +1337,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.48.2">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.48.3">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

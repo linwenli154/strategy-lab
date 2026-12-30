@@ -1103,6 +1103,8 @@ def sections(result, decisions):
     assigned = next((r["ref"] for r in result["rows"] if r.get("assigned")), "")
     if assigned:
         summary.append(f"送审前统一指定 〔{assigned}〕 为六席独立判断的共同原文依据。各席意见按原话列出，允许不同结论。")
+    elif any(r.get("direct") for r in result["rows"]):
+        summary.append("〔S〕代表直接引用的原文段落，〔W〕代表可选短引。按席位核对所有明示引文，一席多条意见仍只计一次。来源核对不等于认可推断。")
     elif any(r.get("ref", "").startswith("W") for r in result["rows"]):
         summary.append("各席独立选择本版公开原文。〔W〕指向逐字摘录。意见中的推断和建议由该席提出。")
     elif any(r.get("ref") for r in result["rows"]):

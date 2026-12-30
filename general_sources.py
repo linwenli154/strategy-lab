@@ -11,6 +11,7 @@ import re
 import ssl
 from urllib.parse import urlsplit
 
+import general_finance_news as finance_news
 from official_transport import _OfficialDeadline
 from providers import ServiceError, _DeadlineHTTPSConnection, _read_bounded, now
 from reporting import redact
@@ -31,6 +32,7 @@ def _route(url):
                     return publisher, date(*map(int, match.groups()))
                 except ValueError:
                     return None
+    return finance_news.route(url)
 
 
 def accepts_url(url):
@@ -38,6 +40,8 @@ def accepts_url(url):
 
 
 def read_article(url, *, timeout):
+    if finance_news.route(url):
+        return finance_news.read_article(url, timeout=timeout)
     if not accepts_url(url):
         raise ServiceError('原文地址不符合公开报道格式。', code='official_url')
     dest = urlsplit(url)
@@ -91,6 +95,8 @@ class _Paragraphs(HTMLParser):
 
 
 def _body(doc, publisher):
+    if publisher == '每日经济新闻':
+        return finance_news.body(doc)
     if publisher == '央视网':
         # CCTV puts a literal string in an otherwise empty article container.
         # Never interpret JS or execute instructions embedded in media pages.
@@ -189,8 +195,8 @@ def parse_article(url, html_bytes, target, focus=''):
         if len(paragraph) < 24 or not _plain(paragraph):
             continue
         pos = max(paragraph.casefold().find(name.casefold()), 0)
-        begin = max(0, pos - 56) if pos > 155 else 0
-        end = begin + 210
+        begin = max(0, pos - 48) if pos > (88 if publisher == '每日经济新闻' else 155) else 0
+        end = begin + (118 if publisher == '每日经济新闻' else 210)
         part = paragraph[begin:end].strip()
         if len(paragraph) > end:
             finish = max(part.rfind(c) for c in '。？！')
@@ -246,7 +252,6 @@ class ArticleSet:
         self.issue = ''
         self.trace = {}
         self.reads = 0
-        self.rejected = 0
 
     def summary(self):
         errors = {'request_deadline_exceeded': '超时', 'network_error': '连接失败',
@@ -257,7 +262,7 @@ class ArticleSet:
                 return f'网站返回 {code}'
             return errors.get(code, code if '条' in code or code == '页面格式变化' else '暂不可用')
         parts = [label + ' ' + describe(self.trace[key]) for key, label in
-                 [('cns', '中新网'), ('cctv', '央视网')] if key in self.trace]
+                 [('cns', '中新网'), ('cctv', '央视网'), ('nbd', '每日经济新闻')] if key in self.trace]
         parts.append(f'读取 {self.reads} 篇，正文符合条件 {len(self.articles)} 篇')
         if self.issue:
             parts.append(describe(self.issue))
@@ -269,9 +274,15 @@ class ArticleSet:
         from joint_search import _target
 
         if self.leads is None:
-            subject = _target(target, '')[0]
-            self.leads = [r['url'] for r in discover(subject, focus, request=request, limit=9, trace=self.trace)
-                          if _route(r.get('url')) and _scope(target, _route(r['url'])[1])]
+            subject, _, sector, _ = _target(target, '')
+            domestic = sector and re.search('国内|中国|全国', target) and not subject.startswith('中国')
+            basic = discover(subject, focus, request=request, limit=9, trace=self.trace)
+            finance = finance_news.discover(('中国' if domestic else '') + subject, focus,
+                                              request=request, limit=5, trace=self.trace)
+            # Cross publishers early. Prefer sector and business coverage
+            # without revealing the original prompt to any discovery engine.
+            self.leads = [r['url'] for r in basic[:1] + finance[:1] + basic[1:3] + finance[1:] + basic[3:]
+                          if _route(r.get('url')) and _scope(target, _route(r['url'])[1])][:9]
         # Retrieve distinct articles first. Do not call the network six times for
         # the same URL or count syndicated text twice. Bound material per prompt.
         prior = len(self.articles)

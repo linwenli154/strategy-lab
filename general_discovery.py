@@ -143,7 +143,8 @@ def _rank(source, rows, name, query, terms):
         if not isinstance(url, str) or len(url) > 240:
             continue
         article = re.sub(r'^http://', 'https://', url)
-        if not accepts_url(article) or ('.cctv.com/' in article) != (source == 'cctv'):
+        if (not accepts_url(article) or ('.cctv.com/' in article) != (source == 'cctv')
+                or source == 'cns' and not article.startswith('https://www.chinanews.com.cn/')):
             continue
         stamp = re.search(r'/(20\d{2})/(\d{2})[/-](\d{2})/', article)
         title = title.strip()

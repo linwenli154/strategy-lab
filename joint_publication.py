@@ -102,7 +102,7 @@ def freeze(run, memo, visible):
             j["publication"]["opinion_sources"] = [sid for sid in visible if sid in eligible]
             bound = j.get("opinion_format") == 2
             if web_choices:
-                j["publication"].update(web_choices=web_choices, web_report=True)
+                j["publication"].update(web_choices=web_choices, web_report=True, web_format=2)
             rows = {} if web_choices else choices(eligible, visible, bound=bound)
             j["publication"]["quote_choices"] = rows
             if bound and rows:

@@ -614,7 +614,7 @@ class SearchSession:
         def articles():
             from general_sources import ArticleSet
             group = self._media.setdefault(media_key, ArticleSet())
-            if calls > LIMITS['max_search_calls'] - 4 and group.leads is None:
+            if calls > 0 and group.leads is None:
                 return []
             try:
                 return group.collect(question, query, request=request, limit=min(limit, 3))
