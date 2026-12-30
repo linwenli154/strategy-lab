@@ -4,6 +4,7 @@ import re
 from collections import Counter
 
 from joint_engine import ROLES, parse_vote, _selection, digest, signed
+from joint_trace_ui import ordered_calls
 from reporting import redact
 
 
@@ -453,10 +454,11 @@ def appendix(run):
     report = delivery(run) if publication else None
     count = report["yes_count"] if report else _tally(j, j)
     route = "六个本机模型" if j["route"] == "local" else "六家云端模型"
+    requests = len(ordered_calls(j))
     rows = [
         status(run, report),
-        (f"{route} · 有效票 {report['valid_count']}/6 · {len(j['calls'])} 次模型请求"
-         if report else f"{route} · {count}/6 同意 · {len(j['calls'])} 次模型请求"),
+        (f"{route} · 有效票 {report['valid_count']}/6 · {requests} 次模型请求"
+         if report else f"{route} · {count}/6 同意 · {requests} 次模型请求"),
         "审议指纹 " + j["seal"],
         ("会签范围仅限送审正文。专业测算、逐席意见与主笔工作底稿单独列出。"
          if publication else "会签仅表示六席对同一版正文的意见。事实仍须核对原文。"),
@@ -610,13 +612,16 @@ def progress(run):
             return
         st.caption(f"补查 {len(a['log'])}/{len(a['tasks'])}　复审有效票 {_tally(j,j,valid=True)}/6　不沿用旧票")
         return
-    n = len(j["calls"]) + len(j["search_log"])
+    calls = ordered_calls(j)
+    autonomous = j.get("autonomous") == 1
+    n = len(calls) if autonomous else len(calls) + len(j["search_log"])
     total = 31
     review = j.get("review")
     if review:
         n += len(review["log"])
         total += len(review["tasks"]) + 7
-    st.progress(min(1, n / total), text=f"第 {j['version']} 版　{run['stage']}　·　{n}/{total}")
+    unit = "模型请求 " if autonomous else ""
+    st.progress(min(1, n / total), text=f"第 {j['version']} 版　{run['stage']}　·　{unit}{n}/{total}")
     opinions = sum(bool(x["text"]) for x in j["findings"])
     reviews = sum(bool(x["text"]) for x in j["challenges"])
     ballots = _tally(j, j, valid=True)
@@ -629,10 +634,13 @@ def progress(run):
         else:
             updates = f"补查 {len(review['log'])}/{len(review['tasks'])}　新增复算 {len(review['new_checks'])} 项"
         st.caption(f"首稿有效票 {first}/6　{updates}　{rulings}复审有效票 {received}/6")
+    elif autonomous:
+        selected = sum(c.get("code") == "ok" for c in j.get("read_calls", []))
+        st.caption(f"选读回复 {selected}/6　独立回复 {opinions}/6　讨论回复 {reviews}/6　有效表决 {ballots}/6")
     else:
         st.caption(f"独立回复 {opinions}/6　讨论回复 {reviews}/6　有效表决 {ballots}/6")
-    if j["calls"]:
-        last = j["calls"][-1]
+    if calls:
+        last = calls[-1]
         st.text(
             "最近一次　"
             + last["seat"]

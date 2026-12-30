@@ -243,13 +243,18 @@ def joint_study(p, text):
     # Short-name inference sometimes treats question words before “风险” as
     # a company. Keep the earlier subject only for plain follow-up phrases.
     if (old.get('joint', {}).get('route') == 'cloud'
-            and len(prior.get('subjects', [])) == 1 and not pending(prior)
+            and not pending(prior)
             and scope.get('kind') == 'company' and scope.get('origin') == 'inferred'
             and not pending(scope) and not re.search(
                 r'改为|改看|切换|换到|换成|对比|比较|集团|公司|股份|科技|有限|行业|产业|[0-9]{6}', text)
             and re.search(r'哪些|如何|什么|是否|哪个|为何|需要核实|上述|这项|这次|的主要|最重要|个主要',
                           scope.get('label', ''))):
-        return study_for(p, text, selected=dict(prior, origin='inherited'))
+        if len(prior.get('subjects', [])) == 1:
+            return study_for(p, text, selected=dict(prior, origin='inherited'))
+        if prior.get('kind') == 'topic':
+            from joint_refresh import _same_topic, _seat_edition
+            if _seat_edition(old) and _same_topic(old, text):
+                return study_for(p, text, selected=dict(prior, origin='inherited'))
     return study
 
 
@@ -451,6 +456,9 @@ def _reconnect(p):
     previous = run.get('resume_policy') or {}
     try:
         settings = prepare_run_config(cfg)
+        if (run.get('joint', {}).get('autonomous') == 1 and settings['provider'] == 'JointCloud'
+                and settings.get('auto_review') and previous.get('max_tools') == 18):
+            settings['max_tools'] = 18
         if _resume_policy(cfg, settings)['service_digest'] != previous['service_digest']:
             raise ValueError
         for key in _LIMITS:

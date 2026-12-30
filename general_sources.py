@@ -131,6 +131,28 @@ def _scope(target, published):
     return scope[0]
 
 
+def seat_scope(target, published):
+    """Alternative bound for an open question. Keep the legacy binding intact."""
+    from joint_seat_sources import topic_for
+    from joint_search import _CST, _YEAR, _target
+    name = topic_for(target)
+    today = datetime.now(_CST).date()
+    if not name or published > today or ((_target(target, '') or ('', ''))[1]):
+        return ''
+    if _YEAR.search(target) or re.search(r'(近|过去).年', target):
+        # Resolve only the requested dates using the same calendar as the
+        # legacy path. The public topic never substitutes for a requested year.
+        scope = _target(target, str(published.year))
+        if scope:
+            if scope[3] != published.year:
+                return ''
+        elif str(published.year) not in _YEAR.findall(target):
+            return ''
+    elif published.year < today.year - 2:
+        return ''
+    return name
+
+
 def _plain(value):
     from joint_search import _UNSAFE
     return (isinstance(value, str) and not _UNSAFE.search(value)
@@ -159,7 +181,7 @@ def _binding(name, url, title, published, location, excerpt, original):
     return digest(['media-1', name, url, title, published, location, excerpt, original])
 
 
-def parse_article(url, html_bytes, target, focus=''):
+def parse_article(url, html_bytes, target, focus='', *, seat=False):
     from html import unescape
     from joint_engine import clean
 
@@ -167,7 +189,7 @@ def parse_article(url, html_bytes, target, focus=''):
     if not route or not isinstance(html_bytes, bytes) or len(html_bytes) > _LIMIT:
         return None
     publisher, day = route
-    name = _scope(target, day)
+    name = seat_scope(target, day) if seat else _scope(target, day)
     if not name:
         return None
     try:
@@ -234,14 +256,19 @@ def verified(s, target):
     name = _scope(target, published)
     text, title = s.get('excerpt'), s.get('title')
     original, location = s.get('original_hash'), s.get('location')
-    return bool(name and s.get('kind') == '原文摘录' and s.get('original_read') is True
+    def bound(candidate):
+        return (candidate and _mentions(title+' '+text, candidate)
+                and s['article_binding'] == _binding(candidate, url, title, published.isoformat(),
+                                                     location, text, original))
+
+    return bool(s.get('kind') == '原文摘录' and s.get('original_read') is True
                 and s.get('publisher') == publisher and s.get('published_at') == published.isoformat()
                 and _plain(title) and 0 < len(title) <= 100 and _plain(text) and 24 <= len(text) <= 210
-                and s.get('text') == text and _domestic(target, text) and _mentions(title+' '+text, name)
+                and s.get('text') == text and _domestic(target, text)
                 and re.fullmatch(r'公开报道 · 正文第[1-9][0-9]{0,2}段', str(location))
                 and re.fullmatch('[a-f0-9]{64}', str(original)) and s.get('retrieved_at')
                 and digest([url, text]) == s.get('content_hash')
-                and s['article_binding'] == _binding(name, url, title, published.isoformat(), location, text, original))
+                and (bound(name) or bound(seat_scope(target, published))))
 
 
 class ArticleSet:

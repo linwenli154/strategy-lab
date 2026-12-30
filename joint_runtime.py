@@ -91,7 +91,8 @@ def resumable(p):
     if run.get("async_request_outcome_unknown"):
         return False
     if not run["joint"].get("preflight"):
-        return bool(p.get("service_binding") and run.get("config") and not run["joint"].get("calls"))
+        return bool(p.get("service_binding") and run.get("config")
+                    and not run["joint"].get("calls") and not run["joint"].get("read_calls"))
     pin = _checkpoint(p)
     with _LOCK:
         return any(key[1:] == (run["id"], "cloud") and monotonic() - entry[0] <= 900
@@ -143,13 +144,29 @@ def settings():
     )
 
 
-def _create(route, config, visitor):
+def _autonomous_service(config):
+    return (getattr(config, "public_lifetime", False) is True
+            and getattr(config, "auto_review", False) is True
+            and getattr(config, "allow_public", False) is True)
+
+
+def _autonomous_study(run, config):
+    j = run["joint"]
+    return (_autonomous_service(config) and j.get("route") == "cloud"
+            and j.get("auto_review") is True and j.get("opinion_format") == 2
+            and not j.get("private") and "refresh" not in j and "review" not in j
+            and not run.get("ballot_continuation") and not j.get("source_probe_pending")
+            and not any(s.get("joint_upload") for s in run.get("sources", ()))
+            and run["config"].get("max_model_calls") == 32)
+
+
+def _create(route, config, visitor, *, autonomous=False):
     from joint_search import SearchSession
 
     if route == "cloud":
         from joint_provider import make_client
 
-        client = make_client(config)
+        client = make_client(config, autonomous=True) if autonomous else make_client(config)
     else:
         from joint_local import make_client
 
@@ -181,6 +198,26 @@ def explain(code):
     return _NOTICES.get(code, "")
 
 
+def _reading_notice(visitor):
+    """Do not spend six paid planning calls if no web reads are available.
+
+    Admission only checks availability. Physical lookups still use their own
+    atomic reservations, including after another visitor consumes capacity.
+    """
+    from joint_search import LIMITS
+    from service_usage import UsageLedger, _ledger_path
+
+    scope = "public-originals"
+    try:
+        ledger = UsageLedger(_ledger_path(scope, "search"))
+        ledger.check(scope, visitor, "initial-capacity", "search", LIMITS)
+    except ServiceError as exc:
+        if exc.code == "free_rate_limit":
+            return "今日公开查阅次数已用完。北京时间零点重置，未发送模型请求。可先保存问题。"
+        return "暂时无法核对公开查阅次数，未发送模型请求。请稍后重试。"
+    return ""
+
+
 def capacity_message(*, refresh=False):
     """Read-only hint. Admission on the worker remains authoritative."""
     route, cfg = _resolve()
@@ -188,7 +225,7 @@ def capacity_message(*, refresh=False):
         return ""
     from joint_provider import availability
 
-    slots = 7 if refresh else (32 if getattr(cfg, "auto_review", False) else 25)
+    slots = 7 if refresh else (31 if _autonomous_service(cfg) else 32 if getattr(cfg, "auto_review", False) else 25)
     code = availability(cfg, slots)
     if code in ('expired', 'key_invalid'):
         return '六模型服务授权暂不可用。可先选择「仅创建项目」保存问题，已有报告仍可下载。'
@@ -202,6 +239,8 @@ def capacity_message(*, refresh=False):
         try:
             if visitor and not quota.available(visitor):
                 return explain("visitor_limit")
+            if visitor and _autonomous_service(cfg):
+                return _reading_notice(visitor)
         except CloudError as exc:
             return explain(exc.code)
     return explain(code)
@@ -296,9 +335,36 @@ def advance(p, visitor):
     if continuing and not active:
         if not grant or now - grant[0] > 900 or grant[1:] != (epoch, _checkpoint(p)):
             raise ServiceError("本轮续审授权已失效，未重发此前请求。", code="service_changed")
-    elif cloud and not active and (run["joint"].get("preflight") or run["joint"]["calls"]):
+    elif cloud and not active and (run["joint"].get("preflight") or run["joint"]["calls"]
+                                   or run["joint"].get("read_calls")):
         raise ServiceError("旧授权会话已结束，已停止以免重复计费。", code="service_changed")
 
+    j = run["joint"]
+    # Admit a fresh public study once. Existing sessions keep their original
+    # protocol. The 18 logical tool tasks use the same per-GET meter as before.
+    if cloud and not active and _autonomous_study(run, config):
+        if (j.get("phase") != 0 or j.get("pos") != 0 or run["metrics"]["model_calls"]
+                or run["metrics"]["tool_calls"] or j.get("read_calls")):
+            raise ServiceError("本轮研究进度无法核对，未重复发起。", code="service_changed")
+        from joint_seat_sources import topic_for
+        if not topic_for(j["target"]):
+            run.update(status="failed", stage="需要明确公开检索主题",
+                       error="无法确定一个可公开检索的主题。请把企业全称、行业名称或核心主题放在问题开头。未调用模型。")
+            run["revision"] += 1
+            return
+        if notice := _reading_notice(visitor):
+            run.update(status="failed", stage="公开查阅暂不可用", error=notice)
+            run["revision"] += 1
+            return
+        j.update(autonomous=1, read_calls=[])
+        run["config"]["max_tools"] = run["resume_policy"]["max_tools"] = 18
+    autonomous = j.get("autonomous") == 1
+    if autonomous and (not _autonomous_study(run, config)
+                       or run["config"].get("max_tools") != 18
+                       or run["resume_policy"].get("max_tools") != 18
+                       or len(j["calls"]) + len(j["read_calls"]) != run["metrics"]["model_calls"]
+                       or run["metrics"]["model_calls"] >= 31 or run["metrics"]["tool_calls"] > 18):
+        raise ServiceError("自主研究进度或授权已改变，未重复发起。", code="service_changed")
     binding = p.get("service_binding")
 
     def validate():
@@ -309,6 +375,7 @@ def advance(p, visitor):
             and sha256(current._key.encode()).digest() == epoch
             and _turn_limit(current) == run["config"]["max_cost_usd"]
             and current.budget_usd == config.budget_usd
+            and (not autonomous or _autonomous_service(current))
             and (not continuing or getattr(current, "public_lifetime", False) is True)
             and bool(run["joint"].get("auto_review")) == (getattr(current, "auto_review", False) is True)
             and p.get("run") is run and binding and p.get("service_binding") == binding
@@ -321,7 +388,8 @@ def advance(p, visitor):
     elif cloud:
         def create_turn():
             from joint_provider import _admit_ballots, admit_turn
-            pair = _create(route, config, visitor)
+            pair = (_create(route, config, visitor, autonomous=True) if autonomous
+                    else _create(route, config, visitor))
             if continuing:
                 _admit_ballots(pair[0], run)
             else:
@@ -342,12 +410,12 @@ def advance(p, visitor):
             run["metrics"].setdefault("model_switches", 0)
             run["joint"]["preflight"] = True
             run["joint"]["isolate_timeout"] = 1
-            run["stage"] = "六席授权与费用核对完成"
+            run["stage"] = "准备生成六席检索词" if autonomous else "六席授权与费用核对完成"
             run["revision"] += 1
             # Keep the lookup on a separate worker deadline from admission and
             # the first paid request. Its pending flag is pinned by _checkpoint.
             joint = run["joint"]
-            if (getattr(config, "public_lifetime", False) is True
+            if (not autonomous and getattr(config, "public_lifetime", False) is True
                     and "refresh" not in joint and not joint.get("private")
                     and not joint.get("public_archive") and not run.get("sources")):
                 joint["source_probe_pending"] = True

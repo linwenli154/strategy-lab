@@ -1072,9 +1072,13 @@ def assess_checked(run):
         for call in j["calls"][:18] if not j.get("refresh")
         and call.get("phase") in ("检索", "分析", "讨论") and call.get("code") != "ok"
     ]
+    if j.get("autonomous") == 1:
+        from joint_autonomous import incomplete as missing, unresolved_queries
+        incomplete.extend(missing(j))
+        gaps.extend(unresolved_queries(j))
     pub = j["publication"]
     limited = bool(pub.get("qualitative")) or len(pub.get("sections", [])) == 1
-    return dict(count=count, ready=count == 6 and not gaps, rows=rows, gaps=gaps,
+    return dict(count=count, ready=count == 6 and not gaps and not (j.get("autonomous") and incomplete), rows=rows, gaps=gaps,
                 incomplete=incomplete, qualitative=limited,
                 **({"web_report": True} if pub.get("web_report") else {}))
 

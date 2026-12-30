@@ -37,7 +37,45 @@ def followup_tasks(run):
     chosen = ranked[:2]
     if scope["kind"] == "industry":
         chosen[1] = ("行业供需与规模", "行业 产量 需求 市场规模 增速", "")
+    amendment = run["joint"].get("refresh") or {}
+    if amendment.get("seat_followup") == 1:
+        # Only predefined public lookup terms can leave the project. The
+        # original question, private excerpts and model prose never do.
+        from joint_seat_sources import _focus
+        terms = _focus(question)
+        missing = [word for word in _focus(amendment["seat_gaps"]) if word not in terms]
+        if terms:
+            chosen[0] = ("追问重点 · " + "、".join(terms[:3]), " ".join(terms[:4]), "")
+        if missing:
+            chosen[1] = ("首轮待核 · " + "、".join(missing[:3]), " ".join(missing[:4]), "")
     return [dict(topic=topic, query=query) for topic, query, _ in chosen]
+
+
+def followup_rows(run, searcher, query):
+    """Discover in the same public index as the first edition, with no extra model step."""
+    from joint_search import SearchSession
+    j = run["joint"]
+    session = getattr(searcher, "seat_session", searcher)
+    if (j["refresh"].get("seat_followup") == 1 and isinstance(SearchSession, type)
+            and isinstance(session, SearchSession)):
+        from joint_seat_sources import discover, read
+        from providers import ServiceError
+        try:
+            leads = discover(session, j["target"], query)
+            seen = {row.get("url") for row in run["sources"]}
+            selected = [n for n, row in enumerate(leads, 1) if row["url"] not in seen][:2]
+            if not selected:
+                return []
+            return read(session, j["target"], query, leads, selected)
+        except ServiceError:
+            raise
+        except (OSError, ValueError):
+            # A failed public read contributes no new evidence. The caller
+            # still enforces cancellation, authorization and spend errors.
+            return []
+    if j["refresh"]["protocol"] == 2 and hasattr(searcher, "prefer_existing_articles"):
+        searcher.prefer_existing_articles(run)
+    return searcher(j["target"], query, limit=2)[:2]
 
 
 def tasks(run):

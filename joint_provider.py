@@ -29,6 +29,10 @@ from usage_ledger import UsageLedger
 _KEY_URL = 'https://openrouter.ai/api/v1/key'
 _COUNTS = {row['family']: 5 if row['family'] == 'GPT' else 4 for row in catalog.ROSTER}
 _REVIEW_COUNTS = {name: count + (2 if name == 'GPT' else 1) for name, count in _COUNTS.items()}
+_AUTONOMOUS_PHASES = ('检索', '选读', '分析', '讨论', '主笔', '表决')
+_AUTONOMOUS_ORDER = tuple((phase, family) for phase in _AUTONOMOUS_PHASES
+                          for family in (('GPT',) if phase == '主笔' else _COUNTS))
+_AUTONOMOUS_OUTPUT = {'选读': 200, '分析': 480, '讨论': 480}
 _INIT_LOCK = threading.Lock()
 _MAX_BYTES = 17_000
 _OVERHEAD = 1_000
@@ -38,7 +42,7 @@ _REVIEW_INPUT = 20_000
 # These are estimates of SETTLED requests; the next request always uses
 # the full per-call input ceiling when computing admission headroom.
 _PLAN_INPUTS = {
-    '检索': (512, 512), '分析': (3072, 3840), '讨论': (3584, 4608),
+    '检索': (512, 512), '选读': (1536, 2048), '分析': (3072, 3840), '讨论': (3584, 4608),
     '主笔': (4352, 4352), '表决': (4096, 5120),
     '修订': (5120, 5120), '复审': (5120, 6400),
 }
@@ -157,6 +161,21 @@ def _turn_cost(rows, prompt, output, auto_review, *, reserve=False):
 def _review_reservation(rows):
     """Quote the entire bounded review using the ledger's upward rounding."""
     return _turn_cost(rows, _REVIEW_INPUT, MAX_OUTPUT, True, reserve=True)
+
+
+def _phase_output(row, phase, auto_review, autonomous):
+    if autonomous and phase in _AUTONOMOUS_OUTPUT:
+        return _AUTONOMOUS_OUTPUT[phase]
+    extended, extra = _extension(row, auto_review)
+    return extra if f'任务：{phase}\n' in extended else MAX_OUTPUT
+
+
+def _autonomous_reservation(rows):
+    """Worst case, rounded up for each individual dispatch, including all six reads."""
+    seats = {row['family']: row for row in rows}
+    micro = Decimal('0.000001')
+    return sum(token_cost(seats[family], _REVIEW_INPUT, _phase_output(seats[family], phase, True, True))
+               .quantize(micro, rounding=ROUND_CEILING) for phase, family in _AUTONOMOUS_ORDER)
 
 
 def estimate(input_tokens=_MAX_BYTES + _OVERHEAD, output_tokens=MAX_OUTPUT, *, auto_review=False):
@@ -358,18 +377,20 @@ def _ledger(config, account):
     return ledger, scope
 
 
-def _plan(rows, auto_review, refresh):
+def _plan(rows, auto_review, refresh, *, autonomous=False):
     """Reserve peak simultaneous liability, not 32 simultaneous dispatches.
 
     The engine runs one call at a time. Include earlier expected receipts
     (with full output caps) plus the *entire* next per-call reservation.
     Unusually large prior bills still meet the hard checks on every send.
     """
-    if refresh and not auto_review:
+    if (refresh and not auto_review) or (autonomous and (refresh or not auto_review)):
         raise CloudError('service_changed')
     seats = {r['family']: r for r in rows}
     phases = [] if refresh else ['检索', '分析', '讨论', '主笔', '表决']
-    if auto_review:
+    if autonomous:
+        phases = _AUTONOMOUS_PHASES
+    elif auto_review:
         phases.extend(['修订', '复审'])
     bound = _REVIEW_INPUT if auto_review else MAX_INPUT
     settled = peak = Decimal(0)
@@ -378,8 +399,7 @@ def _plan(rows, auto_review, refresh):
     for phase in phases:
         for family in (('GPT',) if phase in ('主笔', '修订') else _COUNTS):
             row = seats[family]
-            extended, extra = _extension(row, auto_review)
-            output = extra if f'任务：{phase}\n' in extended else MAX_OUTPUT
+            output = _phase_output(row, phase, auto_review, autonomous)
             inputs = _PLAN_INPUTS[phase][family in ('Claude', 'Gemini')]
             reserve = token_cost(row, bound, output).quantize(micro, rounding=ROUND_CEILING)
             peak = max(peak, settled + reserve)
@@ -395,6 +415,9 @@ def _cache_plans(scope, rows, auto_review):
     for refresh in ([False, True] if auto_review else [False]):
         count, peak = _plan(rows, auto_review, refresh)
         amounts[count] = float(peak)
+    if auto_review:
+        count, peak = _plan(rows, True, False, autonomous=True)
+        amounts[count] = float(peak)
     _RECENT_PLAN = (scope, monotonic() + 300, amounts)
 
 
@@ -403,10 +426,19 @@ def admit_turn(client, run, *, visitor=None):
     if not isinstance(client, _Client):
         return
     with client._lock:
-        if client._hold or client._stopped or run['joint'].get('calls'):
+        j = run['joint']
+        if client._hold or client._stopped or j.get('calls') or j.get('read_calls'):
             raise CloudError('service_changed')
-        count, planned = _plan(client._rows.values(), client._config.auto_review, 'refresh' in run['joint'])
-        if run['config'].get('max_model_calls') != count:
+        autonomous = j.get('autonomous') == 1
+        if autonomous != client._autonomous:
+            raise CloudError('service_changed')
+        count, planned = _plan(client._rows.values(), client._config.auto_review, 'refresh' in j,
+                               autonomous=autonomous)
+        if run['config'].get('max_model_calls') != (32 if autonomous else count):
+            raise CloudError('service_changed')
+        if autonomous and (j.get('private') or run['metrics']['model_calls'] != 0
+                           or run['config']['max_cost_usd'] != float(TOTAL)
+                           or run['config']['max_tools'] != 18):
             raise CloudError('service_changed')
         if client._config.public_lifetime:
             if not visitor:
@@ -514,9 +546,10 @@ def release_turn(client):
                 pass
 
 
-def make_client(config, *, operator=False):
+def make_client(config, *, operator=False, autonomous=False):
     """Independent server preflight. Only trusted operator code sets operator."""
     if (type(config) is not _Config or not config.enabled
+            or (autonomous and not (config.public_lifetime and config.allow_public and config.auto_review))
             or (config.allow_public is not True and operator is not True)):
         raise CloudError('joint_disabled')
     try:
@@ -524,21 +557,21 @@ def make_client(config, *, operator=False):
         wire._step_seconds()  # The catalog intentionally coalesces network errors.
         if not _routes_ok(rows):
             raise CloudError('catalog_unverified')
-        if config.auto_review and _review_reservation(rows) > TOTAL:
+        if config.auto_review and (_autonomous_reservation(rows) if autonomous else _review_reservation(rows)) > TOTAL:
             raise CloudError('joint_limit')
         account = _account(config)
         ledger, scope = _ledger(config, account)
         if _eligible(rows, config._key) != frozenset(_COUNTS):
             raise CloudError('model_access')
         _cache_plans(scope, rows, config.auto_review)
-        return _Client(config, rows, ledger, scope)
+        return _Client(config, rows, ledger, scope, autonomous=autonomous)
     except CloudError:
         raise
     except Exception:
         raise CloudError('preflight_unavailable') from None
 
 
-def _request(spec, messages, key, *, auto_review=False):
+def _request(spec, messages, key, *, auto_review=False, autonomous=False):
     if (type(messages) is not list or len(messages) != 2
             or any(type(m) is not dict or set(m) != {'role', 'content'}
                    or m['role'] != role or type(m['content']) is not str
@@ -549,9 +582,9 @@ def _request(spec, messages, key, *, auto_review=False):
     if sum(len(m['content'].encode()) for m in messages) > _MAX_BYTES:
         raise CloudError('input_invalid')
     payload = wire._text_payload(spec, messages, key)
-    phases, cap = _extension(spec, auto_review)
-    if messages[1]['content'].startswith(phases):
-        payload['max_tokens'] = cap
+    header, newline, _ = messages[1]['content'].partition('\n')
+    if newline and header.startswith('任务：'):
+        payload['max_tokens'] = _phase_output(spec, header[3:], auto_review, autonomous)
     body = wire._encode(payload)
     estimate_tokens = min(MAX_INPUT, len(wire._encode(messages)) + _OVERHEAD)
     if auto_review and estimate_tokens > _REVIEW_INPUT:
@@ -561,7 +594,7 @@ def _request(spec, messages, key, *, auto_review=False):
 
 
 class _Client:
-    def __init__(self, config, rows, ledger, scope):
+    def __init__(self, config, rows, ledger, scope, *, autonomous=False):
         self._config = config
         self._rows = {row['family']: row for row in rows}
         # The first seat also synthesizes the manuscript. Keep GPT in that role
@@ -576,7 +609,11 @@ class _Client:
         self._ballots = None
         self._prior_receipts = set()
         self._dispatched_phases = set()
+        self._autonomous = autonomous
+        self._order = list(_AUTONOMOUS_ORDER) if autonomous else None
         self._remaining = (_REVIEW_COUNTS if config.auto_review else _COUNTS).copy()
+        if autonomous:
+            self._remaining = {family: count+1 for family, count in _COUNTS.items()}
         self._stopped = False
 
     def chat(self, family, messages, *, on_send=None):
@@ -600,7 +637,8 @@ class _Client:
             raise CloudError('input_invalid')
         spec = self._rows[family]
         key = self._config._key
-        body, reserve = _request(spec, messages, key, auto_review=self._config.auto_review)
+        body, reserve = _request(spec, messages, key, auto_review=self._config.auto_review,
+                                 autonomous=self._autonomous)
         if self._ballots is not None:
             from joint_engine import digest
             if not self._ballots or self._ballots[0] != (family, digest(messages)):
@@ -608,6 +646,9 @@ class _Client:
         payload = json.loads(body)
         cap = payload['max_tokens']
         header = payload['messages'][1]['content']
+        if self._autonomous and (not self._order or self._order[0][1] != family
+                                 or not header.startswith(f'任务：{self._order[0][0]}\n')):
+            raise CloudError('service_changed')
         ballot = self._config.auto_review and family == 'Claude' and header.startswith(_BALLOT_PHASES)
         search = self._config.auto_review and family == 'Kimi' and header.startswith(_SEARCH_PHASES)
         phase = header.partition('\n')[0] if ballot or search or cap > MAX_OUTPUT else ''
@@ -657,6 +698,8 @@ class _Client:
                 self._visitor_hold = None
             progress = publish_request_progress('model', 'started', requested_model=spec['model'])
             self._remaining[family] -= 1
+            if self._autonomous:
+                self._order.pop(0)
             if self._ballots is not None:
                 self._ballots.pop(0)
             if phase:

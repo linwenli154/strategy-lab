@@ -85,7 +85,7 @@ def _source(run, row):
     for s in run["sources"]:
         if s.get("url") == url and _excerpt(s) == excerpt:
             return s["id"]
-    if len(run["sources"]) >= 18:
+    if len(run["sources"]) >= (24 if run.get("joint", {}).get("autonomous") == 1 else 18):
         return None
     sid = "S" + str(1 + max([int(s["id"][1:]) for s in run["sources"]] or [0]))
     run["sources"].append(
@@ -103,6 +103,7 @@ def _source(run, row):
             publisher=clean(row.get("publisher", ""), 60),
             location=clean(row.get("location", ""), 90),
             original_hash=clean(row.get("content_hash", ""), 80),
+            **({"directory_binding": row["directory_binding"]} if row.get("directory_binding") else {}),
             **({"article_binding": row["article_binding"]} if row.get("article_binding") else {}),
         )
     )
@@ -212,12 +213,20 @@ def validate_input(question, supplements):
             raise ValueError("请检查分享选段，每段最多 550 字且不能含凭据。")
 
 
-def scoped_study(p, text, study):
+def scoped_study(p, text, study, *, _normalized=False):
     """Handle short public identifiers outside the legacy subject dictionary."""
     from joint_search import _unlisted, is_industry
     from research_brief import company_scope, study_for
     from subject_scope import resolve_scope
 
+    if not _normalized and not p.get("run") and not p.get('draft_scope') and not p.get('research_case') and p.get("workspace_kind") == "ai":
+        from joint_seat_sources import normalized_question
+        normalized = normalized_question(text)
+        if normalized and normalized != text:
+            # Resolve the entity on the short request, then rebuild the plan
+            # from the unmodified question, keeping its dates and dimensions.
+            narrowed = scoped_study(p, normalized, study_for(p, normalized), _normalized=True)
+            return study_for(p, text, selected=narrowed["scope"])
     scope = study["scope"]
     prior = (p.get("run") or {}).get("study", {}).get("scope", {})
     # A regional market in a list of business topics can mask the company
@@ -267,6 +276,8 @@ def scoped_study(p, text, study):
         or scope.get("requires_pair")
         or (scope["kind"] != "topic" and scope.get("origin") != "inherited")
     ):
+        return study
+    if scope.get('kind') == 'topic' and re.match(r'^(?:如果|假如|假设|倘若|计算|怎样|如何|为什么|为什么说)', text.strip()):
         return study
     stem = _unlisted(text)
     if is_industry(stem):
@@ -479,6 +490,10 @@ def _biblio(run, prefer=()):
 def _selection(run):
     j = run["joint"]
     revision = {}
+    if "autonomous" in j:
+        revision.update(autonomous=j["autonomous"], read_calls=j["read_calls"],
+                        seat_traces=j["seat_traces"],
+                        directory_origins=[s.get("directory_binding") for s in run["sources"]])
     for key in ("web_writer", "web_guidance", "held_edition"):
         if key in j:
             revision[key] = j[key]
@@ -608,6 +623,9 @@ def supplement_guidance(run, phase, visible):
 
 
 def _prompt(run, phase, i):
+    if run["joint"].get("autonomous") == 1 and phase in ("检索", "选读", "分析", "讨论", "主笔", "表决"):
+        from joint_autonomous import prompt
+        return prompt(run, phase, i)
     if "refresh" in run["joint"]:
         from joint_refresh import prompt
         return prompt(run, phase)
@@ -849,10 +867,12 @@ def _call(run, client, i, phase):
         nonlocal sent
         from joint_recheck import enabled
         limit = 32 if (j.get("auto_review") or enabled(run)) and phase in ("修订", "复审") else 25
-        if sent or len(j["calls"]) >= min(limit, run.get("config", {}).get("max_model_calls", limit)):
+        if j.get("autonomous") == 1:
+            limit = 31
+        if sent or len(j["calls"]) + len(j.get("read_calls", [])) >= min(limit, run.get("config", {}).get("max_model_calls", limit)):
             raise ServiceError("已达到联合研究请求上限。", code="joint_budget")
         sent = True
-        j["calls"].append(record)
+        j["read_calls" if phase == "选读" else "calls"].append(record)
         metrics["model_calls"] += 1
 
     try:
@@ -922,10 +942,10 @@ def _call(run, client, i, phase):
         from cloud_transport import CloudError
         isolated = (
             sent and j["route"] == "cloud" and j.get("preflight") is True
-            and j.get("isolate_timeout") == 1 and phase in ("检索", "分析", "讨论", "表决", "复审")
+            and j.get("isolate_timeout") == 1 and phase in ("检索", "选读", "分析", "讨论", "表决", "复审")
             and isinstance(exc, CloudError) and code in ("timeout", "network_error")
             and exc.usage is None and not exc.actual_model
-            and not any(c.get("unconfirmed") for c in j["calls"][:-1])
+            and not any(c.get("unconfirmed") for c in j["calls"] + j.get("read_calls", []) if c is not record)
         )
         if isolated:
             record["unconfirmed"] = True
@@ -1543,7 +1563,7 @@ def _move(j, run):
             from joint_recheck import begin as amend
 
             amend(run)
-        if not j.get("held_edition") and j.get("auto_review") and (not j["signed"] or j.get("opinion_protocol") == 1):
+        if not j.get("autonomous") and not j.get("held_edition") and j.get("auto_review") and (not j["signed"] or j.get("opinion_protocol") == 1):
             from joint_revision import begin
 
             begin(run)
@@ -1589,6 +1609,9 @@ def step(run, client, searcher):
         return
     i, phase = j["pos"], j["phase"]
     seat = j["roster"][i]["name"]
+    if j.get("autonomous") == 1 and phase < 4:
+        from joint_autonomous import step as autonomous_step
+        return autonomous_step(run,client,searcher)
     if phase == 1:
         query = j["queries"][i]["query"]
         search_target = _search_target(run, i)

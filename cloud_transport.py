@@ -220,7 +220,7 @@ def _verified_message(spec, key, result, *, max_output=MAX_OUTPUT):
     """Verify usage, cost, route, generation ID and completeness before parsing text."""
     receipt = _receipt(result, key)
     usage = receipt['usage']
-    if (type(max_output) is not int or (max_output != MAX_OUTPUT and max_output != phase_output(spec))
+    if (type(max_output) is not int or (max_output not in (200, 480, MAX_OUTPUT) and max_output != phase_output(spec))
             or not usage or not 0 < usage['prompt_tokens'] <= MAX_INPUT
             or not 0 < usage['completion_tokens'] <= max_output
             or usage['total_tokens'] != usage['prompt_tokens'] + usage['completion_tokens']):

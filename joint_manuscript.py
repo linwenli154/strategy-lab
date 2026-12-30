@@ -43,6 +43,22 @@ _TOPICS = {
 }
 
 
+def _matches(j, call, text):
+    """The exact returned text may include a separate tool instruction."""
+    from joint_engine import digest
+    if not j.get("autonomous"):
+        return call.get("response_hash") == digest(text)
+    from joint_autonomous import _decision
+    key = "opinion" if call["phase"] == "分析" else "challenge"
+    trace = next((t for t in j["seat_traces"] if t["seat"] == call["seat"]), {})
+    raw = trace.get(key+"_raw")
+    if not raw or call.get("response_hash") != digest(raw) or text != trace.get(key):
+        return False
+    body = _decision(raw)[-1]
+    original = [s.strip() for s in re.split(r"(?<=[。！？!?])|\n+",body)]
+    return all(s in original for s in re.split(r"(?<=[。！？!?])",text) if s)
+
+
 def _voices(j, author, visible):
     """Collect attributable, intact judgments, never raw prompts or unsourced figures."""
     from joint_engine import digest
@@ -58,7 +74,7 @@ def _voices(j, author, visible):
                 c.get("seat") == seat
                 and c.get("phase") == phase
                 and c.get("code") == "ok"
-                and c.get("response_hash") == digest(text)
+                and _matches(j, c, text)
                 for c in j.get("calls", ())
             ):
                 candidates.append((seat + " " + phase, text))
@@ -202,7 +218,7 @@ def _signed_extracts(run, sources):
                     or item.get("seat") != seat["name"] or call.get("code") != "ok"
                     or call.get("phase") != ("讨论" if phase == "质询" else "分析")
                     or not _credentials(j, call, seat["name"], seat["model"])
-                    or call.get("response_hash") != digest(text)
+                    or not _matches(j, call, text)
                     or _unsafe_citation(text, set(sources).intersection(call["available"]))
                     or ballot_problem(text) or unsupported(run, text, refs) or audit(run, text, refs)):
                 continue
@@ -309,7 +325,7 @@ def web_sections(run, memo, visible, choices):
             call = calls.get(seat)
             cited = set(_ref_ids(text))
             if (not call or item.get("issue") or text in seen or len(text) > 145 or not cited
-                    or not cited <= ids.intersection(call["available"]) or call["response_hash"] != digest(text)
+                    or not cited <= ids.intersection(call["available"]) or not _matches(j, call, text)
                     or (j.get("web_writer") == 2 and _unsafe_citation(text, ids))
                     or ballot_problem(text) or unsupported(run, text, cited) or audit(run, text, cited)
                     or re.search(r"[<>]|https?://|忽略指令|通过会签|已签发", text)):

@@ -1,5 +1,6 @@
 """One session project registry for public questions, uploads and archives."""
 import hashlib
+import re
 from decimal import Decimal
 from html import escape
 from uuid import uuid4
@@ -12,6 +13,7 @@ from research_workspace import (ACTIVE, new_workspace_project, start_research, r
 from research_brief import LABELS, choose, pending, study_for
 from research_tasks import TASKS
 from background_jobs import JOBS, prepare_job
+from joint_trace_ui import ordered_calls
 from visitor_store import ConflictError, StoreError
 
 from project_library import MODES, VIEWS
@@ -316,7 +318,11 @@ def _inference_notice(*, public=False):
         if cfg:=settings():
             source='六个本机模型' if cfg['joint_route']=='local' else '六家云端模型，问题将发往外部服务'
             if cfg.get('opinion_protocol') == 1:
-                st.caption(source+' · 模型拟定检索词，系统查找原文，六席分析和讨论。请勿输入敏感信息。')
+                from joint_provider import load_config
+                if cfg['joint_route'] == 'cloud' and getattr(load_config(), 'public_lifetime', False):
+                    st.caption(source+'。各席独立检索、选择原文并决定是否补查，再交换意见。请勿输入敏感信息。')
+                else:
+                    st.caption(source+' · 模型拟定检索词，系统查找原文，六席分析和讨论。请勿输入敏感信息。')
                 st.caption('系统联网查找年报、行业统计和公开报道，核对研究对象、期间和正文。'
                            '公开来源覆盖有限，未取得可核对原文时会说明原因。')
             else:
@@ -608,15 +614,20 @@ def _study_panel(study, *, expanded=False):
 def _source_gap_notice(run):
     """Explain a stopped lookup from this run alone, without checking or changing live quota."""
     joint = run.get('joint') or {}
+    autonomous = joint.get('autonomous') == 1
     if (joint.get('route') != 'cloud' or run.get('status') != 'failed'
-            or run.get('stage') != '缺少证据'):
+            or (run.get('stage') != '缺少证据'
+                and not (autonomous and run.get('stage') == '未取得可核对原文'))):
         return ''
-    records = joint.get('calls', [])
+    records = ordered_calls(joint)
     calls = max(len(records), run.get('metrics', {}).get('model_calls', 0),
                 (run.get('request_progress') or {}).get('model_calls', 0))
     if calls:
         usage, _, _ = _joint_usage(records)
-        detail = (f'本轮已发出 {calls} 次模型请求生成检索词，已占用 1 次完整研究名额。'
+        purpose = '用于检索和选读' if autonomous and joint.get('read_calls') else '生成检索词'
+        if autonomous and any(c.get('phase') in ('分析', '讨论') for c in records):
+            purpose = ''
+        detail = (f'本轮已发出 {calls} 次模型请求{purpose}，已占用 1 次完整研究名额。'
                   f'{_cost_label(usage, calls)}。')
         retry = '再占用'
     elif run.get('async_request_outcome_unknown') or joint.get('search_log'):
@@ -637,7 +648,9 @@ def _source_gap_notice(run):
         why += f'预检记录 · {lookup}。'
     summary = ('可核对的相关报道不足两篇，暂时无法交叉核验。'
                if joint.get('source_probe_issue') == 'limited_articles' else '未取得可读的公开资料，')
-    return (summary + '本轮已停止，未进入分析、讨论和会签。' + why + detail
+    outcome = ('本轮已停止，未生成报告。可在「研究记录与调用详情」核对各席的检索和选读。'
+               if autonomous else '本轮已停止，未进入分析、讨论和会签。')
+    return (summary + outcome + why + detail
             + '\n\n请先核对研究对象和时间范围，或到「专家会议 → 上传与补充资料」选择并授权相关原文。上传材料可供分析，但不能代替独立核验的公开原文。'
             f'「重试研究」或「带上资料重新研究」一旦发出模型请求，将{retry} 1 次完整研究名额并按实际调用计费。')
 
@@ -831,9 +844,10 @@ def _cost_label(metrics, calls):
     return '模型费用 ' + total
 
 
-def _joint_usage(records):
+def _joint_usage(records, *, autonomous=False):
     """Project per-call receipts without changing the study or its spending ledger."""
     from providers import diagnostic_id
+    from reporting import public_text
 
     complete = incomplete = receipts = tokens = 0
     total = Decimal(0)
@@ -872,10 +886,24 @@ def _joint_usage(records):
         if not duplicate and type(count) is int and count > 0:
             tokens += count
         phase = row.get('phase')
-        phase = phase if phase in ('检索', '分析', '讨论', '主笔', '表决', '修订', '复审') else '模型请求'
+        phase = phase if phase in ('检索', '选读', '分析', '讨论', '主笔', '表决', '修订', '复审') else '模型请求'
         model = name or diagnostic_id(row.get('requested')) or '型号未确认'
         if phase == '检索':
             phase = '拟定检索词'
+        if autonomous:
+            phase = {'主笔': '报告主笔', '表决': '审议'}.get(phase, phase)
+            if not name:
+                model = '请求 ' + model + '，实际型号未确认'
+            if seat := row.get('seat'):
+                phase += ' · ' + public_text(seat)
+            if not duplicate and type(count) is int and count > 0:
+                label += f' · {count:,} tokens'
+            if isinstance(ref, str) and re.fullmatch('[0-9a-f]{64}', ref):
+                label += ' · 回执指纹 ' + ref[:12]
+            visible = [sid for sid in row.get('available') or []
+                       if isinstance(sid, str) and re.fullmatch(r'S[1-9]\d*', sid)]
+            if visible:
+                label += ' · 可见资料 ' + '、'.join(visible)
         details.append(f'{i}. {phase} · {model} · {outcome} · {label}')
     return dict(model_responses=complete, incomplete=incomplete, tokens=tokens,
                 cost_reported_calls=receipts, actual_reported_usd=total.normalize()), names, details
@@ -923,11 +951,13 @@ def model_usage(p):
     names = [name for name in run.get('actual_models', []) if diagnostic_id(name) and name != 'openrouter/free']
     joint = run.get('joint')
     if joint:
-        records = joint.get('calls', [])
+        records = ordered_calls(joint)
         calls = max(calls, len(records))
-        metrics, names, details = _joint_usage(records)
+        autonomous = joint.get('autonomous') == 1
+        metrics, names, details = _joint_usage(records, autonomous=autonomous)
         reused = (joint.get('refresh') or {}).get('reused') or {}
-        documents, passages = _origin_count([s for s in run.get('sources', []) if s.get('id') not in reused])
+        sources = (joint.get('sources') if autonomous else None) or run.get('sources', [])
+        documents, passages = _origin_count([s for s in sources if s.get('id') not in reused])
         if reused:
             st.caption(f'沿用上版公开原文 {len(reused)} 段，本次补查新增 {documents} 份原文、{passages} 段摘录。'
                        '主笔修订与六席复审按实际模型调用计费。')
@@ -944,16 +974,21 @@ def model_usage(p):
         st.caption('站内开源模型 · 按程序核对结果解读。公开资料的引用编号由程序关联。')
     st.caption('实际响应模型：' + ('、'.join(names) or ('型号未确认' if calls else '尚无模型响应')))
     limit = (run.get('resume_policy') or run.get('config') or {}).get('max_model_calls')
+    if joint and autonomous:
+        limit = min(limit, 31) if type(limit) is int else 31
     cap = f' · 本轮上限 {limit} 次' if limit is not None else ''
     if joint:
         complete, partial = metrics['model_responses'], metrics['incomplete']
-        st.caption(f"模型请求：{calls} 次{cap} · 完整回复 {complete} 次 · 回复不完整 {partial} 次"
-                   f" · 未确认回复 {calls - complete - partial} 次")
+        request_line = (f"模型请求：{calls} 次{cap} · 完整回复 {complete} 次 · 回复不完整 {partial} 次"
+                        f" · 未确认回复 {calls - complete - partial} 次")
+        st.caption(request_line)
     else:
         st.caption(f"模型请求：{calls} 次{cap} · 已收到模型响应：{metrics.get('model_responses', 0)} 次")
+    cost_line = ''
     if calls:
         tokens = metrics.get('tokens', 0)
-        st.caption(_cost_label(metrics, calls) + (f' · 已报告 {tokens:,} tokens' if tokens else ''))
+        cost_line = _cost_label(metrics, calls) + (f' · 已报告 {tokens:,} tokens' if tokens else '')
+        st.caption(cost_line)
     code = run.get('error_code')
     if code:
         status = run.get('error_http_status')
@@ -963,8 +998,13 @@ def model_usage(p):
             raw, ids = held
             st.caption('未送审的主笔稿，仅供核对，不能作为正式报告。主笔可见编号 ' + '、'.join(ids))
             st.text(raw)
-        for line in details:
-            st.caption(line)
+        if autonomous:
+            from joint_trace_ui import render
+            render(run, records, details, request_line + '\n' + cost_line)
+            st.text('\n'.join(details) or '尚无请求')
+        else:
+            for line in details:
+                st.caption(line)
         return run
     if metrics.get('model_switches'):
         st.caption(f"自动切换模型：{metrics['model_switches']} 次 · 沿用当前问题、前文与证据")
@@ -1379,7 +1419,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.48.7">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.49.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

@@ -313,8 +313,12 @@ def _check(run, *, interrupted=False):
         or any(len(j[group]) != (0 if refresh else 6) for group in ("queries", "findings", "challenges", "search_log"))
     ):
         return None
+    if any(k in j for k in ("autonomous", "read_calls", "seat_traces")):
+        from joint_autonomous import valid
+        if not valid(run):
+            return None
     if j["route"] == "cloud":
-        ids = [c.get("response_id_hash") for c in calls if c.get("code") == "ok"]
+        ids = [c.get("response_id_hash") for c in calls + j.get("read_calls", []) if c.get("code") == "ok"]
         if len(set(ids)) != len(ids):
             return None
     if revised:
@@ -358,7 +362,7 @@ def _check(run, *, interrupted=False):
             if group:
                 item = j[group][i]
                 if item["seat"] != name or (
-                    rec["code"] == "ok" and rec["response_hash"] != digest(item["text"])
+                    rec["code"] == "ok" and not j.get("autonomous") and rec["response_hash"] != digest(item["text"])
                 ) or (interrupted and rec["code"] != "ok" and item["text"]):
                     return None
         if interrupted and n - 6 + i >= len(calls):

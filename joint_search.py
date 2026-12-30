@@ -537,7 +537,13 @@ class SearchSession:
         j['source_probe_issue'] = issue
         return False
 
-    def __call__(self, question, query, *, limit=3):
+    def __call__(self, question, query, *, limit=3, directory_only=False, selected_url=None):
+        # Opt-in expert selection. A saved URL never enters a transport.
+        # Re-resolve the same official directory and use its row exclusively.
+        scoped = directory_only or selected_url is not None
+        if scoped and (not self._public_search or
+                       selected_url is not None and (directory_only or not original_url(selected_url))):
+            return []
         question, query = _text(question, 2048), _text(query, 320)
         if not question or not query or type(limit) is not int or limit < 1:
             return []
@@ -717,9 +723,9 @@ class SearchSession:
         if not self._lock.acquire(timeout=_MAX_SECONDS):
             return []
         try:
-            if public and media_key in self._media:
+            if not scoped and public and media_key in self._media:
                 return articles()
-            if not industry and not code:
+            if not scoped and not industry and not code:
                 from company_originals import collection, lookup
 
                 entry = collection(name, question)
@@ -729,7 +735,7 @@ class SearchSession:
             # official national publication must still be located separately.
             adapter = (world_indicators if foreign else sec_sources if sec else
                        industry_sources if capacity and industry_sources.supports(name, year) else None)
-            if adapter:
+            if adapter and not scoped:
                 try:
                     key = (adapter.__name__, target)
                     hits = cached(key, lambda: adapter.lookup(name, year, request=request))
@@ -745,7 +751,11 @@ class SearchSession:
                     return []
             try:
                 rows = [] if foreign or sec else cached(('directory', target), official_rows)
-                if prefer_full or match_filings:
+                if directory_only:
+                    return [dict(r) for r in rows[:2] if original_url(r['url'])]
+                if selected_url is not None:
+                    rows = [r for r in rows[:2] if r['url'] == selected_url]
+                elif prefer_full or match_filings:
                     if len(rows) == 1 and rows[0].get('summary'):
                         try:
                             related = cached(('pair', target), lambda: paired_filing(rows[0]))
@@ -810,8 +820,12 @@ class SearchSession:
                         if not industry and not match_filings:
                             break  # Only the finance pass compares summary with full tables.
             except ServiceError as error:
+                if scoped and error.code.startswith(('usage_', 'free_', 'lookup_')):
+                    raise
                 if error.code.startswith(('usage_', 'free_', 'lookup_')) or error.code == 'issuer_mismatch':
                     return [dict(item) for item in results[:min(limit, 3)]]
+            if scoped:
+                return [dict(item) for item in results[:min(limit, 3)]]
             if public and not results and query not in joint_supplement.EXACT_QUERIES:
                 return articles()
             if (name and not (adapter and results) and len(results) < min(limit, 3) and query != joint_supplement._BASELINE
