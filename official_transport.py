@@ -85,4 +85,5 @@ def research_original(url):
     from industry_sources import accepts_url as energy
     from sec_sources import accepts_url as sec
     from world_indicators import accepts_url as wdi
-    return original_url(url) or energy(url) or sec(url) or wdi(url)
+    from company_originals import accepts_url as company
+    return original_url(url) or energy(url) or sec(url) or wdi(url) or company(url)

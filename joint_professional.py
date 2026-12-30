@@ -272,6 +272,21 @@ def guide(run, visible, phase, index, budget):
     data = panels(run, visible)
     strategy = data.get("strategy", {})
     lines = ["程序核算及方法建议。核对原文后再引用，保留编号。不要把建议写成已发生的事实。"]
+    from company_originals import accepts_url
+    if any(s.get("id") in visible and "半年度报告" in s.get("title", "") and
+           s.get("publisher") == "巨潮资讯网" for s in run.get("sources", [])):
+        lines.append("本轮半年报只覆盖上半年。仅就原文明确披露的事项作定性分析，区分拟议与成交、"
+                     "本期交易与累计投入、财务投资与取得控制。不能推算全年或把估值变动当现金回款。"
+                     "正文至少 45 字并引用可见编号。观点逐字引用参股、受让、增持等具体行动，说明风险和行动条件。")
+    if any(s.get("id") in visible and accepts_url(s.get("url")) for s in run.get("sources", [])):
+        lines.append("企业报道只支持定性判断。按日期核对经营与交易，区分品牌、资产和公司股权。"
+                     "卖方披露的交易对价不等于买方总投资。官网自述和访谈不能代替买方财报。"
+                     "缺少的年度、现金流和回报率列为待核，不推算。")
+        if phase in ("主笔", "修订"):
+            lines.append("正文至少 45 字，至少引用一项本轮可见的带日期原文，按实际编号写成[S编号]。")
+        if phase in ("表决", "复审"):
+            lines.append("观点引用一条带日期报道中的连续中文经营事实，优先选择设立公司、收购或渠道的原话。"
+                         "判断紧扣该事实，写出风险、行动和改变建议的条件，不断言财务表现。")
     from joint_decision import active as decision_enabled, prompt_note
 
     if decision_enabled(run):

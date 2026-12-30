@@ -25,7 +25,7 @@ def _open(code, params=None):
 def home():
     st.html(pages.STYLE)
     st.subheader('研究案例')
-    st.caption('前三份根据公开披露整理，扩产项目使用虚构假设。打开和试算不调用 AI。')
+    st.caption('前三份是按已有披露整理的案例，扩产项目使用虚构假设。打开和试算不调用 AI。要重新查证资料，请在上方输入问题并开始研究。')
     for col, (code, (field, subject, desc, _)) in zip(st.columns(4, gap='small'), EXAMPLES.items()):
         with col.container(border=True):
             st.html(
@@ -121,11 +121,11 @@ def render(p, view):
 
     dashboard(p, example(p))
     st.button(
-        '带着底稿去追问',
+        '打开案例会议',
         key='ask_' + p['id'],
         on_click=_jump,
         args=(p['id'],),
-        help='进入完整专家会议，可上传补充材料或管理历史稿件。',
+        help='可保留问题、上传补充材料或管理历史稿件。打开案例会议不会发起新的 AI 研究。',
     )
     from method_advisor import describe
     from research_brief import study_for

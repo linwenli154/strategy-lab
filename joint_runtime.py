@@ -157,6 +157,28 @@ def discard(run, visitor):
             _release(entry[2])
 
 
+def _probe_sources(run, searcher, validate):
+    """Warm this turn's public search cache before any model request is sent."""
+    from research_tasks import remaining_request_seconds
+
+    def check():
+        remaining_request_seconds()
+        if not validate():
+            raise ServiceError("研究授权已变更，未发送模型请求。", code="service_changed")
+
+    check()
+    found = searcher.probe_company(run)
+    check()
+    if type(found) is not bool:
+        raise ServiceError("暂时无法核对公开资料，未发送模型请求。", code="service_changed")
+    run["joint"].pop("source_probe_pending")
+    run["revision"] += 1
+    if found:
+        run["stage"] = "准备生成六席检索词"
+    else:
+        run.update(status="failed", stage="缺少证据", error="未取得可读的公开资料。请补充资料再研究。")
+
+
 def advance(p, visitor):
     from joint_engine import step
     from joint_recovery import advance_step, preflight
@@ -242,6 +264,16 @@ def advance(p, visitor):
             run["joint"]["isolate_timeout"] = 1
             run["stage"] = "六席授权与费用核对完成"
             run["revision"] += 1
+            # Keep the lookup on a separate worker deadline from admission and
+            # the first paid request. Its pending flag is pinned by _checkpoint.
+            joint = run["joint"]
+            if (getattr(config, "public_lifetime", False) is True
+                    and "refresh" not in joint and not joint.get("private")
+                    and not joint.get("public_archive") and not run.get("sources")):
+                joint["source_probe_pending"] = True
+                run["stage"] = "正在核对公开资料来源"
+        elif cloud and run["joint"].get("source_probe_pending"):
+            _probe_sources(run, services[1], validate)
         elif cloud:
             advance_step(run, *services, validate=validate)
         else:

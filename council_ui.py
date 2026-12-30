@@ -16,6 +16,56 @@ from reporting import redact
 from visitor_session import check_access, checkpoint
 
 SECTIONS=('发言与追问','补充资料','会签与版本','公开稿会审')
+_OLD_HOLD = '问题已保留。次数恢复后请手动确认接续。'
+_DRAFT_ACTION = '转到 AI 研究填写区'
+
+
+def hold_reason():
+    if not panel_available():
+        return '此会议只支持本机模型，当前未启用。保留的问题不会自动发送，也不会占用云端研究名额。'
+    return '当前无法使用本机调用。可以先保留问题，待本机服务可用后在专家会议确认发送。'
+
+
+def _saved_note():
+    return '问题已保留，未发送。' + hold_reason()
+
+
+def _can_draft(p):
+    """The public composer is separate. Never transfer files, local studies or invented inputs."""
+    if (p.get('workspace_kind') != 'ai' or p.get('research_case') or p.get('run')
+            or p.get('materials') or p.get('council',{}).get('files') or meeting.busy(p)
+            or (p.get('study_example') or {}).get('code') not in ('dinggu','changhong','xiaomi')
+            or panel_available()):
+        return False
+    from joint_runtime import settings
+    return (settings() or {}).get('joint_route') == 'cloud'
+
+
+def _has_draft():
+    return bool(st.session_state.get('question_drafts',{}).get('ai','').strip()
+                or st.session_state.get('ai_question','').strip())
+
+
+def _open_draft(p, question):
+    """Populate only an editable question. No implicit authorization or dispatch."""
+    from study_examples import report_for
+    from workspace_ui import current_project, new_research
+    check_access()
+    if current_project('ai') is not p or not _can_draft(p) or _has_draft():
+        raise ValueError('项目状态或草稿已变更，请先核对当前项目。')
+    if not question.strip():
+        raise ValueError('请先填写要研究的问题。')
+    subject=report_for(p)['subject']
+    # Keep the public issuer's exchange abbreviation paired with its code.
+    company={'广东顶固集创家居股份有限公司（300749）':'顶固集创（300749）',
+             '四川长虹电器股份有限公司（600839）':'四川长虹（600839）'}.get(subject,subject)
+    text=(company+'。' if company not in question and subject not in question else '') + question.strip()
+    from joint_engine import validate_input
+    validate_input(text, [])
+    st.session_state.question_drafts['ai']=text
+    st.session_state.setdefault('set_widgets',{})['ai_question']=text
+    new_research('ai')
+    st.rerun()
 
 
 def _save():
@@ -48,7 +98,7 @@ def ask_or_hold(p,q,remaining,**options):
         return True
     check_access()
     turn=meeting.enqueue(p,q,**options)
-    turn.update(state='待确认',note='问题已保留。次数恢复后请手动确认接续。')
+    turn.update(state='待确认',note=_saved_note())
     _save()
     return False
 
@@ -100,7 +150,9 @@ def _event(p,t,*,controls=True,remaining=None):
                 st.text(answer)
             st.caption('请对照数据与假设。会议发言不代表会签。')
         if t['note']:
-            st.warning(t['note'])
+            # Explain old unattempted holds accurately without rewriting their audit record.
+            legacy=t['note']==_OLD_HOLD and t['state']=='待确认' and not t['attempts']
+            st.warning(_saved_note() if legacy else t['note'])
         if t['attempts'] or t['evidence']:
             with st.expander('证据摘要与接续记录'):
                 if t['evidence']:
@@ -146,6 +198,12 @@ def _event(p,t,*,controls=True,remaining=None):
                 _save()
                 st.rerun()
         elif t['state'] in ('待恢复','等待回执','待确认','待授权') and len(t['attempts'])<meeting.MAX_ATTEMPTS:
+            if not panel_available():
+                if (t['state']=='待确认' and not t['attempts'] and not t['scope'].get('files')
+                        and not t.get('illustrative_math') and _can_draft(p)):
+                    if st.button(_DRAFT_ACTION,key='case_turn_'+t['id'],disabled=_has_draft()):
+                        _open_draft(p,t['question'])
+                return
             if st.button('确认接续此问题',key='resume_turn_'+t['id'],disabled=meeting.busy(p) or remaining==0):
                 meeting.resume(p,t)
                 meeting.prioritize(p,t)
@@ -165,17 +223,23 @@ def remaining_for_inline():
 
 def _compose(p,c,remaining,*,inline=False):
     key='council_'+p['id']+'_'
+    can_draft=_can_draft(p)
     if meeting.busy(p):
         st.info('研究未结束，发言会先入队。主任务继续执行，暂停期间不发起新调用。')
     if not panel_available():
-        st.caption('当前未接入实时会议模型。可保留议题，在「补充资料」核对表格，或查阅已有审议记录。')
+        st.caption(hold_reason())
+        if can_draft:
+            st.info('如需六模型研究，可把公司名称和问题带到 AI 研究。核对并点击「开始研究」后才会向外部服务发送问题，占用研究名额。新报告单独保存，原案例不会更新。')
+            if _has_draft():
+                st.caption('AI 研究已有未提交的草稿。为避免覆盖，请先回到 AI 研究保存或清空草稿。')
     elif inline and not remaining:
         st.caption('暂时无法发起模型请求。可先保留问题，待次数可用后到专家会议确认发送。')
     suggested=''
     if p.get('study_example'):
         from study_examples import EXAMPLES, report_for, fingerprint
         doc=report_for(p)
-        st.caption(f"随问题提供案例底稿摘录　·　{doc['subject']}　·　{doc['period']}　·　{fingerprint(doc)[:10]}")
+        scope='随问题提供案例底稿摘录' if panel_available() else '案例底稿仅供查阅，不会带入云端研究'
+        st.caption(f"{scope}　·　{doc['subject']}　·　{doc['period']}　·　{fingerprint(doc)[:10]}")
         if not c['turns']:
             suggested=EXAMPLES[p['study_example']['code']][3]
         if p['study_example']['code']=='capacity':
@@ -183,17 +247,23 @@ def _compose(p,c,remaining,*,inline=False):
     with st.form(key+'compose'+str(len(c['turns']))):
         q=st.text_area('向专家提问',value=suggested,max_chars=1200,height=100,
                        placeholder='例如，如果先开两家呢？请结合现有数据比较投入与风险。')
-        a,b=st.columns(2)
-        kind=a.selectbox('讨论方式',meeting.KINDS)
-        models=['']+[x['model'] for x in signoff.candidates()]
-        model=b.selectbox('优先回应',models,format_func=lambda x:meeting.family(x) if x else '自动选择')
-        mode=st.radio('如何处理这次回答',meeting.MODES,horizontal=True)
-        priority=st.checkbox('优先处理本条议题')
-        st.caption('仅讨论保留原稿，另作专项可单独下载，更新报告会把答复合并到主报告待审稿。全员通过后才替换正式版。')
+        kind,model,mode,priority='追问','','仅讨论',False
+        if not can_draft:
+            a,b=st.columns(2)
+            kind=a.selectbox('讨论方式',meeting.KINDS)
+            models=['']+[x['model'] for x in signoff.candidates()]
+            model=b.selectbox('优先回应',models,format_func=lambda x:meeting.family(x) if x else '自动选择')
+            mode=st.radio('如何处理这次回答',meeting.MODES,horizontal=True)
+            priority=st.checkbox('优先处理本条议题')
+            st.caption('仅讨论保留原稿，另作专项可单独下载，更新报告会把答复合并到主报告待审稿。全员通过后才替换正式版。')
         if remaining:
             st.caption('按当前授权调用本机模型。遇到单个模型故障最多尝试 3 次。')
         label='提交议题' if meeting.busy(p) else '发送给专家'
-        sent=st.form_submit_button(label if remaining else '保留问题',type='primary')
+        transfer=can_draft and st.form_submit_button(_DRAFT_ACTION,type='primary',disabled=_has_draft())
+        sent=st.form_submit_button(label if remaining else '保留问题',type='secondary' if can_draft else 'primary')
+    if transfer:
+        _open_draft(p,q)
+        return
     if sent:
         ask_or_hold(p,q,remaining,kind=kind,mode=mode,model=model,priority=priority)
         st.rerun()

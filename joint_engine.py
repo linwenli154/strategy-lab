@@ -219,6 +219,13 @@ def scoped_study(p, text, study):
 
     scope = study["scope"]
     prior = (p.get("run") or {}).get("study", {}).get("scope", {})
+    # The annual-report directory uses the exchange abbreviation. Never
+    # override a competing code, a comparison, or a partially matched name.
+    if (scope.get("label") in ("广东顶固集创家居股份有限公司", "广东顶固集创家居股份有限公司（300749）")
+            and scope.get("subjects") == [scope["label"]] and not scope.get("options")
+            and not scope.get("requires_pair")
+            and all(code == "300749" for code in re.findall(r"(?<!\d)\d{6}(?!\d)", text))):
+        return study_for(p, text, selected=resolve_scope("顶固集创（300749）"))
     # The short name or bare ticker of the same listed subject is a
     # continuation. Never use substring matching or override a new entity,
     # group, pair, explicit different ticker or exchange conflict.
@@ -1468,7 +1475,7 @@ def _finish(run):
             result = assess_checked(_edition(run))
             run.update(status="completed" if result["ready"] else "partial",
                        report_supported=True, stage=label(result),
-                       gaps=result["gaps"] + [r["seat"] + " " + r["issue"]
+                       gaps=result["gaps"] + result["incomplete"] + [r["seat"] + " " + r["issue"]
                                               for r in result["rows"] if "issue" in r])
             return
         complete = bool(decision and decision["valid_count"] == 6)
@@ -1627,6 +1634,17 @@ def step(run, client, searcher):
                 )
                 return
             _freeze(run, text, visible)
+            from joint_opinions import active as opinion_review
+
+            if opinion_review(j) and not j.get("publication"):
+                # No comparable table and an incomplete or uncited manuscript.
+                # Never dispatch reviewers with an absent edition.
+                run.update(
+                    status="failed",
+                    stage="主笔未返回可审议稿件",
+                    error="正文不足 45 字或未引用本轮可见资料，未发起会签。原文和各席意见已保留。",
+                )
+                return
         else:
             choice, reason = parse_vote(text, j)
             j["votes"].append(dict(seat=seat, choice=choice, reason=reason, raw=text, seal=j["seal"]))

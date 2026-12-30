@@ -57,6 +57,10 @@ def choices(docs, visible, *, bound=False):
         if sid not in docs:
             continue
         doc, topics = docs[sid]
+        if topics is None:
+            # Registered interviews use verbatim event citations only. A pair
+            # of numbers in an article must never become a financial row.
+            continue
         body = doc["excerpt"]
         if topics:
             footnote = r"(?:\[\d{1,3}\])?" if bound else ""
@@ -199,10 +203,20 @@ def eligible_sources(run):
         return {s["id"]: (s, metrics[s["id"]]) for s in docs if metrics[s["id"]]}
     result = {}
     for s in docs:
+        try:
+            if date.fromisoformat(s["published_at"]) > date.today():
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
         match = _source(s, target)
-        if (match and match[0] != "industry" and s.get("published_at")
-                and date.fromisoformat(s["published_at"]) <= date.today()):
+        if match and match[0] != "industry":
             result[s["id"]] = (s, [])
+        elif scope.get("kind") in ("company", "topic", "listed") and _BUSINESS_EVENT.search(s["excerpt"]):
+            from company_originals import verified
+            from interim_sources import verified as interim_verified
+
+            if verified(s, j["target"]) or interim_verified(s, j["target"]):
+                result[s["id"]] = (s, None)
     return result
 
 
@@ -827,6 +841,29 @@ def _industry_slot(raw, row, docs):
     return line, topic+"产量"+match[1]+"，"+match[2]
 
 
+_BUSINESS_EVENT = re.compile(
+    r"(?:成立|设立|开设|开展|进入|推出|收购|并购|签署|销往|建立|拥有|受让|参股|增持|认购|投产|新设|扩建|增资|参与)[^。；，,]{2,}"
+    r"|(?:完成|宣布)[^。；，,]{1,24}(?:收购|并购)"
+    r"|(?:线上|线下|零售|经销)渠道(?:资源丰富|为主|覆盖)"
+)
+_BUSINESS_RESULT = re.compile(
+    r"年报|财报|审计|同比|净利|毛利|利润|营收|收入|营业额|盈利|亏损|现金流|回款|"
+    r"资产负债|净资产|销量|销售额|市占率|市场份额|回报率|扭亏|翻倍|翻番|[%％]"
+)
+
+
+def _business_view(quote, view):
+    """News can document an event, not establish operating results."""
+    if not _BUSINESS_EVENT.search(quote) or _BUSINESS_RESULT.search(quote):
+        return False
+    for clause in re.split("[，,。；;]", view):
+        if _BUSINESS_RESULT.search(clause) and not re.search(
+            r"若|如果|一旦|可能|假设|不代表|不能|不足以|未必|无法|尚待|需核|核实|核查|待查|待核|待验证", clause
+        ):
+            return False
+    return True
+
+
 def _read(run, rec, raw, docs):
     from joint_quality import unsupported, paired_issues
     from joint_review import audit, ballot_problem
@@ -924,7 +961,10 @@ def _read(run, rec, raw, docs):
     # A heading or an indicator name alone is not evidence of its performance.
     fact = re.search(r"增长|减少|增加|下降|下滑|回升|上升|略减|持平|提升|下调|恶化|改善|"
                      r"下跌|上涨|波动|回落|计划|正在|已完成|签订|取消|终止|面临|拟|受到|转移|受限|推迟|扩张", quote)
-    if not fact and not re.search(r"(?<![0-9])(?!(?:19|20)\d{2}年)\d", quote):
+    if topics is None:
+        if ref or not _business_view(quote, view):
+            return "企业报道需逐字引用经营事实，不能据此确认财务业绩"
+    elif not fact and not re.search(r"(?<![0-9])(?!(?:19|20)\d{2}年)\d", quote):
         return "引句只有指标或标题，缺少可核对的具体事实"
     if (ballot_problem(view) or _UNSUPPORTED.search(view) or not _QUALIFIER.search(view)
             or not _ACTION.search(view) or not _related(quote, view)):
@@ -1009,13 +1049,25 @@ def assess_checked(run):
     if not set(j["publication"]["opinion_sources"]).intersection(
             re.findall(r"\[(S[1-9]\d*)\]", j["draft"])):
         gaps.append("正文缺少同一研究对象和期间的公开原文引用。")
-    return dict(count=count, ready=count == 6 and not gaps, rows=rows, gaps=gaps)
+    # A valid set of final opinions does not establish that every earlier
+    # request succeeded. Preserve publishable work and show both facts.
+    incomplete = [
+        f"{call['seat']} 的{call['phase']}回复未完整"
+        for call in j["calls"][:18] if not j.get("refresh")
+        and call.get("phase") in ("检索", "分析", "讨论") and call.get("code") != "ok"
+    ]
+    pub = j["publication"]
+    limited = bool(pub.get("qualitative")) or len(pub.get("sections", [])) == 1
+    return dict(count=count, ready=count == 6 and not gaps, rows=rows, gaps=gaps,
+                incomplete=incomplete, qualitative=limited)
 
 
 def label(result):
+    extra = " · 前序有回复未完整" if result.get("incomplete") else ""
     if result["ready"]:
-        return "综合报告已生成 · 6/6 席意见有原文依据"
-    return f"阶段报告 · {result['count']}/6 席意见有原文依据 · 仍需补证"
+        name = "定性研究简报" if result.get("qualitative") else "综合报告"
+        return name + "已生成 · 6/6 席意见有原文依据" + extra
+    return f"阶段报告 · {result['count']}/6 席意见有原文依据 · 仍需补证" + extra
 
 
 def sections(result, decisions):

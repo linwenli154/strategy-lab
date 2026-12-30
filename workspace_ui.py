@@ -248,7 +248,7 @@ def public_input():
     if joint and joint.get('joint_route') == 'cloud':
         from joint_provider import load_config
         if getattr(load_config(), 'public_lifetime', False):
-            st.caption('每位访客每天可发起 2 次完整研究，含重新研究和完整追问。北京时间零点重置，平台总额度用完即停。')
+            st.caption('每位访客每天可发起 2 次完整研究，含重新研究和完整追问。首次发送模型请求即计一次，即使未生成报告。北京时间零点重置，平台总额度用完即停。')
     if blocked:
         st.info(blocked)
     with st.container(horizontal=True, vertical_alignment='center', key='ai_actions'):
@@ -315,7 +315,8 @@ def _inference_notice(*, public=False):
         if cfg:=settings():
             source='六个本机模型' if cfg['joint_route']=='local' else '六家云端模型，问题将发往外部服务'
             if cfg.get('opinion_protocol') == 1:
-                st.caption(source+' · 分别查证、讨论，汇总有依据的不同意见。请勿输入敏感信息。')
+                st.caption(source+' · 模型拟定检索词，系统查找原文，六席分析和讨论。请勿输入敏感信息。')
+                st.caption('公开来源以已披露的上市公司年报、行业统计和部分专题资料为主。暂不覆盖全网新闻和所有企业的最新交易。')
             else:
                 st.caption(source+' · 自动检索公开资料、讨论并会签。问题中请勿包含敏感信息。')
             return True, False
@@ -594,6 +595,39 @@ def _study_panel(study, *, expanded=False):
     return methods
 
 
+def _source_gap_notice(run):
+    """Explain a stopped lookup from this run alone, without checking or changing live quota."""
+    joint = run.get('joint') or {}
+    if (joint.get('route') != 'cloud' or run.get('status') != 'failed'
+            or run.get('stage') != '缺少证据'):
+        return ''
+    records = joint.get('calls', [])
+    calls = max(len(records), run.get('metrics', {}).get('model_calls', 0),
+                (run.get('request_progress') or {}).get('model_calls', 0))
+    if calls:
+        usage, _, _ = _joint_usage(records)
+        detail = (f'本轮已发出 {calls} 次模型请求生成检索词，已占用 1 次完整研究名额。'
+                  f'{_cost_label(usage, calls)}。')
+        retry = '再占用'
+    elif run.get('async_request_outcome_unknown') or joint.get('search_log'):
+        detail = '本轮请求与费用待核对，请先查看「研究记录与调用详情」。'
+        retry = '占用'
+    else:
+        detail = '预检未调用模型，未产生模型费用，也未占用完整研究名额。'
+        retry = '占用'
+    why = {
+        'scope': '未识别出可安全检索的公开主体，请用企业简称、证券代码或行业名称并注明年份。',
+        'background': '只取得背景摘要，缺少可核对的原文。',
+        'quota': '公开资料读取次数已达限制，稍后再试。',
+        'period': '当前年度的完整年报还不在可查范围内，近期交易也可能需要单独的公告。',
+        'unavailable': '部分公开来源暂时无法读取，不能据此判断企业没有披露。',
+        'coverage': '现有资料目录未找到与该对象及期间匹配的可用原文。',
+    }.get(joint.get('source_probe_issue'), '')
+    return ('未取得可读的公开资料，本轮已停止，未进入分析、讨论和会签。' + why + detail
+            + '\n\n请先核对研究对象和时间范围，或到「专家会议 → 上传与补充资料」选择并授权相关原文。上传材料可供分析，但不能代替独立核验的公开原文。'
+            f'「重试研究」或「带上资料重新研究」一旦发出模型请求，将{retry} 1 次完整研究名额并按实际调用计费。')
+
+
 def result_view(p):
     local = p['workspace_kind'] == 'local'
     run = p.get('run') or {}
@@ -610,6 +644,9 @@ def result_view(p):
         _scope_choice(p, study or {})
     elif study and 'brief' in study:
         methods = _study_panel(study, expanded=not study.get('advice') and (not run or running))
+    source_gap = _source_gap_notice(run)
+    if source_gap:
+        st.warning(source_gap)
     selected=current_or_retained_report(p)
     if selected:
         shown=selected['run']
@@ -681,7 +718,7 @@ def result_view(p):
             st.subheader('问题已保存' if saved else '已创建临时项目')
             if not p.get('public_library', {}).get('items'):
                 st.caption('可先在「资料库」检索年报或官方统计，再开始研究。')
-    elif not running and run.get('status') not in ('needs_clarification', 'paused'):
+    elif not source_gap and not running and run.get('status') not in ('needs_clarification', 'paused'):
         st.warning('本次研究尚未生成报告。资料与问题已保留。')
     if not selected and not waiting and not running and study:
         from audit_trail import for_project
@@ -821,9 +858,17 @@ def _joint_usage(records):
         phase = row.get('phase')
         phase = phase if phase in ('检索', '分析', '讨论', '主笔', '表决', '修订', '复审') else '模型请求'
         model = name or diagnostic_id(row.get('requested')) or '型号未确认'
+        if phase == '检索':
+            phase = '拟定检索词'
         details.append(f'{i}. {phase} · {model} · {outcome} · {label}')
     return dict(model_responses=complete, incomplete=incomplete, tokens=tokens,
                 cost_reported_calls=receipts, actual_reported_usd=total.normalize()), names, details
+
+
+def _origin_count(sources):
+    rows = [s['url'] for s in sources if s.get('original_read') is True and s.get('url')
+            and not s.get('joint_archive') and not s.get('joint_upload')]
+    return len(set(rows)), len(rows)
 
 
 def model_usage(p):
@@ -848,6 +893,8 @@ def model_usage(p):
         records = joint.get('calls', [])
         calls = max(calls, len(records))
         metrics, names, details = _joint_usage(records)
+        documents, passages = _origin_count(run.get('sources', []))
+        st.caption(f'本轮读取公开原文 {documents} 份，保留 {passages} 段摘录。拟定检索词的回复单独计数。')
     if run.get('offline_inference'):
         st.caption('本机推理 · 使用已检索原文摘录' if any(s.get('official_excerpt') for s in run.get('sources', []))
                    else '本机推理 · 未联网检索')
@@ -1010,11 +1057,11 @@ def _followup(p, running):
         st.info('追问已保留，请在专家会议中查看。')
     if linked:
         from expert_meeting import MODES as reply_modes
-        from council_ui import ask_or_hold,remaining_for_inline
+        from council_ui import ask_or_hold,remaining_for_inline,hold_reason
         mode=st.radio('追问去向',reply_modes,horizontal=True,key='thread_mode_'+p['id'])
         remaining=remaining_for_inline()
         if not remaining:
-            st.caption('本次只会保留问题。可用次数恢复后，请到专家会议确认发送。')
+            st.caption(hold_reason())
         if mode=='更新报告':
             st.caption('答复会加入待审稿。未重新通过会签前，正式版保持不变。')
     question = st.chat_input('继续追问这个研究…', key='followup_' + p['id'],
@@ -1242,7 +1289,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261229.46.3">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.47.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

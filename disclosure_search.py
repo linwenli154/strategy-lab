@@ -46,7 +46,7 @@ def _plain(value):
     return re.sub(r"</?em>", "", _compact(value), flags=re.I)
 
 
-def _candidate(row, issuer, year, end):
+def _candidate(row, issuer, year, end, *, interim=False):
     if not isinstance(row, dict):
         return None
     name = _plain(row.get("secName"))
@@ -58,6 +58,8 @@ def _candidate(row, issuer, year, end):
     # SSE titles often repeat the listed issuer, Shenzhen titles often do not.
     prefix = rf"(?:{re.escape(name)}(?:股份有限公司)?[:：-]?)?"
     annual = rf"{year}年年?度报告(?:全文|_?(?P<summary>摘要))?"
+    if interim:
+        annual = rf"{year}年半年度报告(?:全文)?"
     match = re.fullmatch(prefix + rf"(?P<report>{annual}{_VERSION})", title)
     if not match:
         return None
@@ -69,12 +71,13 @@ def _candidate(row, issuer, year, end):
             or type(stamp) is not int or not 0 < stamp < 10**13):
         return None
     published = datetime.fromtimestamp(stamp / 1000, _CST).date()
-    if not (year < published.year and published <= end and link[1] == published.isoformat()):
+    period_ok = date(year, 7, 1) <= published <= date(year, 12, 31) if interim else year < published.year
+    if not (period_ok and published <= end and link[1] == published.isoformat()):
         return None
     return {
         "title": f"{name} {match['report']}",
         "issuer": name, "code": code, "year": year,
-        "summary": bool(match["summary"]), "publisher": "巨潮资讯网",
+        "summary": not interim and bool(match["summary"]), "publisher": "巨潮资讯网",
         "published_at": published.isoformat(), "url": "https://static.cninfo.com.cn/" + path,
     }
 
@@ -148,7 +151,21 @@ def search_reports(issuer, year, *, transport=None, timeout=10):
     return rows
 
 
-def _reports(issuer, year, *, transport, timeout, listing=""):
+def search_interim(issuer, year, *, transport=None, timeout=10):
+    """A separate index for H1. Never fall back to a previous year's numbers."""
+    issuer = normalize_issuer(issuer)
+    today = datetime.now(_CST).date()
+    if type(year) is not int or not 1990 <= year <= today.year or today < date(year, 7, 1):
+        return []
+    known = {k[:3] for k in FILINGS if issuer in k[:2]}
+    if len(known) == 1:
+        code, name, org = known.pop()
+        rows = _reports(code, year, transport=transport, timeout=timeout, listing=code+","+org, interim=True)
+        return [r for r in rows if r["code"] == code and r["issuer"] == name]
+    return _reports(issuer, year, transport=transport, timeout=timeout, interim=True)
+
+
+def _reports(issuer, year, *, transport, timeout, listing="", interim=False):
     """Return matching full reports and summaries in preference order.
 
     One bounded index call per search. Do not silently use similarly named
@@ -156,14 +173,15 @@ def _reports(issuer, year, *, transport, timeout, listing=""):
     """
     issuer = normalize_issuer(issuer)
     today = datetime.now(_CST).date()
-    if type(year) is not int or not 1990 <= year < today.year:
+    if type(year) is not int or not 1990 <= year < today.year + int(interim):
         raise ServiceError("请选择已结束的会计年度。")
-    end = min(today, date(year + 1, 12, 31))
+    start = date(year, 7, 1) if interim else date(year+1, 1, 1)
+    end = min(today, date(start.year, 12, 31))
     payload = urlencode({
         "pageNum": 1, "pageSize": 30, "column": "szse", "tabName": "fulltext",
         "plate": "", "stock": listing, "searchkey": "" if listing else issuer, "secid": "",
-        "category": "category_ndbg_szsh;", "trade": "",
-        "seDate": f"{year + 1}-01-01~{end.isoformat()}",
+        "category": "category_bndbg_szsh;" if interim else "category_ndbg_szsh;", "trade": "",
+        "seDate": f"{start.isoformat()}~{end.isoformat()}",
         "sortName": "", "sortType": "", "isHLtitle": "true",
     }).encode("ascii")
     body, _, final = (transport or official_request)(
@@ -179,7 +197,7 @@ def _reports(issuer, year, *, transport, timeout, listing=""):
             return []
         raise ServiceError("无法读取公告索引，请稍后补查。")
     candidates = [item for row in result["announcements"][:30]
-                  if (item := _candidate(row, issuer, year, end))]
+                  if (item := _candidate(row, issuer, year, end, interim=interim))]
     if len({item["code"] for item in candidates}) > 1:
         raise ServiceError("该简称指向多只股票，请改用六位股票代码。")
     by_url = {}

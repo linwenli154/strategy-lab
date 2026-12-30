@@ -413,6 +413,53 @@ class SearchSession:
         self._later_read = {}
         self._lock = Lock()
 
+    def probe_company(self, run):
+        """Check a single subject against the same bounded public sources before billing."""
+        from joint_engine import _source
+        from joint_professional import _sources
+
+        j = run['joint']
+        target = j['target']
+        scope = _target(target, '') if _text(target, 2048) else None
+        if not scope:
+            j['source_probe_issue'] = 'scope'
+            return False
+        if len(resolve_scope(target).get('subjects') or []) > 1:
+            # A first company's result alone cannot determine peer coverage.
+            return True
+        query = '产量 增速' if scope[2] else _FINANCIAL_PREFIX + '主营业务 投资'
+        fallback = [y for y in (scope[3] - 1, scope[3] - 2)
+                    if _target(target, str(y)) == (*scope[:3], y)]
+        background = False
+        for year in [scope[3], *fallback]:
+            q = query if year == scope[3] else query + ' ' + str(year)
+            scratch = {'sources': []}
+            for row in self(target, q, limit=2):
+                if row.get('original_read') is True:
+                    _source(scratch, row)
+                else:
+                    background = True
+            # Save the actual in-range excerpts, not just a boolean or a URL.
+            # A later keyword query can request another year or return nothing.
+            verified = list(_sources(scratch))
+            if verified:
+                run['sources'] = verified
+                return True
+            if any(code.startswith(('usage_', 'free_')) for code in self._failures.values()):
+                j['source_probe_issue'] = 'quota'
+                return False
+        if background:
+            issue = 'background'
+        elif self._failures and any(x.startswith(('official_', 'network_', 'timeout', 'request_'))
+                                    for x in self._failures.values()):
+            issue = 'unavailable'
+        elif not scope[2] and scope[3] >= datetime.now(_CST).year:
+            issue = 'period'
+        else:
+            issue = 'coverage'
+        j['source_probe_issue'] = issue
+        return False
+
     def __call__(self, question, query, *, limit=3):
         question, query = _text(question, 2048), _text(query, 320)
         if not question or not query or type(limit) is not int or limit < 1:
@@ -534,6 +581,12 @@ class SearchSession:
             if industry:
                 return search_statistics(capacity or name, year, transport=transport, timeout=remaining())
             if normalize_issuer(code or name):
+                if year == datetime.now(_CST).year:
+                    from disclosure_search import search_interim
+                    rows = search_interim(code or name, year, transport=transport, timeout=remaining())
+                    if code and name and any(r['issuer'] != name for r in rows):
+                        raise ServiceError('证券简称与代码未同时匹配。', code='issuer_mismatch')
+                    return rows
                 rows = search_reports(code or name, year, transport=transport, timeout=remaining())
                 if not rows:
                     rows = search_by_listing(code or name, year, transport=transport, timeout=remaining())
@@ -566,6 +619,12 @@ class SearchSession:
         if not self._lock.acquire(timeout=_MAX_SECONDS):
             return []
         try:
+            if not industry and not code:
+                from company_originals import collection, lookup
+
+                entry = collection(name, question)
+                if entry and len(resolve_scope(question).get('subjects') or []) <= 1:
+                    return lookup(entry, query, cached=cached, request=request, limit=min(limit, 3))
             # A specialist page, when available, is additional evidence. The
             # official national publication must still be located separately.
             adapter = (world_indicators if foreign else sec_sources if sec else
@@ -605,6 +664,11 @@ class SearchSession:
                         continue
                     try:
                         source = cached(row['url'], lambda: read_official(row))
+                        if row.get('issuer') and '半年度报告' in row['title']:
+                            from interim_sources import passages as interim_passages
+
+                            results.extend(interim_passages(row, source, query, min(limit, 3)-len(results)))
+                            break
                         if row.get('issuer') and row.get('summary') is False:
                             from joint_professional import directions
 
