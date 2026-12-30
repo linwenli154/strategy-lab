@@ -262,7 +262,7 @@ def public_input():
                       else '读取官方统计公报，在服务器匹配指标')
             st.caption(f'{year} 年 · {"、".join(terms)}。{action}。')
         elif joint:
-            st.caption('输入企业名称、证券代码或行业和年份。研究中可进入专家会议补充资料。')
+            st.caption('可输入企业名称、证券代码、行业或具体问题。研究中可随时进入专家会议补充资料。')
         else:
             st.caption('想先查年报或官方统计，可选「仅创建项目」后进入资料库。')
         if st.button('仅创建项目', key='ai_save'):
@@ -1419,7 +1419,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.49.1">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.49.2">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):
