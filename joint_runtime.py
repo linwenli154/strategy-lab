@@ -94,7 +94,10 @@ def _create(route, config, visitor):
         from joint_local import make_client
 
         client = make_client()
-    return client, SearchSession(visitor)
+    session = SearchSession(visitor)
+    if route == "cloud" and getattr(config, "public_lifetime", False) is True:
+        session.enable_public_search()
+    return client, session
 
 
 _NOTICES = {

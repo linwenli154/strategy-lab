@@ -144,6 +144,9 @@ def _choice_prompt(j, rows):
 
 
 def prompt(j):
+    if j["publication"].get("web_choices"):
+        from joint_web_review import prompt as web_prompt
+        return web_prompt(j)
     if rows := j["publication"].get("quote_choices"):
         if j.get("opinion_format") == 2 and (ref := j["publication"].get("opinion_binding")):
             return _bound_prompt(j, rows, ref)
@@ -171,6 +174,11 @@ def prompt(j):
 
 def split(raw):
     """Isolate one separately labelled view, never reinterpret a second vote."""
+    if re.search(r"[WwＷｗ][1-9１-９]", raw):
+        from joint_web_review import split_slot
+        if chosen := split_slot(raw):
+            header, ref, _, view = chosen
+            return header, ref + " " + view
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     matches = [i for i, line in enumerate(lines) if _LINE.match(line)]
     if len(matches) != 1 or matches[0] not in (0, 1):
@@ -190,18 +198,23 @@ def eligible_sources(run):
     from joint_professional import _sources as originals
     from joint_factcheck import _source
     from joint_consistency import _verified
+    from general_sources import verified as web_original
 
     j = run["joint"]
     scope = j["professional_basis"]["scope"]
     target = normalize("NFKC", j["target"])
     docs = list(originals(run))
+    # A verified article can support qualitative advice, never an inferred
+    # statistical row or an annual filing. Search snippets remain ineligible.
+    result = {s["id"]: (s, None) for s in docs if web_original(s, j["target"])}
+    docs = [s for s in docs if s["id"] not in result]
     if scope.get("kind") == "industry":
         # A statistics bulletin contains many sectors. Only accept a matched row.
         metrics = defaultdict(list)
         for metric, _ in _verified(run, [s["id"] for s in docs]):
             metrics[metric.sid].append(metric.name.removesuffix('产量') or metric.name)
-        return {s["id"]: (s, metrics[s["id"]]) for s in docs if metrics[s["id"]]}
-    result = {}
+        result.update({s["id"]: (s, metrics[s["id"]]) for s in docs if metrics[s["id"]]})
+        return result
     for s in docs:
         try:
             if date.fromisoformat(s["published_at"]) > date.today():
@@ -878,6 +891,9 @@ def _read(run, rec, raw, docs):
             return "需补证　" + note
         return "该席认为资料不足，见原始回复"
     pub = run["joint"]["publication"]
+    if pub.get("web_choices"):
+        from joint_web_review import read
+        return read(run, rec, raw, docs)
     assigned = pub.get("opinion_binding") if run["joint"].get("opinion_format") == 2 else None
     cash_fragment = False
     literal = ""
@@ -1059,13 +1075,16 @@ def assess_checked(run):
     pub = j["publication"]
     limited = bool(pub.get("qualitative")) or len(pub.get("sections", [])) == 1
     return dict(count=count, ready=count == 6 and not gaps, rows=rows, gaps=gaps,
-                incomplete=incomplete, qualitative=limited)
+                incomplete=incomplete, qualitative=limited,
+                **({"web_report": True} if pub.get("web_report") else {}))
 
 
 def label(result):
     extra = " · 前序有回复未完整" if result.get("incomplete") else ""
     if result["ready"]:
         name = "定性研究简报" if result.get("qualitative") else "综合报告"
+        if result.get("web_report"):
+            name = "联合定性研究报告"
         return name + "已生成 · 6/6 席意见有原文依据" + extra
     return f"阶段报告 · {result['count']}/6 席意见有原文依据 · 仍需补证" + extra
 
@@ -1084,6 +1103,8 @@ def sections(result, decisions):
     assigned = next((r["ref"] for r in result["rows"] if r.get("assigned")), "")
     if assigned:
         summary.append(f"送审前统一指定 〔{assigned}〕 为六席独立判断的共同原文依据。各席意见按原话列出，允许不同结论。")
+    elif any(r.get("ref", "").startswith("W") for r in result["rows"]):
+        summary.append("各席独立选择本版公开原文。〔W〕指向逐字摘录。意见中的推断和建议由该席提出。")
     elif any(r.get("ref") for r in result["rows"]):
         summary.append("〔Q〕编号为各席自己选取的报表行，系统按编号展示原文，判断与条件保留该席原话。")
     for row in result["rows"]:

@@ -1,4 +1,4 @@
-"""Bounded public filing directions for a fresh review of a listed issuer."""
+"""Bounded public search directions. Never send a question or upload as a query."""
 
 import re
 
@@ -16,6 +16,28 @@ _TOPICS = (
     ("销售渠道收入与毛利", "年报全文 专项渠道", "销售模式|渠道|毛利|代工|经销|分销|直销"),
     ("偿债能力与应收存货", "年报全文 专项资金", "应收|负债|杠杆|偿债|存货|资产结构|杜邦"),
 )
+
+
+_DIRECTIONS = (
+    ("经营与市场变化", "主营业务 产品 订单 需求", "业务|销量|订单|产品|经营|需求"),
+    ("竞争与战略", "市场竞争 技术 研发 发展战略", "市场|战略|竞争|技术|研发|份额|创新"),
+    ("投资与项目", "投资 公告 项目 进展", "投资|项目|收购|并购|参股|入股|扩产|资本开支"),
+    ("资金与回报", "经营现金流 营业收入 利润 回款", "收入|营收|利润|财务|回款|毛利|现金|盈利|成本"),
+    ("政策与风险", "政策 风险 监管 合规", "风险|政策|监管|合规"),
+)
+
+
+def followup_tasks(run):
+    """Two targeted lookups, with a sector-specific baseline for industries."""
+    question = run["question"]
+    scope = run["joint"]["professional_basis"]["scope"]
+    ranked = sorted(_DIRECTIONS, key=lambda row: (
+        match.start() if (match := re.search(row[2], question)) else len(question) + 1
+    ))
+    chosen = ranked[:2]
+    if scope["kind"] == "industry":
+        chosen[1] = ("行业供需与规模", "行业 产量 需求 市场规模 增速", "")
+    return [dict(topic=topic, query=query) for topic, query, _ in chosen]
 
 
 def tasks(run):

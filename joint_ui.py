@@ -35,7 +35,7 @@ def status(run, report=None):
     review = j.get("review")
     manuscript = ("修订稿 · " if review.get("revised") else "首稿 · ") if review else ""
     if j.get("refresh"):
-        manuscript = "补充修订稿 · "
+        manuscript = "补充修订稿 · " if j.get("private") else "追问修订稿 · "
     if j.get("publication_version") == 1:
         report = report or delivery(run)
         if report and report.get("synthesis"):
@@ -523,6 +523,12 @@ def appendix(run):
         lines = [f"基于第 {a['base_version']} 版公开底稿。上版审议指纹 {a['parent_seal']}",
                  "本轮重新读取公开资料，结合本次选段修订。未重复上版的独立分析和讨论，不沿用旧票。",
                  "上版背景（不作本轮证据）　" + j["context"]]
+        if a.get("protocol") == 2:
+            parts = "并纳入本次授权选段" if j.get("private") else ""
+            lines[1] = (f"沿用上版公开原文 {len(a['reused'])} 段，按本次问题补查{parts}。"
+                        "本轮由主笔修订，提交六席复审，未重复独立分析和讨论，不沿用旧票。")
+            if not any(row["ids"] for row in a["log"]):
+                lines[1] += "本次补查没有新增可核对原文，无法据此确认最新进展。"
         if a.get("archive_sha256"):
             lines[0] = (f"导入第 {a['base_version']} 版。原稿所列审议指纹 {a['parent_seal']}。"
                         "仅作追溯，未核验历史回执。上版文件 SHA256 " + a["archive_sha256"])
@@ -569,6 +575,8 @@ def appendix(run):
         )
         if s.get("joint_archive"):
             source = "前版留存原文 · 原读取时间 " + s["retrieved_at"]
+        elif s["id"] in (j.get("refresh") or {}).get("reused", {}):
+            source = "沿用上版原文 · 原读取时间 " + s["retrieved_at"]
         excerpts.append(
             "["
             + s["id"]
@@ -596,6 +604,10 @@ def progress(run):
         n = len(a["log"]) + len(j["calls"])
         total = len(a["tasks"]) + 7
         st.progress(min(1, n / total), text=f"第 {j['version']} 版　{run['stage']}　·　{n}/{total}")
+        if a.get("protocol") == 2:
+            st.caption(f"沿用第 {a['base_version']} 版 · 补查 {len(a['log'])}/{len(a['tasks'])} · "
+                       f"复审收到完整回复 {sum(c['phase']=='复审' and c['code']=='ok' for c in j['calls'])}/6 · 不沿用旧票")
+            return
         st.caption(f"补查 {len(a['log'])}/{len(a['tasks'])}　复审有效票 {_tally(j,j,valid=True)}/6　不沿用旧票")
         return
     n = len(j["calls"]) + len(j["search_log"])
@@ -736,8 +748,8 @@ def _attachment(p):
         if base:
             old = base["joint"]
             st.caption(f"可直接修订 {old['target']} 第 {old['version']} 版（{old['seal'][:10]}）。"
-                       "重新补查公开原文，结合这次选段和上版公开报告修订一次，六席重新会签。"
-                       "不重复讨论，不发送此前上传的资料，最多 7 次模型调用。")
+                       "系统补查原文，结合本次选段和上版公开报告修订，交六席复审。"
+                       "不重复讨论，不发送此前上传的资料。最多 7 次模型调用，按实际用量扣平台额度。")
             short = capacity_message(refresh=True)
             if short:
                 st.info(short)
@@ -746,7 +758,8 @@ def _attachment(p):
                     st.rerun()
                 st.error(p["workspace_error"])
                 return
-            st.caption("需要六席从头研究并重新讨论时，选择下方按钮。")
+    if j.get("route") == "cloud":
+        st.caption("「带上资料重新研究」会从头研究并重新讨论，首次发送模型请求占 1 次完整研究名额，按实际用量扣平台额度。")
     if busy:
         st.caption("已保存上传资料。等当前轮结束或点击停止研究后，即可携带选段发起新一轮。")
     if blocked and blocked != short:

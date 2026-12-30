@@ -412,6 +412,12 @@ class SearchSession:
         self._failures = {}
         self._later_read = {}
         self._lock = Lock()
+        self._public_search = False
+        self._media = {}
+
+    def enable_public_search(self):
+        """Only the authorized public joint route opts into external indexes."""
+        self._public_search = True
 
     def probe_company(self, run):
         """Check a single subject against the same bounded public sources before billing."""
@@ -433,8 +439,16 @@ class SearchSession:
         background = False
         for year in [scope[3], *fallback]:
             q = query if year == scope[3] else query + ' ' + str(year)
-            scratch = {'sources': []}
-            for row in self(target, q, limit=2):
+            scratch = {'sources': [], 'joint': {'target': target}}
+            batch = self(target, q, limit=2)
+            group = self._media.get((scope[0], _text(target, 2048)))
+            if group and group.leads is None and not group.issue:
+                # A listing / statistics lookup and the two public indexes are
+                # separate physical searches. Never run either over five reads.
+                from research_tasks import remaining_request_seconds
+                remaining_request_seconds()
+                batch = self(target, q, limit=2)
+            for row in batch:
                 if row.get('original_read') is True:
                     _source(scratch, row)
                 else:
@@ -442,6 +456,13 @@ class SearchSession:
             # Save the actual in-range excerpts, not just a boolean or a URL.
             # A later keyword query can request another year or return nothing.
             verified = list(_sources(scratch))
+            if verified and any(s.get('article_binding') for s in verified):
+                from joint_web_review import choices
+                docs = {s['id']: (s, None) for s in verified}
+                cited = choices(docs, list(docs), target)
+                if len({row['sid'] for row in cited.values()}) < 2:
+                    j['source_probe_issue'] = 'limited_articles'
+                    return False
             if verified:
                 run['sources'] = verified
                 return True
@@ -577,6 +598,27 @@ class SearchSession:
         match_filings = (not industry and query.startswith(_FINANCIAL_PREFIX) and limit > 1
                          and query != joint_supplement._BASELINE)
 
+        media_key = (name, question)
+        public = (self._public_search and name and not code and not sec and not foreign
+                  and len(resolve_scope(question).get('subjects') or []) <= 1)
+
+        def articles():
+            from general_sources import ArticleSet
+            group = self._media.setdefault(media_key, ArticleSet())
+            if calls > LIMITS['max_search_calls'] - 4 and group.leads is None:
+                return []
+            try:
+                return group.collect(question, query, request=request, limit=min(limit, 3))
+            except ServiceError as exc:
+                # Preserve physical request limits even on a partial search.
+                group.issue = exc.code
+                if exc.code.startswith(('usage_', 'free_')):
+                    self._failures[('media', media_key)] = exc.code
+                    return []
+                if not exc.code.startswith('lookup_'):
+                    self._failures[('media', media_key)] = exc.code
+                return [dict(r) for r in group.articles[:min(limit, 3)]]
+
         def official_rows():
             if industry:
                 return search_statistics(capacity or name, year, transport=transport, timeout=remaining())
@@ -619,6 +661,8 @@ class SearchSession:
         if not self._lock.acquire(timeout=_MAX_SECONDS):
             return []
         try:
+            if public and media_key in self._media:
+                return articles()
             if not industry and not code:
                 from company_originals import collection, lookup
 
@@ -712,6 +756,8 @@ class SearchSession:
             except ServiceError as error:
                 if error.code.startswith(('usage_', 'free_', 'lookup_')) or error.code == 'issuer_mismatch':
                     return [dict(item) for item in results[:min(limit, 3)]]
+            if public and not results and query not in joint_supplement.EXACT_QUERIES:
+                return articles()
             if (name and not (adapter and results) and len(results) < min(limit, 3) and query != joint_supplement._BASELINE
                     and not query.startswith(('年报全文 ', '统计公报 '))):
                 try:

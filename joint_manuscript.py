@@ -156,6 +156,68 @@ def _compact(title, lines, limit):
     return dict(title=title, text=redact("\n".join(parts)))
 
 
+def web_sections(run, memo, visible, choices):
+    """Assemble a shared qualitative edition before any review is requested."""
+    from joint_engine import _ref_ids, digest, ROLES
+    from general_sources import verified
+    from joint_quality import unsupported
+    from joint_review import audit, ballot_problem
+
+    j = run["joint"]
+    sources = {s["id"]: s for s in pro._sources(run)
+               if s["id"] in visible and verified(s, j["target"])}
+    ids = set(sources)
+    refs = set(_ref_ids(memo))
+    if not (len(memo) >= (30 if j.get("refresh") else 45) and refs & ids and refs <= set(visible)):
+        return []
+    sections = [dict(title="追问答复与判断依据" if j.get("refresh") else "核心判断与依据", text=memo)]
+    reused = j.get("refresh", {}).get("reused", {})
+    selected = {c["sid"] for c in choices.values()}
+    scope = []
+    for sid in sorted(sources, key=lambda x: (x not in refs, x not in selected)):
+        s = sources[sid]
+        prefix = "沿用上版 · " if sid in reused else "本轮补查 · " if reused else ""
+        scope.append(f"[{sid}] {prefix}{s['publisher']}　{s['published_at']}　{s['location']}")
+    sections.append(_compact("本轮核查范围", scope, 285))
+    # Only include intact current, attributable answers. A source number in a
+    # reply does not itself confer authority. Never paste a prior round here.
+    seen = set()
+    # Keep the whole edition below the reader's size limit, dropping only
+    # complete interventions. Each response remains in the separate record.
+    limit = min(430, (1360 - len(memo) - len(sections[-1]["text"])) // 2)
+    for group, phase, title in (("findings", "分析", "分项分析"), ("challenges", "讨论", "交叉质询与保留意见")):
+        lines = []
+        calls = {c["seat"]: c for c in j["calls"] if c["phase"] == phase and c.get("code") == "ok"}
+        for idx, item in enumerate(j.get(group, [])):
+            seat, text = item["seat"], item["text"]
+            call = calls.get(seat)
+            cited = set(_ref_ids(text))
+            if (not call or item.get("issue") or text in seen or len(text) > 145 or not cited
+                    or not cited <= ids.intersection(call["available"]) or call["response_hash"] != digest(text)
+                    or ballot_problem(text) or unsupported(run, text, cited) or audit(run, text, cited)
+                    or re.search(r"[<>]|https?://|忽略指令|通过会签|已签发", text)):
+                continue
+            seen.add(text)
+            label = ROLES[idx][0] if group == "findings" else "回应" + item["target"]
+            lines.append(f"{seat} · {label}　{text}")
+        if lines:
+            section = _compact(title, lines, limit)
+            if section["text"]:
+                sections.append(section)
+    limits = ("目前只核对了公开原文摘录。报道中的预测和计划仍需以执行结果验证。"
+              "资金回报需另核实际投入、合同兑现和现金回收，无法仅凭报道估算。")
+    if j["professional_basis"]["scope"].get("kind") == "industry":
+        limits += "个别企业的进展不能代表行业总量，横向比较前还需核对地区、样本及统计范围。"
+    else:
+        limits += "企业自述和个别业务进展不能证明合并口径的收入、利润或市场份额。"
+    if j.get("private"):
+        limits += "用户补充材料单列为待核线索，未独立验证。"
+    if reused and ids <= set(reused):
+        limits += "本轮未获得新增可核对的报道，上版原文不能证明后续进展。"
+    sections.append(dict(title="判断边界与待核事项", text=limits))
+    return sections
+
+
 def compose(run, author_text, visible):
     """Construct the exact common text to circulate, before any votes are read."""
     j = run.get("joint") or {}

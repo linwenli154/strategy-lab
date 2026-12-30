@@ -248,7 +248,8 @@ def public_input():
     if joint and joint.get('joint_route') == 'cloud':
         from joint_provider import load_config
         if getattr(load_config(), 'public_lifetime', False):
-            st.caption('每位访客每天可发起 2 次完整研究，含重新研究和完整追问。首次发送模型请求即计一次，即使未生成报告。北京时间零点重置，平台总额度用完即停。')
+            st.caption('每位访客每天可发起 2 次完整研究，含重新研究。首次发送模型请求即计一次，即使未生成报告。'
+                       '同一范围的短复审单独计费，不占完整研究次数。北京时间零点重置次数，平台总额度用完即停。')
     if blocked:
         st.info(blocked)
     with st.container(horizontal=True, vertical_alignment='center', key='ai_actions'):
@@ -316,7 +317,8 @@ def _inference_notice(*, public=False):
             source='六个本机模型' if cfg['joint_route']=='local' else '六家云端模型，问题将发往外部服务'
             if cfg.get('opinion_protocol') == 1:
                 st.caption(source+' · 模型拟定检索词，系统查找原文，六席分析和讨论。请勿输入敏感信息。')
-                st.caption('公开来源以已披露的上市公司年报、行业统计和部分专题资料为主。暂不覆盖全网新闻和所有企业的最新交易。')
+                st.caption('系统联网查找年报、行业统计和公开报道，核对研究对象、期间和正文。'
+                           '公开来源覆盖有限，未取得可核对原文时会说明原因。')
             else:
                 st.caption(source+' · 自动检索公开资料、讨论并会签。问题中请勿包含敏感信息。')
             return True, False
@@ -621,9 +623,11 @@ def _source_gap_notice(run):
         'quota': '公开资料读取次数已达限制，稍后再试。',
         'period': '当前年度的完整年报还不在可查范围内，近期交易也可能需要单独的公告。',
         'unavailable': '部分公开来源暂时无法读取，不能据此判断企业没有披露。',
-        'coverage': '现有资料目录未找到与该对象及期间匹配的可用原文。',
+        'coverage': '在可读取的公开来源中，未找到与该对象及期间匹配的原文。',
     }.get(joint.get('source_probe_issue'), '')
-    return ('未取得可读的公开资料，本轮已停止，未进入分析、讨论和会签。' + why + detail
+    summary = ('可核对的相关报道不足两篇，暂时无法交叉核验。'
+               if joint.get('source_probe_issue') == 'limited_articles' else '未取得可读的公开资料，')
+    return (summary + '本轮已停止，未进入分析、讨论和会签。' + why + detail
             + '\n\n请先核对研究对象和时间范围，或到「专家会议 → 上传与补充资料」选择并授权相关原文。上传材料可供分析，但不能代替独立核验的公开原文。'
             f'「重试研究」或「带上资料重新研究」一旦发出模型请求，将{retry} 1 次完整研究名额并按实际调用计费。')
 
@@ -720,6 +724,8 @@ def result_view(p):
                 st.caption('可先在「资料库」检索年报或官方统计，再开始研究。')
     elif not source_gap and not running and run.get('status') not in ('needs_clarification', 'paused'):
         st.warning('本次研究尚未生成报告。资料与问题已保留。')
+    if not running and run.get('error') and (run.get('joint') or {}).get('refresh'):
+        st.warning(run['error'])
     if not selected and not waiting and not running and study:
         from audit_trail import for_project
         from audit_ui import show
@@ -893,8 +899,13 @@ def model_usage(p):
         records = joint.get('calls', [])
         calls = max(calls, len(records))
         metrics, names, details = _joint_usage(records)
-        documents, passages = _origin_count(run.get('sources', []))
-        st.caption(f'本轮读取公开原文 {documents} 份，保留 {passages} 段摘录。拟定检索词的回复单独计数。')
+        reused = (joint.get('refresh') or {}).get('reused') or {}
+        documents, passages = _origin_count([s for s in run.get('sources', []) if s.get('id') not in reused])
+        if reused:
+            st.caption(f'沿用上版公开原文 {len(reused)} 段，本次补查新增 {documents} 份原文、{passages} 段摘录。'
+                       '主笔修订与六席复审按实际模型调用计费。')
+        else:
+            st.caption(f'本轮读取公开原文 {documents} 份，保留 {passages} 段摘录。拟定检索词的回复单独计数。')
     if run.get('offline_inference'):
         st.caption('本机推理 · 使用已检索原文摘录' if any(s.get('official_excerpt') for s in run.get('sources', []))
                    else '本机推理 · 未联网检索')
@@ -1017,7 +1028,10 @@ def _launch(p, running):
     if run.get('joint') and run.get('status')=='partial':
         return
     if (run.get('joint') or {}).get('refresh'):
-        st.caption('如需再次复审，请重新选择上版报告及本轮选段并授权。')
+        if run['joint'].get('private'):
+            st.caption('如需再次复审，请重新选择上版报告及本轮选段并授权。')
+        else:
+            st.caption('上版报告仍可在「专家会议」查看。可在下方重新提交同一范围的追问。')
         return
     if not joint and not inference_options('local' if local or p.get('research_case') else 'public')[0]:
         st.caption('AI 暂不可用。项目内计算、补充资料和现有报告仍可使用。')
@@ -1041,17 +1055,31 @@ def _followup(p, running):
     j=(p.get('run') or {}).get('joint') or {}
     reuse=False
     from joint_runtime import capacity_message
-    blocked = capacity_message() if not running and j.get('route') == 'cloud' else ''
-    if blocked and j:
+    cloud = not running and j.get('route') == 'cloud'
+    blocked = capacity_message() if cloud else ''
+    from joint_refresh import followup_base, start as start_review
+    base = followup_base(p) if cloud and j.get('auto_review') else None
+    short_blocked = capacity_message(refresh=True) if base else ''
+    if base and blocked and not short_blocked:
+        st.info('目前仅可追问同一对象和期间。' + blocked)
+    elif blocked:
         st.info(blocked)
+    elif short_blocked:
+        st.info('上版复审暂不可用。' + short_blocked)
     if j and not running:
         if j['private']:
             from joint_ui import _reuse_choice
             reuse = _reuse_choice(p)
-        if j.get('opinion_protocol') == 1:
-            st.caption('追问会重新查证并汇总各席意见。可在「专家会议」上传补充资料。')
+        if base:
+            st.caption(f'追问 {base["joint"]["target"]} 时，沿用第 {base["joint"]["version"]} 版的公开原文与讨论摘要，'
+                       '补查后由主笔修订、六席重新复审，最多 7 次模型调用，按实际用量扣平台额度。'
+                       '更换对象或期间会另做完整研究，首次调用占 1 次名额。')
+        elif cloud:
+            st.caption('本轮没有可直接复审的公开底稿。发送问题会发起完整研究，'
+                       '首次调用占 1 次名额，按实际用量扣平台额度。')
         else:
-            st.caption('追问将重新取证和会签。请在「专家会议」上传补充资料。')
+            st.caption('追问将重新取证和会签。')
+        st.caption('补充附件请在「专家会议 → 上传与补充资料」选择文件、勾选授权，并从那里提交。下方追问不会自动发送新附件。')
     linked=not j and any((p.get('council') or {}).get(k) for k in ('files','turns','rounds'))
     if st.session_state.pop('held_followup_'+p['id'],False):
         st.info('追问已保留，请在专家会议中查看。')
@@ -1065,8 +1093,18 @@ def _followup(p, running):
         if mode=='更新报告':
             st.caption('答复会加入待审稿。未重新通过会签前，正式版保持不变。')
     question = st.chat_input('继续追问这个研究…', key='followup_' + p['id'],
-                             disabled=running or bool(blocked) or (local and not p.get('material_consent')))
+                             disabled=running or (bool(short_blocked) if base else bool(blocked))
+                             or (local and not p.get('material_consent')))
     if question:
+        if base:
+            if followup_base(p, question) is base:
+                if start_review(p, base, question):
+                    st.rerun()
+                st.error(p['workspace_error'])
+                return
+            if blocked:
+                st.warning('问题未匹配上版的对象或期间，需要完整研究，未发出请求。' + blocked)
+                return
         if linked:
             try:
                 sent=ask_or_hold(p,question,remaining,mode=mode)
@@ -1104,7 +1142,7 @@ def _materials(p):
                 _source_list(p['run'])
     elif any(not s.get('official_excerpt') for s in (p.get('run') or {}).get('sources', [])):
         st.subheader('研究中的其他来源')
-        _source_list({'sources': [s for s in p['run']['sources'] if not s.get('official_excerpt')]})
+        _source_list(dict(p['run'], sources=[s for s in p['run']['sources'] if not s.get('official_excerpt')]))
 
 
 def _source_list(run):
@@ -1112,10 +1150,13 @@ def _source_list(run):
     from reporting import safe_url
     if not run.get('sources'):
         st.caption('还没有可查看的公开来源。取得的资料会按报告中的来源编号列在这里。')
+    reused = ((run.get('joint') or {}).get('refresh') or {}).get('reused') or {}
     for source in run.get('sources', []):
         url = safe_url(source.get('url', ''))
         with st.container(border=True):
             st.text(' · '.join(str(v) for v in (source.get('id'), source.get('title') or url) if v))
+            if source.get('id') in reused:
+                st.caption('沿用上版原文，以下为原读取时间。')
             if excerpt:=source.get('snippet') or source.get('excerpt'):
                 st.text(excerpt[:600])
             if source.get('published_at'):
@@ -1289,7 +1330,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.47.1">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.48.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

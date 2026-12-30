@@ -51,7 +51,18 @@ def freeze(run, memo, visible):
         if j.get("refresh"):
             j["line_recount"] = 1
     sections = compose(run, memo, visible)
-    if "refresh" in j:
+    web_choices = {}
+    if not sections and j.get("opinion_protocol") == 1 and j["route"] == "cloud":
+        from joint_opinions import eligible_sources
+        from joint_web_review import choices as web_rows
+        from joint_manuscript import web_sections
+
+        web_choices = web_rows(eligible_sources(run), visible, j["target"])
+        if web_choices:
+            sections = web_sections(run, memo, visible, web_choices)
+            if not sections:
+                return memo
+    if "refresh" in j and not web_choices:
         # Send the exact authored answer to all six reviewers. Place it
         # before the computed tables, never as a post-vote annotation.
         from joint_revision import _official_note
@@ -60,8 +71,8 @@ def freeze(run, memo, visible):
         sections = [dict(title="补查后的判断与行动条件", text=memo), *sections]
         if notes:
             sections.append(dict(title="报表补查与口径", text="\n".join(notes)))
-    qualitative = not sections
-    if qualitative:
+    qualitative = bool(web_choices) or not sections
+    if not sections:
         # No parsed, comparable table. Keep the actual qualitative manuscript,
         # including its citations. Never pad it with unrelated data.
         from joint_engine import _ref_ids
@@ -90,7 +101,9 @@ def freeze(run, memo, visible):
             eligible = eligible_sources(run)
             j["publication"]["opinion_sources"] = [sid for sid in visible if sid in eligible]
             bound = j.get("opinion_format") == 2
-            rows = choices(eligible, visible, bound=bound)
+            if web_choices:
+                j["publication"].update(web_choices=web_choices, web_report=True)
+            rows = {} if web_choices else choices(eligible, visible, bound=bound)
             j["publication"]["quote_choices"] = rows
             if bound and rows:
                 from joint_opinions import binding
@@ -232,7 +245,16 @@ def _check(run, *, interrupted=False):
     if "opinion_protocol" in j:
         from joint_opinions import active, eligible_sources
         allowed = eligible_sources(run)
-        if "quote_choices" in pub:
+        if "web_choices" in pub or "web_report" in pub:
+            from joint_web_review import choices as web_rows
+            from joint_manuscript import web_sections
+
+            web = web_rows(allowed, pub["visible"], j["target"])
+            if (not web or pub.get("web_choices") != web or pub.get("web_report") is not True
+                    or pub.get("qualitative") is not True or pub.get("quote_choices") != {}
+                    or pub["sections"] != web_sections(run, j["author_raw"], pub["visible"], web)):
+                return None
+        elif "quote_choices" in pub:
             from joint_opinions import choices, binding
             rows = choices(allowed, pub["visible"], bound=bound)
             if pub["quote_choices"] != rows or (bound and rows and pub.get("opinion_binding") != binding(run, rows)):
@@ -520,9 +542,10 @@ def delivery(run):
     j = run["joint"]
     sections = deepcopy(j["publication"]["sections"])
     limited = bool(j["publication"].get("qualitative")) or len(sections) == 1
-    summary = "本轮材料只支持定性研究，未形成完整的多板块分析。" if limited else sections[0]["text"]
+    web = j["publication"].get("web_report")
+    summary = "本轮材料只支持定性研究，未形成完整的多板块分析。" if limited and not web else sections[0]["text"]
     lines = ["投票范围为以上报告正文。下方附表、个人意见和研究底稿单独保留。"]
-    if j.get("ballot_reader_version") == 2:
+    if j.get("ballot_reader_version") == 2 and not web:
         from joint_engine import parse_vote
 
         legacy = dict(j)
@@ -576,13 +599,19 @@ def delivery(run):
             sections.append(dict(title=f"分项意见 · {item['id']}", text="\n\n".join(details)))
     if synthesis:
         sections[insertion:insertion] = opinion_sections(synthesis, items)
-        if offered := j["publication"].get("quote_choices"):
+        if offered := j["publication"].get("web_choices") or j["publication"].get("quote_choices"):
             entries = [f"{code} [{row['sid']}] {row['quote']}" for code, row in offered.items()]
             sections.append(dict(title="本版选引清单", text="\n".join(entries)))
+        if web:
+            from general_sources import verified
+            originals = [f"[{s['id']}] {s['title']}　{s['publisher']}　{s['published_at']}　{s['location']}\n{s['url']}"
+                         for s in run["sources"] if s["id"] in j["publication"]["opinion_sources"]
+                         and verified(s, j["target"])]
+            sections.append(dict(title="公开报道原文索引", text="\n\n".join(originals)))
     sections.extend(workpapers(run))
     return dict(
         **receipt,
-        title=j["target"] + (" · 定性研究简报" if limited else " · 联合研究报告"),
+        title=j["target"] + (" · 联合定性研究报告" if web else " · 定性研究简报" if limited else " · 联合研究报告"),
         status=label(synthesis) if synthesis else "定性研究简报" if limited else "研究报告已生成",
         **({"synthesis": synthesis} if synthesis else {}),
         qualitative=limited,

@@ -127,6 +127,7 @@ def direct(run, index, query):
 def _sources(run):
     from collections import Counter
     from joint_engine import digest
+    from general_sources import verified as web_original
     from official_transport import research_original
 
     sources = run.get("sources", [])
@@ -147,9 +148,10 @@ def _sources(run):
             or not isinstance(excerpt, str)
             or not 1 <= len(excerpt) <= 550
             or s.get("text", excerpt) != excerpt
-            or not research_original(s.get("url"))
+            or not isinstance(s.get("url"), str)
             or s.get("content_hash") != digest([s["url"], excerpt])
             or not re.fullmatch("[a-f0-9]{64}", str(s.get("original_hash")))
+            or not (research_original(s["url"]) or web_original(s, run.get("joint", {}).get("target", "")))
         ):
             continue
         yield dict(s, text=excerpt)
@@ -272,6 +274,13 @@ def guide(run, visible, phase, index, budget):
     data = panels(run, visible)
     strategy = data.get("strategy", {})
     lines = ["程序核算及方法建议。核对原文后再引用，保留编号。不要把建议写成已发生的事实。"]
+    from general_sources import verified as web_original
+    if any(s["id"] in visible and web_original(s, run["joint"]["target"]) for s in _sources(run)):
+        lines.append("公开报道仅证明来源所述，区分实际交付、计划、预测与公司自述。个案不能证明行业总量，"
+                     "新闻不能代替财报。使用可见原文编号，无数字时作有条件的定性分析。")
+        if phase in ("分析", "讨论", "主笔", "修订"):
+            lines.append("先写与本题相关的可核实事实并标注[S编号]，说明经营影响、限制及下一步行动。"
+                         "不猜测市场份额、财务表现与投资收益。正文引用本轮公开原文，追问要直接答复新问题。")
     from company_originals import accepts_url
     if any(s.get("id") in visible and "半年度报告" in s.get("title", "") and
            s.get("publisher") == "巨潮资讯网" for s in run.get("sources", [])):

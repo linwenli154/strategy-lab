@@ -221,6 +221,26 @@ def _panel_limits(p, cfg):
     return True
 
 
+def joint_study(p, text):
+    """Use the same scope preview for review admission and actual dispatch."""
+    from joint_engine import scoped_study
+    study = scoped_study(p, text, study_for(p, text))
+    old = p.get('run') or {}
+    prior = old.get('study', {}).get('scope') or {}
+    scope = study['scope']
+    # Short-name inference sometimes treats question words before “风险” as
+    # a company. Keep the earlier subject only for plain follow-up phrases.
+    if (old.get('joint', {}).get('route') == 'cloud'
+            and len(prior.get('subjects', [])) == 1 and not pending(prior)
+            and scope.get('kind') == 'company' and scope.get('origin') == 'inferred'
+            and not pending(scope) and not re.search(
+                r'改为|改看|切换|换到|换成|对比|比较|集团|公司|股份|科技|有限|行业|产业|[0-9]{6}', text)
+            and re.search(r'哪些|如何|什么|是否|哪个|为何|需要核实|上述|这项|这次|的主要|最重要|个主要',
+                          scope.get('label', ''))):
+        return study_for(p, text, selected=dict(prior, origin='inherited'))
+    return study
+
+
 def start_research(p, question=None, *, consent=False, panel=False, joint_parts=(), reuse_private=False):
     """Explicit start/follow-up only. This prepares a run without sending it."""
     return _start_configured(p, question or p['question'], None, consent=consent, panel=panel,
@@ -273,10 +293,7 @@ def _start_configured(p, text, cfg, *, consent=False, panel=False, joint_parts=(
         p = deepcopy(p)
     saved=_remember_successful_report(p)
     old=p.get('run')
-    study = study_for(p, text)
-    if route:
-        from joint_engine import scoped_study
-        study=scoped_study(p,text,study)
+    study = joint_study(p, text) if route else study_for(p, text)
     scope = study['scope']
     if old:
         p.setdefault('run_history', []).append(deepcopy(old))

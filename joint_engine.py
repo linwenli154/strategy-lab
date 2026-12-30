@@ -103,6 +103,7 @@ def _source(run, row):
             publisher=clean(row.get("publisher", ""), 60),
             location=clean(row.get("location", ""), 90),
             original_hash=clean(row.get("content_hash", ""), 80),
+            **({"article_binding": row["article_binding"]} if row.get("article_binding") else {}),
         )
     )
     return sid
@@ -447,8 +448,11 @@ def _biblio(run, prefer=()):
         )
     )
     lines = []
+    media = {s["id"]: s for s in run["sources"] if s.get("article_binding")}
     for s in rows:
         kind = "用户提供" if s["upload"] else "原文" if s["original"] else "摘要"
+        if source := media.get(s["id"]):
+            kind = f"{source['publisher']} {source['published_at']} 报道"
         if s.get("archive"):
             kind = "前版原文留存，读取于" + s["archive"]
         extent = 550 if (run["joint"].get("professional_version") == 1 or s["upload"]
@@ -493,6 +497,9 @@ def _selection(run):
         # Bind institution, location and edition to the same published evidence.
         revision["origins"] = [[s.get(k) for k in ("publisher", "location", "published_at", "original_hash")]
                                for s in run["sources"]]
+    if any("article_binding" in s for s in run["sources"]):
+        revision["articles"] = [[s["id"], s.get("article_binding"), s.get("retrieved_at")]
+                                for s in run["sources"] if "article_binding" in s]
     if "ballot_quality_version" in j:
         revision["ballot_quality_version"] = j["ballot_quality_version"]
     if "evidence_review_version" in j:
@@ -558,6 +565,11 @@ def _writing_scope(run):
     if run["joint"].get("research_depth_version") in (1, 2):
         shared = ("\n每句数字在句末标出实际来源。可原样引用程序换算，禁止自行移动小数点。"
                   "分清事实和假设。明确优先方案和代价，并各用一句‘若…则…’列明行动与反转条件，写出跟踪指标，不能编造阈值。")
+    if any(s.get("article_binding") for s in run["sources"]):
+        return ("尽量对照两份不同的可见报道，分三段写清结论、相互支持或冲突的事实、决策条件。"
+                "每项事实句末用[S编号]，不要写数字。只把已发生的事项当作事实，注明主体和出处。"
+                "解释一个关键机制和一个替代解释，说明哪些后续迹象能区分它们。"
+                "报道无法证实收入、市场份额或盈利，预测、计划和个案不能替代经营数据。")
     if _mode(run) == "行业":
         return shared + ("紧扣行业问题，明示统计范围。分列官方增速和两期公布原值的变化，分别标年份，"
                          "两期对照同时引两份公报。勿臆测差异原因。区分供给、实际需求和单家企业业绩。")
@@ -715,7 +727,11 @@ def _prompt(run, phase, i):
         request += _writing_scope(run)
     if j.get("delivery_version") and phase in ("分析", "讨论"):
         request += "使用方括号标明实际原文编号，勿用席位编号代替。用一条可查证的观察说明对决策的影响。"
-    if j.get("research_depth_version") in (1, 2):
+    media = any(s.get("article_binding") for s in run["sources"])
+    if media and phase in ("分析", "讨论"):
+        request += ("围绕报道中的具体事件提出一项可检验的判断。每句话标出对应原文编号。"
+                    "只做定性判断，勿用数字。区分报道所述、预测、推断与待核事实。")
+    if not media and j.get("research_depth_version") in (1, 2):
         from joint_depth import guidance, desk
 
         visible = re.findall(r"(?m)^\[(S[1-9]\d*)\] ", packet)
@@ -751,7 +767,7 @@ def _prompt(run, phase, i):
         request += "若理由中要求退回或关键依据不成立，票型须与该理由相符。"
     if j.get("route") == "local" and phase in ("分析", "讨论", "表决"):
         request += "\n\n答复格式　仅写一句完整的中文句子，以句号结束。"
-    if j.get("decision_guard_version") == 1 and phase in ("主笔", "表决"):
+    if not media and j.get("decision_guard_version") == 1 and phase in ("主笔", "表决"):
         from joint_depth import writing_rules, voting_rules
 
         visible = re.findall(r"(?m)^\[(S[1-9]\d*)\] ", packet)
@@ -766,7 +782,7 @@ def _prompt(run, phase, i):
     # Budget is measured in bytes; a vote never sees a truncated manuscript.
     user = head + "证据包（摘要须复核，用户资料未经独立核验）\n" + packet + "\n" + request
     messages = [dict(role="system", content=system), dict(role="user", content=user)]
-    if j.get("professional_version") == 1:
+    if not media and j.get("professional_version") == 1:
         from joint_professional import guide as professional_guide
 
         visible = re.findall(r"(?m)^\[(S[1-9]\d*)\] ", packet)
