@@ -118,6 +118,18 @@ def _remember_successful_report(p):
     saved=p.get('last_successful_report')
     if saved:
         source = saved['run']
+        # Older retained reports omitted the binding for news excerpts. Rebuild
+        # only from the verified edition with the very same ID and seal.
+        joint = source.get('joint') or {}
+        if ((joint.get('publication') or {}).get('web_report') and joint.get('seal')
+                and not any(s.get('article_binding') for s in source.get('sources', []))):
+            for old in reversed(p.get('run_history', [])):
+                if (old.get('id') == source.get('id') and not old.get('data_stale')
+                        and (old.get('joint') or {}).get('seal') == joint['seal']
+                        and (restored := successful_report_snapshot(old))):
+                    saved = dict(saved, run=dict(restored, data_stale=source.get('data_stale', False)))
+                    source = saved['run']
+                    break
         # Uploaded files may cover several entities as well. A failed
         # follow-up must not reattach the last answer for a different entity.
         if (p['workspace_kind'] != 'local' or source.get('study')) and (

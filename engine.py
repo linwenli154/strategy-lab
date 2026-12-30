@@ -62,6 +62,12 @@ def successful_report_snapshot(run):
         ('id','title','url','retrieved_at','published_at','original_read','cached',
          'official_excerpt','page','location','excerpt','publisher','library_id','content_hash','original_hash','joint_upload','joint_archive','kind') if k in s}
         for s in run.get('sources',[]) if isinstance(s,dict)]
+    # A public article is bound to its short excerpt and read time. Preserve
+    # both in the retained edition without keeping the downloaded page.
+    originals = (r for r in run.get('sources', []) if isinstance(r,dict))
+    for s, original in zip(result['sources'], originals):
+        if publication and original.get('article_binding') and original.get('text') == s.get('excerpt'):
+            s.update(article_binding=original['article_binding'], text=s['excerpt'])
     return result
 
 

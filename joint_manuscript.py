@@ -162,8 +162,10 @@ def web_sections(run, memo, visible, choices):
     from general_sources import verified
     from joint_quality import unsupported
     from joint_review import audit, ballot_problem
+    from joint_refresh import review_text
 
     j = run["joint"]
+    memo = review_text(run, memo)
     sources = {s["id"]: s for s in pro._sources(run)
                if s["id"] in visible and verified(s, j["target"])}
     ids = set(sources)

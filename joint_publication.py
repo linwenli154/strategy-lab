@@ -66,9 +66,10 @@ def freeze(run, memo, visible):
         # Send the exact authored answer to all six reviewers. Place it
         # before the computed tables, never as a post-vote annotation.
         from joint_revision import _official_note
+        from joint_refresh import review_text
         notes = [f"[{s['id']}] {note}" for s in run["sources"] if s["id"] in visible
                  and s.get("original_read") and (note := _official_note(s))]
-        sections = [dict(title="补查后的判断与行动条件", text=memo), *sections]
+        sections = [dict(title="补查后的判断与行动条件", text=review_text(run, memo)), *sections]
         if notes:
             sections.append(dict(title="报表补查与口径", text="\n".join(notes)))
     qualitative = bool(web_choices) or not sections

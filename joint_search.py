@@ -25,7 +25,7 @@ import joint_supplement
 import industry_sources
 import sec_sources
 import world_indicators
-from subject_labels import is_sector_label
+from subject_labels import REGION, is_sector_label
 from official_transport import _OfficialDeadline, official_request, original_url
 from original_locator import locate_original
 from providers import ServiceError, _DeadlineHTTPSConnection, _read_bounded, now
@@ -84,11 +84,24 @@ def _text(value, maxlen):
                   or redact(value) != value) else value
 
 
+# Separate a public name from the analytical topic even if an inferred
+# short name absorbed part of the topic, e.g. after "的供应链" before "风险".
+# Keep explicit legal names, tickers and multi-company scopes intact.
+_TOPIC_BOUNDARY = re.compile(
+    r'(?<=.{2})(?:\s*的\s*(?:供|客|销|渠|增|研|技|产|成|现|核|商|盈|资|上游|下游|优劣|'
+    r'投|经|竞|战|业|发|财|市|利|风|营|主|价|壁垒|护城河|国际化|海外|全球|'
+    r'订单|需求|上下游|采购|行业地位|行业定位|行业排名)|'
+    r'\s*(?:在(?:' + REGION + r')市场|(?:海外|国内|全球)?(?:竞争格局|竞争力|竞争优势|'
+    r'供应链(?:分析|安全|管理|风险|布局|韧性|情况)|销售渠道|成本结构|主营业务|主要产品|'
+    r'核心产品|技术壁垒|研发投入|客户集中度|市场份额|商业模式|(?i:SWOT|PESTEL?)分析)))')
+
+
 def _unlisted(text):
     # A short standalone name may not be in the old alias dictionary. Stop
     # before the purpose or time period. Never use the model as a name source.
     stem = re.sub(r'^(?:(?:请|帮我|深入|全面|研究|分析|评估|调研|对|一下|关于|比较|看看)\s*)+', '', text)
-    stem = re.split(r'[,，。？！!?;；:、()\n]|(?:19|20)\d{2}|的(?:投|经|竞|战|业|发|财|市|利|风|营|主)|'
+    stem = _TOPIC_BOUNDARY.split(stem, maxsplit=1)[0]
+    stem = re.split(r'[,，。？！!?;；:、()\n]|(?:19|20)\d{2}|'
                     r'未来|最近|过去|近[数一二两三四五六七八九十\d]|经营情况|投资价值|竞争格局|'
                     r'战略分析|财务分析|盈利能力|主营业务|业务情况|行业研究', stem, maxsplit=1)[0]
     stem = stem.strip().removesuffix('的')
@@ -104,6 +117,16 @@ def _target(question, query):
         return None
     subjects = scope.get('subjects') or [_unlisted(question)]
     selected = next((s for s in subjects if any(term and term in query for term in _identity(s))), subjects[0])
+    if len(subjects) == 1 and (
+            (scope['kind'] == 'company' and scope.get('origin') == 'inferred')
+            or (scope['kind'] == 'industry' and selected.endswith(('市场', '的行业')))):
+        shorter = _unlisted(question)
+        if shorter and selected.startswith(shorter) and shorter != selected:
+            tail = selected[len(shorter):]
+            if (scope['kind'] == 'company' or
+                    re.fullmatch(r'的行业|(?:的|在)(?:' + REGION + r')?市场', tail)):
+                selected = shorter
+                scope = resolve_scope(shorter)
     name, code = _identity(selected)
     industry = not code and (scope['kind'] == 'industry' or is_industry(selected)
                              or name.endswith(('行业', '产业', '市场', '赛道', '制造业')))
@@ -418,6 +441,30 @@ class SearchSession:
     def enable_public_search(self):
         """Only the authorized public joint route opts into external indexes."""
         self._public_search = True
+
+    def prefer_existing_articles(self, run):
+        """Reuse the verified source type, never the old article as a new read."""
+        from general_sources import ArticleSet, verified
+
+        joint = run.get('joint') or {}
+        refresh = joint.get('refresh') or {}
+        reused = refresh.get('reused')
+        if (not self._public_search or joint.get('route') != 'cloud' or refresh.get('protocol') != 2
+                or not isinstance(reused, dict) or not reused):
+            return False
+        question = _text(joint.get('target'), 2048)
+        target = _target(question, '') if question else None
+        if (not target or not target[0] or target[1]
+                or len(resolve_scope(question).get('subjects') or []) > 1):
+            return False
+        previous = [s for s in run.get('sources', []) if s.get('id') in reused]
+        if ({s['id'] for s in previous} != set(reused)
+                or any(s.get('retrieved_at') != reused[s['id']] or not verified(s, question)
+                       for s in previous)):
+            return False
+        with self._lock:
+            self._media.setdefault((target[0], question), ArticleSet())
+        return True
 
     def probe_company(self, run):
         """Check a single subject against the same bounded public sources before billing."""

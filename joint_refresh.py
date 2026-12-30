@@ -207,7 +207,7 @@ def _prepare(p, version, seal, archive_sha256=None, *, previous=None):
         if not reused or _usable(run) != set(reused):
             p["workspace_error"] = "无法核对上版原文与当前研究对象，未开始复审。"
             return False
-        j["refresh"].update(protocol=2, reused=reused)
+        j["refresh"].update(protocol=2, reused=reused, citation_format=2)
     if archive_sha256:
         j["refresh"]["archive_sha256"] = archive_sha256
     run.update(stage="补查公开原文 · " + plan[0]["topic"])
@@ -245,6 +245,8 @@ def _collect(run, searcher):
     ids = []
     token = publish_request_progress("search", "started")
     try:
+        if a["protocol"] == 2 and hasattr(searcher, "prefer_existing_articles"):
+            searcher.prefer_existing_articles(run)
         for row in searcher(j["target"], task["query"], limit=2)[:2]:
             if (not row.get("original_read") or row.get("joint_upload") or row.get("joint_archive")
                     or a["protocol"] == 1 and row.get("publisher") != "巨潮资讯网"):
@@ -318,6 +320,19 @@ def _followup_prompt(run, phase):
         user += line
         line_bytes += size
         visible.append(sid)
+    if phase == "修订" and j["refresh"].get("citation_format") == 2:
+        ids = "、".join(f"[{sid}]" for sid in visible if sid in originals)
+        body = (
+            f"\n仅使用本轮公开原文编号 {ids}。从中逐字复制一个与问题有关的编号作为全文开头，"
+            "紧跟该原文中的具体事项，再回答追问。其余事实逐句写相应原文编号，每个编号单独用英文方括号。"
+            "不引用上版摘要中的编号，不写标题、表决或签发情况。"
+            "用两段共约一百五十字说明对上版判断的影响、局限和可执行的验证方法。"
+            "若证据不足，说明原文能证实什么、仍缺什么，不虚构细节。旧材料不能证明最新进展。"
+        )
+        if not any(s in originals and s not in retained for s in visible):
+            body += "请明确本轮没有新增可引用的公开原文。"
+        if j["private"]:
+            body += "另用一句话解释授权选段[S1]的影响或局限，只视为待核信息。"
     if (not originals.intersection(visible) or j["private"] and "S1" not in visible
             or len((system + user + body).encode()) > 16800
             or phase == "复审" and visible != allowed):
@@ -403,6 +418,49 @@ def _valid_evidence(run):
             and set(ids[:len(reused)]) == set(reused) and ids[len(reused):] == hits)
 
 
+_BRACKET = re.compile(r"(?<![\[【〔［])(?:\[[^][\n]{1,96}\]|【[^【】\n]{1,96}】|〔[^〔〕\n]{1,96}〕|［[^［］\n]{1,96}］)(?![\]】〕］])")
+_ID = r"[Ss][ \t]*[1-9][0-9]*"
+_IDS = re.compile(rf"{_ID}(?:[ \t]*[,、;][ \t]*{_ID})*")
+
+
+def review_text(run, raw):
+    """Normalize explicit IDs only. Keep the wire text for the original receipt."""
+    a = run["joint"].get("refresh", {})
+    if a.get("protocol") != 2 or a.get("citation_format") != 2:
+        return raw
+
+    def converted(match):
+        inner = match[0][1:-1].translate(str.maketrans(
+            "Ｓｓ０１２３４５６７８９，；　", "Ss0123456789,; ")).strip()
+        if not _IDS.fullmatch(inner):
+            return match[0]
+        return "".join(f"[S{n}]" for n in re.findall("[0-9]+", inner))
+    return _BRACKET.sub(converted, raw)
+
+
+def _issue(run, raw, visible):
+    from joint_quality import SOURCE_REF
+    j = run["joint"]
+    memo = review_text(run, raw)
+    refs = set(engine._ref_ids(memo))
+    if not memo or j["calls"][0]["code"] != "ok":
+        return "主笔未返回完整修订稿"
+    if not 30 <= len(memo) <= 1600:
+        return "修订稿长度不符合送审要求"
+    if re.search("一致通过|已通过会签|已签发|全票通过", memo):
+        return "修订稿提前宣称已通过审议"
+    if (j["refresh"].get("citation_format") == 2 and
+            re.search(r"[\[【〔［]\s*[SsＳｓ]", SOURCE_REF.sub("", memo))):
+        return "修订稿含无法识别的来源编号"
+    if not refs.issubset(visible):
+        return "修订稿引用了本轮未提供的编号"
+    if not refs.intersection(_originals(run)):
+        return "修订稿没有标明可核对的公开原文"
+    if j["private"] and run["sources"][0]["id"] not in refs:
+        return "修订稿未标明授权选段"
+    return ""
+
+
 def advance(run, client, searcher):
     from joint_refresh_sources import followup_tasks, tasks
     j = run["joint"]
@@ -421,12 +479,11 @@ def advance(run, client, searcher):
         if short and not _valid_evidence(run):
             _stop()
         memo, visible = engine._call(run, client, 0, "修订")
-        refs = set(engine._ref_ids(memo))
-        if (not 30 <= len(memo) <= 1600 or re.search("一致通过|已通过会签|已签发|全票通过", memo)
-                or not refs.issubset(visible)
-                or not refs.intersection(_originals(run)) or j["private"] and run["sources"][0]["id"] not in refs):
+        if issue := _issue(run, memo, visible):
+            if memo and not j["private"]:
+                a["rejected_memo"] = memo[:1600]
             run.update(status="failed", stage="修订稿引用待核",
-                       error=("修订稿未能正确引用本轮公开原文，未发起复审。已保留上版报告。" if not j["private"]
+                       error=(issue + "，未发起复审。已保留上版报告。" if not j["private"]
                               else "未取得同时引用授权选段与公开原文的完整稿件，保留上版，不进行表决。"))
             return
         engine._freeze(run, memo, visible)
@@ -466,7 +523,8 @@ def valid_inputs(run, *, interrupted=False):
              and j["parent"] == "导入稿 " + a["parent_seal"][:12] and j["version"] == a["base_version"] + 1))
         and re.fullmatch("[0-9a-f]{64}", a["parent_seal"]) and a["parent_seal"] != j["seal"]
         and len(a["log"]) == len(a["tasks"]) and 1 <= len(a["tasks"]) <= 6
-        and j["publication"]["sections"][0]["text"] == j["author_raw"]
+        and j["publication"]["sections"][0]["text"] == review_text(run, j["author_raw"])
+        and (a.get("citation_format") != 2 or not _issue(run, j["author_raw"], j["publication"]["visible"]))
         and j["checks"] == for_run(run)
         and (not j["private"] or sources[0]["id"] in engine._ref_ids(j["draft"]))
         and _originals(run).intersection(engine._ref_ids(j["draft"]))

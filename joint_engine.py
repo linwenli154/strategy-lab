@@ -220,6 +220,17 @@ def scoped_study(p, text, study):
 
     scope = study["scope"]
     prior = (p.get("run") or {}).get("study", {}).get("scope", {})
+    # A regional market in a list of business topics can mask the company
+    # that precedes the possessive. Never replace an explicit industry or pair.
+    if (not prior and scope["kind"] == "industry" and not scope.get("options")
+            and not scope.get("requires_pair") and len(scope.get("subjects", [])) == 1
+            and re.fullmatch(r"(?:海外|国内|境内|境外|国际|区域|目标)市场", scope["label"])
+            and not re.search(r"对比|比较|行业|产业|赛道|集团|公司|市场.+的|\d{6}", text)):
+        stem = _unlisted(text)
+        if (stem and not is_industry(stem) and re.search(
+                re.escape(stem) + r"的(?:供应链|技术壁垒|业务|产品|经营|销售|客户|竞争).{0,14}[与及和、，]"
+                + re.escape(scope["label"]), text)):
+            return study_for(p, text, selected=company_scope(stem, confirmed=False))
     # The annual-report directory uses the exchange abbreviation. Never
     # override a competing code, a comparison, or a partially matched name.
     if (scope.get("label") in ("广东顶固集创家居股份有限公司", "广东顶固集创家居股份有限公司（300749）")
