@@ -879,6 +879,23 @@ def _origin_count(sources):
     return len(set(rows)), len(rows)
 
 
+def _held_manuscript(run):
+    """Only expose the user's own public draft if the actual receipt matches."""
+    from joint_engine import digest
+    from reporting import redact
+    joint = run.get('joint') or {}
+    calls = joint.get('calls') or []
+    if (run.get('status') != 'failed' or joint.get('private') or joint.get('route') != 'cloud'
+            or joint.get('publication') or not calls or calls[-1].get('code') != 'ok'
+            or not any(s.get('article_binding') for s in run.get('sources', []))):
+        return None
+    call = calls[-1]
+    raw = ((joint.get('refresh') or {}).get('rejected_memo') if call.get('phase') == '修订'
+           else joint.get('draft') if call.get('phase') == '主笔' else None)
+    if raw and digest(raw) == call.get('response_hash'):
+        return redact(raw), list(call.get('available') or [])
+
+
 def model_usage(p):
     """Inspect one round at a time without changing the report or triggering a call."""
     from providers import diagnostic_id
@@ -934,6 +951,10 @@ def model_usage(p):
         status = run.get('error_http_status')
         st.caption('未完成原因：' + _ATTEMPT_LABELS.get(code, code) + (f' · HTTP {status}' if status else ''))
     if joint:
+        if held := _held_manuscript(run):
+            raw, ids = held
+            st.caption('未送审的主笔稿，仅供核对，不能作为正式报告。主笔可见编号 ' + '、'.join(ids))
+            st.text(raw)
         for line in details:
             st.caption(line)
         return run
@@ -1337,7 +1358,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261230.48.4">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261230.48.5">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

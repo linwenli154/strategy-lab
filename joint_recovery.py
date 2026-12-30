@@ -151,6 +151,10 @@ def advance_step(run, client, searcher, *, validate=None, model_retry=True):
             return searcher(*args, **kwargs)
         return read_public(lambda: searcher(*args, **kwargs))
 
+    if isinstance(SearchSession, type) and isinstance(searcher, SearchSession):
+        select = getattr(searcher, 'prefer_existing_articles', None)
+        if select is not None:
+            lookup.prefer_existing_articles = select
     token = _ACTIVE.set((run, validate))
     try:
         step(run, client, lookup)
