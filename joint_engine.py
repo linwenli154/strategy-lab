@@ -520,7 +520,7 @@ def _selection(run):
         revision.update(autonomous=j["autonomous"], read_calls=j["read_calls"],
                         seat_traces=j["seat_traces"],
                         directory_origins=[s.get("directory_binding") for s in run["sources"]])
-    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol", "seat_evidence_version", "seat_action_version"):
+    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol", "seat_evidence_version", "seat_action_version", "seat_recovery_version"):
         if key in j:
             revision[key] = j[key]
     if "opinion_protocol" in j:

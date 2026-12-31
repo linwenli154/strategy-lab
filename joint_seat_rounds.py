@@ -103,6 +103,23 @@ def _structured(j):
     )
 
 
+def recovery_slot(j, i):
+    """Only the scheduled selection turn can replace an absent search plan."""
+    if j.get("seat_recovery_version") != 1 or not _structured(j):
+        return False
+    t = j["seat_traces"][i]
+    if t.get("query") or t.get("leads") or i >= len(j.get("calls", [])):
+        return False
+    rec = j["calls"][i]
+    if rec.get("phase") != "检索" or rec.get("seat") != t["seat"]:
+        return False
+    if rec.get("code") in ("timeout", "network_error"):
+        return rec.get("unconfirmed") is True
+    return rec.get("code") in (
+        "ok", "incomplete", "response_invalid", "http_429", "http_502", "http_503", "http_504",
+    )
+
+
 _ACTIONS = {
     "结束": "结束", "停止": "结束", "停止补查": "结束",
     "补读": "补读", "补充阅读": "补读", "追加选读": "补读",
@@ -140,9 +157,15 @@ def _action_fields(line, command):
     return [action, *fields]
 
 
-def _decision(raw, *, discussion, strict=False, structured=False):
+def _decision(raw, *, discussion, strict=False, structured=False, recovery=False):
     """Only a complete last-line instruction is actionable."""
-    if structured and raw.lstrip().startswith("{"):
+    if recovery:
+        from joint_actions52 import separate
+        body, directive, note = separate(raw, discussion=discussion)
+        if not directive:
+            return "未明确", "", "", note, body
+        raw = body + "\n" + directive
+    elif structured and raw.lstrip().startswith("{"):
         from joint_actions52 import unpack
 
         raw = unpack(raw, discussion=discussion)
@@ -278,7 +301,8 @@ def entry(run, t, phase, i, raw, visible):
     )
     strict = run["joint"].get("seat_evidence_version") == 1
     action, arg, weight, reason, body = _decision(
-        raw, discussion=discussion, strict=strict, structured=structured
+        raw, discussion=discussion, strict=strict, structured=structured,
+        recovery=structured and run["joint"].get("seat_recovery_version") == 1,
     )
     if strict and action != "未明确" and _unsupported_reason(run, reason, visible):
         action, arg, weight, reason = "未明确", "", "", "决定含有无法核对的引文或数值"
@@ -345,6 +369,18 @@ def entry(run, t, phase, i, raw, visible):
         prefix + "selected": selected,
         prefix + "rule": weight,
     }
+    if structured and run["joint"].get("seat_recovery_version") == 1:
+        from joint_actions52 import separate
+        note = separate(raw, discussion=discussion)[2]
+        if action == "未明确" and not note:
+            note = "动作未通过核验，未发起新查阅"
+        if discussion and not target:
+            note = (note + "；" if note else "") + "未确认有效的他席回应对象"
+            if action in ("补查", "补读"):
+                info.update(challenge_decision="未明确", challenge_selected=[], challenge_rule="",
+                            challenge_gap="未确认跨席回应，未发起补证")
+                action = "未明确"
+        info[label + "diagnostic"] = note
     item = dict(
         seat=t["seat"],
         text=text,
@@ -459,6 +495,14 @@ def _body(run, phase, i, scale):
     t = traces[i]
     intro = "你的查询：" + t["query"] + "\n"
     if phase == "选读":
+        if recovery_slot(j, i):
+            return (
+                "首轮未取得可用检索式，没有可选标题。请你根据原问题重新确定公开检索方向，"
+                "并亲自指定一个标题必须包含的具体词。只读唯一匹配的原文，零项或多项均不代选。"
+                "新检索词限35字，用空格分隔。标题词限二至十二个汉字或英文字母。"
+                "勿含个人信息、私密内容、文件或网址。只返回一行“新检索词#标题词”或“放弃”，"
+                "替换占位词，不加引号和说明。"
+            ), []
         return (
             intro
             + "选读任务，仅返回你选中的编号。禁止复述标题、撰写摘要、编造资料。\n"
@@ -469,6 +513,8 @@ def _body(run, phase, i, scale):
         ), []
     if phase not in ("分析", "讨论"):
         raise ValueError(phase)
+    if recovery_slot(j, i):
+        intro = "你在选读时重新提出的查询：" + (t["recover_query"] or "无") + "\n"
     discussion = phase == "讨论"
     prefix = "challenge_" if discussion else "more_"
     choices = _title_list(t, prefix, _exclude(run, t, prefix), int(50 * scale))
@@ -502,6 +548,8 @@ def _body(run, phase, i, scale):
     else:
         shared = base._unique(t["read"], t.get("more_read", []) if discussion else [])
         others = "\n请独立判断，说明最重要的依据、因果条件、反例和不确定性。"
+        if not shared and recovery_slot(j, i):
+            others = "\n没有读到可核对的原文。只说明缺口，不作事实判断或引用。"
     budget = int((2440 if discussion else 2600) * scale)
     if structured and discussion and t.get("more_read"):
         # A single owner-selected source can contain 550 characters. Never
@@ -547,6 +595,8 @@ def _instructions(run, phase, i, ids):
     if run["joint"].get("seat_evidence_version") != 1:
         return ""
     if phase == "选读":
+        if recovery_slot(run["joint"], i):
+            return ""
         return "\n直接写编号，按最值得读到次要排序。无关可放弃。最多选三项。"
     if phase == "主笔":
         return "\n正文限六句，每句一个有出处的判断，直接从引文编号开始，不要复制标题或原文。"
@@ -580,6 +630,19 @@ def _instructions(run, phase, i, ids):
             actions.append("讨论引出新缺口可选补查，query 严格填 新检索词#标题必含词，"
                            "井号后用二至十二字指定选读标准。只读唯一符合的新标题，终审再判断。勿含隐私或网址")
         actions.append("已有充分依据或只能作有限判断时选结束")
+        if run["joint"].get("seat_recovery_version") == 1:
+            return (
+                "\n仅返回 JSON。" + peer
+                + ("view 用两句独立判断，逐句换行，" if ids else "view ") + evidence
+                + "。只依据正文，不使用标题里的数据。区分事实、推断与局限。"
+                "action 只选一个，证据足以作有限判断时选结束。需要补证，关键指会推翻核心判断的缺口，"
+                "旁证指其他限制。补读选未读编号。只有补查才会执行 query，其他动作请留空。"
+                + ("补查时 query 写 新检索词#标题必含词，井号后用二至六字具体词，只读唯一命中的新标题。"
+                   if phase == "讨论" else "补查时 query 填能检验缺口的新方向词。")
+                + "不要提供隐私或网址。reason 写四至三十字说明具体缺口或停止依据。"
+                + "\n指令版本 52.1\n可选编号 " + (",".join(choices) or "-")
+                + "\n可回应席 " + (",".join(peers) or "-")
+            )
         return (
             "\n仅返回一个符合约定的 JSON 对象。" + peer
             + "view 写两至三句，共不超过180字，逐句换行，" + evidence
@@ -662,13 +725,70 @@ def _title_request(arg):
     return None
 
 
-def _conditional(run, t, leads):
+def _unique_title(leads, phrase, seen=()):
     # A model's explicit predicate is not permission to pick the first hit.
-    seen = _exclude(run, t, "challenge_")
-    phrase = t["late_title"].casefold()
+    phrase = phrase.casefold()
     rows = [i for i, r in enumerate(leads, 1) if r["url"] not in seen
             and phrase in unicodedata.normalize("NFKC", r["title"]).casefold()]
     return rows if len(rows) == 1 else []
+
+
+def _conditional(run, t, leads):
+    return _unique_title(leads, t["late_title"], _exclude(run, t, "challenge_"))
+
+
+def _recovery_plan(raw):
+    text = unicodedata.normalize("NFKC", raw).strip()
+    plan = _title_request(text)
+    if (not plan or not re.fullmatch(r"[一-鿿A-Za-z0-9 ·-]{2,35}", plan[0])
+            or not re.fullmatch(r"[一-鿿A-Za-z]{2,12}", plan[1])
+            or not base.web.search._text(text, 60) or not base.web._keyword_text(text)
+            or base.web._PRIVATE_NOUN.search(text) or base._BAD.search(text)
+            or plan[0] in ("新检索词", "检索词", "关键词", "放弃")
+            or plan[1] in ("标题词", "标题必含词", "关键词", "放弃")):
+        return "", ""
+    return plan
+
+
+def _recover(run, session, t):
+    # Keep the empty first directory intact for replay. No model call here.
+    if "recover_leads" not in t:
+        query, title = _recovery_plan(t["selector"])
+        t.update(recover_query=query, recover_title=title)
+        if not query:
+            t.update(recover_leads=[], recover_selected=[], recover_read=[],
+                     recover_error="本席放弃" if t["selector"].strip() == "放弃"
+                     else "未收到安全且完整的检索式和标题词")
+            return
+        rows = base._find(session, run, t, "recover_", query)
+        if run["metrics"]["tool_calls"] < run["config"]["max_tools"]:
+            run["metrics"]["tool_calls"] += 1
+        t.update(recover_leads=rows, recover_selected=_unique_title(rows, title))
+        if not t["recover_selected"]:
+            t["recover_error"] = t.get("recover_error") or "标题未唯一匹配，未代选"
+            t["recover_read"] = []
+            return
+        run["stage"] = "读取符合本席条件的原文 · " + t["seat"]
+        return False
+    if "recover_read" not in t:
+        t["recover_read"] = base._read(session, run, t, "recover_")
+
+
+def _recovery_link(run, t, i):
+    query, title = _recovery_plan(t["selector"])
+    leads = t["recover_leads"]
+    log = run["joint"]["search_log"][i]
+    return (
+        (query, title) == (t["recover_query"], t["recover_title"])
+        and not t["selected"] and not t["more_plan"]
+        and (query or not leads) and len(leads) <= 8
+        and all(base.web._safe_lead(row) for row in leads)
+        and len({row["url"] for row in leads}) == len(leads)
+        and t["recover_selected"] == _unique_title(leads, title)
+        and t["read"] == t["recover_read"] and bool(t["read"]) != bool(t["recover_error"])
+        and log == dict(seat=t["seat"], query=query, ids=t["read"], error=t["recover_error"])
+        and base._link(run, t, "recover_", [])
+    )
 
 
 def _late(run, session, t):
@@ -697,25 +817,33 @@ def advance(run, client, session, phase, i):
     if phase == "选读":
         if "leads" not in t:
             return base._step(run, client, session, phase, i)
+        recover = recovery_slot(j, i)
         if "selector" not in t:
             raw, _ = engine._call(run, client, i, phase)
             t.update(
                 selector=raw,
                 selected=select(raw, t["leads"], strict=j.get("seat_evidence_version") == 1),
-                more_plan=_plan(raw),
+                more_plan="" if recover else _plan(raw),
             )
-            run["stage"] = "读取所选原文 · " + t["seat"]
+            run["stage"] = ("核对本席新检索式 · " if recover else "读取所选原文 · ") + t["seat"]
             return False
         if "read" not in t:
-            _originals(run, session, t, "")
-            if t["query"]:
-                run["metrics"]["tool_calls"] += 1
+            if recover:
+                if _recover(run, session, t) is False:
+                    return False
+                t["read"] = t["recover_read"]
+            else:
+                _originals(run, session, t, "")
+                if t["query"]:
+                    run["metrics"]["tool_calls"] += 1
             j["search_log"].append(
                 dict(
                     seat=t["seat"],
-                    query=t["query"],
+                    query=t["recover_query"] if recover else t["query"],
                     ids=t["read"],
-                    error="" if t["read"] else t.get("error") or "没有已读取的原文",
+                    error=t["recover_error"] if recover else (
+                        "" if t["read"] else t.get("error") or "没有已读取的原文"
+                    ),
                 )
             )
         if i == 5 and not any(x.get("read") or x.get("more_plan") for x in traces):
@@ -728,7 +856,7 @@ def advance(run, client, session, phase, i):
         return
     analysis = phase == "分析"
     prefix, previous, key, group = (
-        ("more_", "", "opinion", "findings")
+        ("more_", "recover_" if recovery_slot(j, i) else "", "opinion", "findings")
         if analysis
         else ("challenge_", "more_", "challenge", "challenges")
     )
@@ -768,7 +896,13 @@ def advance(run, client, session, phase, i):
             return False
 
 
-def linked(run, t):
+def linked(run, t, i=None):
+    recover = i is not None and recovery_slot(run["joint"], i)
+    if recover:
+        if not _recovery_link(run, t, i):
+            return False
+    elif any(k.startswith("recover_") for k in t):
+        return False
     if any(key.startswith("late_") for key in t):
         if (not _structured(run["joint"]) or t.get("challenge_decision") != "补查"
                 or not t.get("late_plan") or t["late_query"] != t["late_plan"]
@@ -776,9 +910,9 @@ def linked(run, t):
                 or t["late_selected"] != _conditional(run, t, t["late_leads"])
                 or not base._link(run, t, "late_", t["read"] + t["more_read"])):
             return False
-    if any(k.startswith("retry_") for k in t) or t["more_plan"] != _plan(t["selector"]):
+    if any(k.startswith("retry_") for k in t) or t["more_plan"] != ("" if recover else _plan(t["selector"])):
         return False
-    for prefix, previous in (("more_", ""), ("challenge_", "more_")):
+    for prefix, previous in (("more_", "recover_" if recover else ""), ("challenge_", "more_")):
         plan = t[prefix + "plan"]
         if t[prefix + "query"] != (plan or t[previous + "query"]):
             return False

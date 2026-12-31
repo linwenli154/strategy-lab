@@ -57,7 +57,8 @@ def _matches(j, call, text):
         from joint_seat_rounds import _decision, _structured
         # Verify the original receipt above, then recover exactly the same
         # model-written lines that were available during this seat's turn.
-        body = _decision(raw, discussion=key == "challenge", structured=_structured(j))[-1]
+        body = _decision(raw, discussion=key == "challenge", structured=_structured(j),
+                         recovery=_structured(j) and j.get("seat_recovery_version") == 1)[-1]
     else:
         from joint_autonomous import _decision
         body = _decision(raw)[-1]
@@ -299,7 +300,13 @@ def grounded_memo(run, memo, visible):
     allowed = set(sources) | uploads
     minimum = 30 if j.get("refresh") else 45
 
+    from joint_actions52 import numeric_match
+    protected = j.get("seat_recovery_version") == 1
+    excerpts = {sid: doc["excerpt"] for sid, doc in sources.items()} if protected else {}
+
     def admissible(line, legacy):
+        if protected and not numeric_match(line, excerpts):
+            return False
         if _ref_ids(line):
             return bool(re.search(r"[\u3400-\u9fffA-Za-z]{2}", SOURCE_REF.sub("", line)))
         # A short follow-up may answer a hypothetical with a conditional
@@ -341,7 +348,7 @@ def grounded_memo(run, memo, visible):
     # if the same original reply and visible packet reproduce the stored text.
     # Publication.check also revalidates the full edition, seal and receipts.
     pub = j.get("publication") or {}
-    if (j.get("seal") and j.get("author_raw") == memo and pub.get("web_report")
+    if (not protected and j.get("seal") and j.get("author_raw") == memo and pub.get("web_report")
             and pub.get("visible") == list(visible) and pub.get("sections")):
         stored = pub["sections"][0]["text"]
         if current != stored and assemble(legacy=True) == stored:

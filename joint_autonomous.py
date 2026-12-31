@@ -103,7 +103,11 @@ def _packet(run, ids, limit=2400):
             + " "
             + engine.clean(s.get("published_at"), 10)
         )
-        line = f"[{sid}] {label} {title}　{excerpt[:width]}"
+        if run["joint"].get("seat_recovery_version") == 1:
+            # Titles stay in the directory for selection, never as quoted facts.
+            line = f"[{sid}] {label} 正文　{excerpt[:width]}"
+        else:
+            line = f"[{sid}] {label} {title}　{excerpt[:width]}"
         if len(line) + sum(map(len, parts)) > limit:
             continue
         actual.append(sid)
@@ -218,9 +222,16 @@ def prompt(run, phase, i):
         # Compact only secondary excerpts; never truncate the ballot itself.
         for size in (2180, 1800, 1400, 1050, 700, 0):
             packet, ids = _packet(run, ordered, size) if size and (ordered or not structured) else ("", [])
+            current = request
+            if (structured and not focus and j.get("seat_recovery_version") == 1 and ids):
+                # Direct S choices must be present in this particular packet.
+                # Let the seat use an excerpt instead of an unrelated short W quote.
+                extra = [sid for sid in ids if sid in pub["opinion_sources"] and sid in pub["visible"]]
+                if extra:
+                    current += "," + ",".join(extra[:6])
             text = (
                 "核对材料（原文摘录）\n" + packet + "\n" if packet else ""
-            ) + request
+            ) + current
             ids = _unique(ids, preferred)
             if (
                 len(json.dumps([head + text, _SYSTEM], ensure_ascii=False).encode())
@@ -343,10 +354,11 @@ def _find(session, run, t, prefix, query):
         t[prefix + "error"] = "本轮检索次数已用完"
         return []
     session.seat_action_version = run["joint"].get("seat_action_version")
+    session.seat_recovery_version = run["joint"].get("seat_recovery_version")
     session.index_events = []
     leads, err = _get(session, run, web.discover, query)
     t[prefix + "index_events"] = session.index_events[:24]
-    t[prefix + "terms"] = list(web._focus(query))
+    t[prefix + "terms"] = list(web._focus(query, searcher=session))
     t[prefix + "error"] = err
     return leads
 
@@ -357,6 +369,7 @@ def _read(session, run, t, prefix):
         return []
     query = t["more_query" if prefix == "more_" else prefix + "query"]
     session.seat_action_version = run["joint"].get("seat_action_version")
+    session.seat_recovery_version = run["joint"].get("seat_recovery_version")
     session.index_events = []
     options = {"max_choices": 3} if len(chosen) == 3 and run["joint"].get("seat_protocol") == 2 else {}
     rows, err = _get(session, run, web.read, query, leads, chosen, **options)
@@ -417,6 +430,9 @@ def _opinion(run, raw, available):
     # Use exactly the evidence available at the time. A later supplemental
     # document must not retroactively alter a different seat's independent view.
     run = dict(run, sources=[s for s in run["sources"] if s["id"] in available])
+    from joint_actions52 import numeric_match
+    checked = run["joint"].get("seat_recovery_version") == 1
+    texts = {r["id"]: engine._excerpt(r) for r in run["sources"]} if checked else {}
     kept, blocked = [], 0
     for line in re.split(r"(?<=[。！？!?])|\n+", raw):
         line = line.strip()
@@ -428,6 +444,7 @@ def _opinion(run, raw, available):
             or not refs
             or engine._review(line, available)
             or _unsafe_citation(line, set(available))
+            or (checked and not numeric_match(line, texts))
             or unsupported(run, line, refs)
             or audit(run, line, refs)
         ):
@@ -595,9 +612,14 @@ def valid(run):
         not modern or not strict or type(j["seat_evidence_version"]) is not int
     ):
         return False
+    if "seat_recovery_version" in j and (
+        not modern or not strict or j.get("seat_action_version") != 1
+        or type(j["seat_recovery_version"]) is not int or j["seat_recovery_version"] != 1
+    ):
+        return False
     entry = _entry
     if modern:
-        from joint_seat_rounds import entry, linked, select
+        from joint_seat_rounds import entry, linked, recovery_slot, select
     for i, t in enumerate(j["seat_traces"]):
         seat = j["roster"][i]
         if (
@@ -609,7 +631,7 @@ def valid(run):
                 select(t["selector"], t["leads"], strict=strict)
                 if modern else _selector(t["selector"], t["leads"])
             )
-            or (modern and not linked(run, t))
+            or (modern and not linked(run, t, i))
         ):
             return False
         if "retry_read" in t:
@@ -622,7 +644,7 @@ def valid(run):
                 or not _link(run, t, "retry_", [])
             ):
                 return False
-        elif not _link(run, t, "", []):
+        elif not (modern and recovery_slot(j, i)) and not _link(run, t, "", []):
             return False
         records = (
             j["calls"][i],
@@ -669,11 +691,33 @@ def valid(run):
     )
 
 
+def recovered(j, i):
+    """After receipt and source verification, require this seat's own first citation."""
+    if j.get("seat_recovery_version") != 1 or i >= 6:
+        return False
+    from joint_seat_rounds import recovery_slot
+
+    if not recovery_slot(j, i):
+        return False
+    t = j["seat_traces"][i]
+    selected, analysis = j["read_calls"][i], j["calls"][i + 6]
+    ids = t.get("recover_read", [])
+    return bool(
+        t.get("recover_query") and len(ids) == 1 and t.get("opinion")
+        and ids == t.get("read") == t.get("cited") == engine._ref_ids(t["opinion"])
+        and ids == analysis.get("available")
+        and selected.get("seat") == analysis.get("seat") == t["seat"]
+        and selected.get("code") == analysis.get("code") == "ok"
+        and selected.get("response_hash") == engine.digest(t["selector"])
+        and analysis.get("response_hash") == engine.digest(t["opinion_raw"])
+    )
+
+
 def incomplete(j):
     gaps = []
-    for t in j["seat_traces"]:
+    for i, t in enumerate(j["seat_traces"]):
         reasons = []
-        if not t.get("query"):
+        if not t.get("query") and not recovered(j, i):
             reasons.append("未取得检索式")
         if not t.get("read"):
             reasons.append("未独立选读到原文")

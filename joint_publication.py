@@ -313,6 +313,11 @@ def _check(run, *, interrupted=False):
         or any(len(j[group]) != (0 if refresh else 6) for group in ("queries", "findings", "challenges", "search_log"))
     ):
         return None
+    if "seat_recovery_version" in j and (
+        type(j["seat_recovery_version"]) is not int or j["seat_recovery_version"] != 1
+        or j.get("seat_action_version") != 1
+    ):
+        return None
     if "seat_action_version" in j and (
         type(j["seat_action_version"]) is not int or j["seat_action_version"] != 1
         or j.get("seat_protocol") != 2 or j.get("seat_evidence_version") != 1

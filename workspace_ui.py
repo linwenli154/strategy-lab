@@ -804,6 +804,8 @@ def result_view(p):
 
 
 _ATTEMPT_LABELS = {
+    'http_429': '上游限流（429）', 'http_502': '上游网关错误（502）',
+    'http_503': '上游服务暂不可用（503）', 'http_504': '上游网关等待超时（504）',
     'site_worker_failed': '站内推理进程未完成',
     'site_unavailable': '站内短答暂时不可用', 'site_busy': '站内模型正忙',
     'free_models_unavailable': '外部免费模型暂不可用',
@@ -1488,7 +1490,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261231.52.0">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20261231.52.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

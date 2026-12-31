@@ -63,6 +63,29 @@ _PATTERN = re.compile('|'.join(map(re.escape, sorted(_TERMS, key=len, reverse=Tr
 _SECTOR_TERMS = _SECTORS | {s[:-1] for s in _SECTORS if s.endswith('业') and len(s) >= 3}
 _PUBLIC_TERMS = frozenset(_TERMS) | _SECTOR_TERMS
 _SEARCH_PATTERN = re.compile('|'.join(map(re.escape, sorted(_PUBLIC_TERMS, key=lambda t: (-len(t), t)))))
+# English aliases only resolve to existing approved terms. Neither arbitrary
+# English strings nor newly invented translations can enter an index request.
+_ENGLISH = {
+    'business': '业务', 'business model': '商业模式', 'operations': '经营',
+    'strategy': '战略', 'competition': '竞争', 'market share': '市场份额',
+    'market': '市场', 'growth': '增长', 'demand': '需求', 'sales': '销售',
+    'overseas': '海外', 'international': '国际', 'trade': '贸易', 'exports': '出口',
+    'revenue': '营收', 'income': '收入', 'profit': '利润', 'profitability': '盈利',
+    'finance': '财务', 'financial': '财务', 'cash flow': '现金流', 'debt': '负债',
+    'gross margin': '毛利率', 'net margin': '净利率', 'net profit': '净利润',
+    'capital expenditure': '资本开支', 'investment': '投资', 'valuation': '估值',
+    'regulation': '监管', 'regulations': '监管', 'regulatory': '监管',
+    'compliance': '合规', 'policy': '政策', 'legislation': '立法', 'antitrust': '反垄断',
+    'sanctions': '制裁', 'export controls': '出口管制', 'tariffs': '关税',
+    'supply chain': '供应链', 'supply chains': '供应链', 'suppliers': '供应商',
+    'production': '生产', 'capacity': '产能', 'manufacturing': '制造',
+    'inventory': '库存', 'procurement': '采购', 'raw materials': '原材料',
+    'cost': '成本', 'costs': '成本', 'pricing': '定价', 'risk': '风险', 'risks': '风险',
+}
+_ENGLISH_PATTERN = re.compile(r'(?<![a-z0-9_])(?:' + '|'.join(
+    map(re.escape, sorted(_ENGLISH, key=len, reverse=True))) + r')(?![a-z0-9_])', re.I | re.ASCII)
+_ENGLISH_PRIVATE = re.compile(
+    r'(?i)internal|personal|secret|credential|attachment|customer[ -]+list|phone|e-?mail|address')
 _BROAD = frozenset('行业 市场 业务 重点 经济 影响 趋势 进展 发展 数据'.split())
 _GENERAL = frozenset('风险 机会 竞争 挑战'.split())
 # The full noun is never invented from suffixes. Only take an exact,
@@ -169,26 +192,42 @@ def topic_for(question):
     return media._public_name(name)
 
 
-def _keyword_text(keywords):
+def _keyword_text(keywords, *, searcher=None):
     if isinstance(keywords, (tuple, list)):
         keywords = ' '.join(t[:120] for t in keywords[:8] if isinstance(t, str))
     if (not isinstance(keywords, str) or _PRIVATE.search(keywords)
             or search._UNSAFE.search(keywords)
+            or getattr(searcher, 'seat_recovery_version', None) == 1 and _ENGLISH_PRIVATE.search(keywords)
             or re.search(r'(?i)机密|保密|密码|密钥|令牌|api.?key|sk-|bearer|\d{7,}',keywords)):
         return ''
     return keywords[:500]
 
 
-def _focus(keywords):
-    text = re.sub(r'替代(?:解释|假设|论证)', ' ', _keyword_text(keywords))
+def _focus(keywords, *, searcher=None, events=None):
+    text = re.sub(r'替代(?:解释|假设|论证)', ' ', _keyword_text(keywords, searcher=searcher))
     if _PRIVATE_NOUN.search(text):
         return ()
-    return tuple(dict.fromkeys(_SEARCH_PATTERN.findall(text)))[:8]
+    mapped = {}
+    if getattr(searcher, 'seat_recovery_version', None) == 1:
+        def translate(match):
+            key = match[0].lower()
+            term = _ENGLISH[key]
+            if term not in _PUBLIC_TERMS:
+                return ' '
+            mapped.setdefault(term, key)
+            return ' ' + term + ' '
+        text = _ENGLISH_PATTERN.sub(translate, re.sub(r'[\s-]+', ' ', text))
+    terms = tuple(dict.fromkeys(_SEARCH_PATTERN.findall(text)))[:8]
+    if mapped and events is not None:
+        pairs = [f"{mapped[t]}→{t}" for t in terms if t in mapped]
+        if pairs:
+            events.append("英文方向词映射 · " + "、".join(pairs))
+    return terms
 
 
-def _title_term(target, name, keywords, common_leads):
+def _title_term(target, name, keywords, common_leads, *, searcher=None):
     """Allow at most one extra topical term grounded in the current public index."""
-    text = _keyword_text(keywords)
+    text = _keyword_text(keywords, searcher=searcher)
     if not text or _PRIVATE_NOUN.search(text):
         return '', ''
     explicit = text.replace(name, ' ')
@@ -362,9 +401,10 @@ def discover(searcher, target, keywords, *, _restore=()):
     name = topic_for(target)
     if not name:
         return []
-    terms = _focus(keywords)
-    expanded = getattr(searcher, 'seat_action_version', None) == 1
-    pages = []
+    terms = _focus(keywords, searcher=searcher, events=searcher.index_events)
+    recovery = getattr(searcher, 'seat_recovery_version', None) == 1
+    expanded = recovery or getattr(searcher, 'seat_action_version', None) == 1
+    pages, specific_pages = [], []
     focus = ' '.join(terms)
     official = _directory(searcher, target, name, focus)
     if official:
@@ -438,7 +478,7 @@ def discover(searcher, target, keywords, *, _restore=()):
             # response against the subject, not an exact multi-word title.
             raw = query(func, *args[:-1], scoped, mode=mode)
             if expanded and func is media._index:
-                pages.append((args[0], raw))
+                specific_pages.append((args[0], raw))
             return raw
 
         domestic = (not name.startswith('中国') and re.search('中国|国内|全国', target)
@@ -446,6 +486,7 @@ def discover(searcher, target, keywords, *, _restore=()):
         qualified = ('中国' if domestic else '') + name
         # Media results alone cannot establish a ticker/name pair.
         targeted, basic, other = [], [], []
+        completed = missed = False
         if not code:
             # Ground a possible extra term only in public, same-subject titles
             # resolved by this turn's authorized publisher requests. Reuse the
@@ -454,7 +495,7 @@ def discover(searcher, target, keywords, *, _restore=()):
             _, preset = _direction(name, terms, expanded=expanded)
             if preset or (finance._index, (qualified,)) in searcher._seat_indexes:
                 other = finance.discover(qualified, focus, request=common, limit=8)
-            extra, publisher = _title_term(target, name, keywords, basic + other)
+            extra, publisher = _title_term(target, name, keywords, basic + other, searcher=searcher)
             if extra:
                 searcher.index_events.append(f"题名核对 · {publisher} · {extra}")
             channel, scoped = _direction(name, terms, title_term=extra, expanded=expanded)
@@ -483,17 +524,14 @@ def discover(searcher, target, keywords, *, _restore=()):
                 else:
                     targeted = media.discover(name, focus, request=specific, limit=8, channel=channel, trace=trace)
                 if any('条，匹配' in status for status in trace.values()):
+                    completed = True
                     searcher.index_events.append(f"定向目录匹配 · {_CHANNELS[channel]} · {len(targeted)} 条")
                     missed = not targeted
-                    if expanded:
+                    if expanded and not recovery:
                         facets = scoped[len(name):].split()
                         matches = sum(any(t in row['title'] for t in facets) for row in targeted)
                         searcher.index_events.append(f"定向候选标题含方向词 {matches} 条")
                         missed = not matches
-                    if missed:
-                        if len(empty) >= 32 and scoped not in empty:
-                            empty.pop(next(iter(empty)))
-                        empty.setdefault(scoped, set()).add(channel)
                 elif '页面格式变化' in trace.values():
                     searcher.index_events.append(f"定向目录格式变化 · {_CHANNELS[channel]}")
             elif not preset and not other:
@@ -502,8 +540,11 @@ def discover(searcher, target, keywords, *, _restore=()):
             extra = ''
         ranking_terms = (*terms,extra) if extra else terms
         directions = [t for t in ranking_terms if t not in name]
+        additional = []
         if expanded and directions:
             basic.extend(_matching_titles(pages, name, directions))
+            additional = _matching_titles(specific_pages, name, directions)
+            basic.extend(additional)
             ranking_terms = directions
         pool = {}
         for group, bonus in ((targeted, 1), (basic, 0), (other, 0)):
@@ -542,6 +583,22 @@ def discover(searcher, target, keywords, *, _restore=()):
                     kept.append(match)
         kept.extend([item for item in ranked if item not in kept][:room-len(kept)])
         found = early + [item for item in ranked if item in kept] + delayed
+        if recovery and completed:
+            # Count the actual directional response, including deeper title
+            # matches, but never attribute a different title from a shared
+            # index to this request just because its URL happens to match.
+            facets = scoped[len(name):].split()
+            initial = {(r['url'], r['title']) for r in targeted + additional
+                       if any(t in r['title'] for t in facets)}
+            legal = initial.intersection((r['url'], r['title']) for r in ranked)
+            visible = legal.intersection((r['url'], r['title']) for r in kept)
+            searcher.index_events.append(
+                f"定向候选标题含方向词 {len(visible)} 条 · 初筛 {len(initial)} 条 · 合规 {len(legal)} 条")
+            missed = not visible
+        if missed:
+            if len(empty) >= 32 and scoped not in empty:
+                empty.pop(next(iter(empty)))
+            empty.setdefault(scoped, set()).add(channel)
         if directions:
             matches = sum(any(t in item['title'] for t in directions) for item in found)
             searcher.index_events.append(f"候选 {len(found)} 条 · 标题含方向词 {matches} 条")
@@ -627,12 +684,14 @@ def read(searcher, target, keywords, leads, indices, *, max_choices=2):
             or len({r['url'] for r in leads}) != len(leads)):
         return []
     selected = _chosen(searcher,target,keywords,leads,indices)
-    focus = ' '.join(_focus(keywords))
+    terms = _focus(keywords, searcher=searcher)
+    focus = ' '.join(terms)
     directions = []
-    if selected and getattr(searcher, 'seat_action_version', None) == 1:
+    if selected and (getattr(searcher, 'seat_action_version', None) == 1
+                     or getattr(searcher, 'seat_recovery_version', None) == 1):
         name = topic_for(target)
-        extra, _ = _title_term(target, name, keywords, selected)
-        directions = [t for t in (*_focus(keywords), extra) if t and t not in name]
+        extra, _ = _title_term(target, name, keywords, selected, searcher=searcher)
+        directions = [t for t in (*terms, extra) if t and t not in name]
     request = _requester(searcher)
     results = []
     for lead in selected:

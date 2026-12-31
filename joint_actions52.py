@@ -18,7 +18,7 @@ def response_format(message):
     string = {"type": "string"}
     if phase in ("任务：分析", "任务：讨论"):
         menu = re.search(
-            r"\n指令版本 52\n可选编号 (-|[1-8](?:,[1-8]){0,7})\n可回应席 (-|[1-6](?:,[1-6]){0,5})\Z",
+            r"\n指令版本 52(?:\.1)?\n可选编号 (-|[1-8](?:,[1-8]){0,7})\n可回应席 (-|[1-6](?:,[1-6]){0,5})\Z",
             message,
         )
         if not menu:
@@ -28,8 +28,13 @@ def response_format(message):
         if phase == "任务：讨论":
             props["peer"] = _enum(menu[2].split(","))
         choices.append("补查")
-        props.update(view=string, action=_enum([*choices, "结束"]), query=string,
-                     importance=_enum(["关键", "旁证", ""]), reason=string)
+        if menu[0].startswith("\n指令版本 52.1\n"):
+            # One enum, no nullable weight or contradictory second choice.
+            options = [w + c for c in choices for w in ("旁证", "关键")]
+            props.update(view=string, action=_enum(["结束", *options]), query=string, reason=string)
+        else:
+            props.update(view=string, action=_enum([*choices, "结束"]), query=string,
+                         importance=_enum(["关键", "旁证", ""]), reason=string)
         name = "research_action"
     elif phase == "任务：表决":
         menu = re.search(r"\n审议版本 52\n引文选项 ([WS][1-9]\d?(?:,[WS][1-9]\d?){0,11})\Z", message)
@@ -115,3 +120,72 @@ def ballot(raw, message):
     if ref.startswith("S"):
         ref = "[" + ref + "]"
     return row["vote"] + "｜" + row["reason"] + "\n观点 " + ref + " " + row["opinion"]
+
+
+def separate(raw, *, discussion):
+    """Read distinctly attributable fields; never execute instructions in prose."""
+    if not isinstance(raw, str) or not raw or len(raw) > 10000:
+        return "", "", "未收到可核对的完整回复"
+    try:
+        row = json.loads(raw, object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        return "", "", "回复格式不完整或有重复字段"
+    if not isinstance(row, dict):
+        return "", "", "未收到单一结构化决定"
+
+    def safe(key, multiline=False):
+        value = row.get(key)
+        if type(value) is not str:
+            return ""
+        clean = unicodedata.normalize("NFKC", value)
+        if "|" in clean or any(unicodedata.category(c) in ("Cc","Cf","Cs","Zl","Zp")
+                               and not (multiline and c == "\n") for c in clean):
+            return ""
+        return value.strip()
+
+    view = safe("view", True)
+    if re.search(r"(?m)^\s*(?:回应|质询|回复|补查|补读|结束|决定|动作)(?:[:：]|第)", view):
+        return "", "", "观点中混有额外指令"
+    body = view
+    if discussion and re.fullmatch("[1-6]", safe("peer")):
+        body = "回应｜" + safe("peer") + "\n" + body
+    expected = {"view", "action", "query", "reason"} | ({"peer"} if discussion else set())
+    if set(row) != expected:
+        return body, "", "决定字段缺失或多余"
+    if not view:
+        return body, "", "没有可单独核对的观点"
+    action, reason, query = safe("action"), safe("reason"), safe("query")
+    if not reason or len(reason) > 100:
+        return body, "", "未收到独立、完整的决定依据"
+    if type(row["query"]) is not str or (row["query"].strip() and not query):
+        return body, "", "查询字段不合规，未外发"
+    if action == "结束":
+        return body, "结束｜" + reason, "停止时的附带查询未使用" if query else ""
+    m = re.fullmatch(r"(关键|旁证)(补读[1-8]|补查)", action)
+    if not m:
+        return body, "", "未选择唯一可用动作"
+    weight, command = m.groups()
+    if command.startswith("补读"):
+        return (body, "｜".join(("补读", command[-1], weight, reason)),
+                "按编号补读，未外发附带查询" if query else "")
+    if not query or len(query) > 68 or (discussion and query.count("#") != 1):
+        return body, "", "补查词或选读条件缺失，未外发"
+    return body, "｜".join(("补查", query, weight, reason)), ""
+
+
+_QUANTITY = re.compile(
+    r"(?<![\d.])[-+−]?\d+(?:,\d{3})*(?:\.\d+)?\s*"
+    r"(?:%|个百分点|倍|(?:万亿|万|亿|千)?(?:美元|人民币|元|吨|台|辆|件|户|人|套|家|份))"
+)
+
+
+def numeric_match(claim, excerpts):
+    """Guard numeric claims against the body, excluding titles and other sources."""
+    def numbers(text):
+        normal = unicodedata.normalize("NFKC", text).replace("−", "-")
+        return {re.sub(r"[\s,]", "", v) for v in _QUANTITY.findall(normal)}
+    required = numbers(claim)
+    if not required:
+        return True
+    refs = re.findall(r"\[(S[1-9]\d*)\]", claim)
+    return required <= {x for sid in refs for x in numbers(excerpts.get(sid, ""))}

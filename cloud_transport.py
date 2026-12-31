@@ -73,7 +73,7 @@ def _check_key(key):
         raise CloudError('key_invalid')
 
 
-def _step_seconds():
+def _step_seconds(*, joint_generation=False):
     """Share a worker deadline across catalog GETs, account checks and generation."""
     from research_tasks import remaining_request_seconds
     try:
@@ -81,10 +81,12 @@ def _step_seconds():
     except ServiceError as exc:
         code = 'research_cancelled' if exc.code == 'research_cancelled' else 'background_timeout'
         raise CloudError(code) from None
-    # Leave a small margin for receipt accounting before the worker is retired.
-    if seconds <= 0.1:
+    # Joint studies must also settle the ticket and save the completed step
+    # before the worker abandons it. Never spend this margin on a new send.
+    margin = 2.0 if joint_generation else 0.1
+    if seconds <= margin:
         raise CloudError('background_timeout')
-    return seconds - 0.1
+    return seconds - margin
 
 
 def _exchange(path, key, body=None, *, on_send=None):
@@ -96,19 +98,19 @@ def _exchange(path, key, body=None, *, on_send=None):
     if body is not None:
         headers['Content-Type'] = 'application/json'
         headers['X-OpenRouter-Metadata'] = 'enabled'
-    # The two uncompressed model lists can each exceed a megabyte.
-    # Give those metadata reads time on slower links, but respect the
-    # caller's deadline and never change the budget for a model dispatch.
+    # Only joint_provider supplies a dispatch hook for a model POST.
+    # A single timer spans connection, transmission and response reading.
     catalog_list = body is None and path in ("/api/v1/models", "/api/v1/models/user")
-    seconds = 60 if catalog_list else (45 if body is not None else 12)
-    budget = _OfficialDeadline(min(seconds, _step_seconds()))
+    joint = body is not None and path == '/api/v1/chat/completions' and on_send is not None
+    seconds = 60 if catalog_list or joint else (45 if body is not None else 12)
+    budget = _OfficialDeadline(min(seconds, _step_seconds(joint_generation=joint)))
     conn = None
     try:
         conn = _DeadlineHTTPSConnection(_HOST, budget=budget, context=ssl.create_default_context())
         # DNS and the TLS handshake can outlive a pause or a task deadline.
         # No HTTP headers or model input have crossed the connection yet.
         conn.connect()
-        _step_seconds()
+        _step_seconds(joint_generation=joint)
         budget.remaining()
         if on_send is not None:
             on_send()

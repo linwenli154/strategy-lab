@@ -1067,10 +1067,13 @@ def assess_checked(run):
         gaps.append("正文缺少同一研究对象和期间的公开原文引用。")
     # A valid set of final opinions does not establish that every earlier
     # request succeeded. Preserve publishable work and show both facts.
+    from joint_autonomous import recovered
+
     incomplete = [
         f"{call['seat']} 的{call['phase']}回复未完整"
-        for call in j["calls"][:18] if not j.get("refresh")
+        for i, call in enumerate(j["calls"][:18]) if not j.get("refresh")
         and call.get("phase") in ("检索", "分析", "讨论") and call.get("code") != "ok"
+        and not (call["phase"] == "检索" and recovered(j, i))
     ]
     if j.get("autonomous") == 1:
         from joint_autonomous import incomplete as missing, unresolved_queries
