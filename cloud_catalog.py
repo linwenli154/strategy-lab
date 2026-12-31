@@ -13,11 +13,13 @@ from cloud_budget import token_cost
 MODELS_URL = "https://openrouter.ai/api/v1/models"
 AUTHOR_OUTPUT = 1024
 BALLOT_OUTPUT = 1536
+GEMINI_BALLOT_OUTPUT = 1024
 SEARCH_OUTPUT = 1024
 LONG_OUTPUT = 2048
 _EXTENSIONS = {
     "GPT": ("author", (LONG_OUTPUT, AUTHOR_OUTPUT)),
     "Claude": ("ballot", (BALLOT_OUTPUT,)),
+    "Gemini": ("ballot", (GEMINI_BALLOT_OUTPUT,)),
     "Kimi": ("search", (LONG_OUTPUT, SEARCH_OUTPUT)),
 }
 _MILLION = 1_000_000
@@ -58,7 +60,7 @@ def phase_output(spec):
     if price > REQUEST_CAP:
         return OUTPUT_LIMIT
     # Never promote a legacy token marker without an explicit matching quote.
-    if cap == LONG_OUTPUT and spec.get(f"{role}_max_cost_usd") != float(price):
+    if (cap == LONG_OUTPUT or spec.get("family") == "Gemini") and spec.get(f"{role}_max_cost_usd") != float(price):
         return OUTPUT_LIMIT
     return cap
 

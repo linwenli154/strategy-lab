@@ -1086,7 +1086,10 @@ def assess_checked(run):
         # The submitted manuscript and receipts stay sealed. Rejoin any
         # complete exchanges left out of the ballot for space, with the
         # same checks and original source numbers, separately from votes.
-        extra["limits"] = list(dict.fromkeys(supplement_limits(j)))
+        extra["limits"] = list(dict.fromkeys(supplement_limits(j, docs=docs, reviews=rows)))
+        if j.get("seat_action_version") == 1:
+            from joint_seat_rounds import revision_notes
+            extra["revisions"] = revision_notes(j, docs, rows)
         extra["discussion"] = []
         if pub.get("web_report"):
             from general_sources import verified
@@ -1181,11 +1184,16 @@ def sections(result, decisions):
     if pending and not seat_v2:
         summary.append("待补证或核对\n\n" + "\n\n".join(pending))
     parts = [dict(title="六席意见综合与分歧", text="\n\n".join(summary))]
+    if result.get("revisions"):
+        parts.append(dict(title="补读复核记录",
+                          text="按提出问题的席位列出引用补读原文的发言。终审意见在送审后形成，未改动送审稿。"
+                          "\n\n" + "\n\n".join(result["revisions"])))
     if seat_v2 and pending:
         parts.append(dict(title="影响交付的关键缺口", text="\n\n".join(dict.fromkeys(pending))))
     if result.get("limits"):
-        parts.append(dict(title="补查局限", text="以下事项仍待验证。没有找到新依据，不能据此断定相关说法成立或不成立。\n\n"
-                          + "\n\n".join(result["limits"])))
+        note = ("以下旁证仍待核实。补读记录及其局限分别列出，不据此认定相关说法成立或不成立。"
+                if "revisions" in result else "以下事项仍待验证。没有找到新依据，不能据此断定相关说法成立或不成立。")
+        parts.append(dict(title="补查局限", text=note + "\n\n" + "\n\n".join(result["limits"])))
     if result.get("discussion"):
         parts.append(dict(title="独立判断与交叉回应补录",
                           text="按本轮实际回应对象汇列原话。送审正文未收录的部分不在整稿表决范围内。\n\n"

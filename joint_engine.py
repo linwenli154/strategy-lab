@@ -520,7 +520,7 @@ def _selection(run):
         revision.update(autonomous=j["autonomous"], read_calls=j["read_calls"],
                         seat_traces=j["seat_traces"],
                         directory_origins=[s.get("directory_binding") for s in run["sources"]])
-    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol", "seat_evidence_version"):
+    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol", "seat_evidence_version", "seat_action_version"):
         if key in j:
             revision[key] = j[key]
     if "opinion_protocol" in j:
@@ -943,6 +943,13 @@ def _call(run, client, i, phase):
             run["actual_models"].append(model)
         text = redact(result["content"]).strip()
         record["code"] = "ok" if text and not result.get("truncated") else "incomplete"
+        if (j.get("seat_action_version") == 1 and phase == "表决" and record["code"] == "ok"
+                and text.startswith("{") and j["route"] == "cloud"):
+            from joint_actions52 import ballot
+            canonical = ballot(text, messages[1]["content"])
+            if canonical:
+                record.update(structured_vote=text, structured_vote_hash=digest(text))
+                text = canonical
         record["response_hash"] = digest(text)
         if record["code"] != "ok":
             record["partial_text"] = text[:1250]

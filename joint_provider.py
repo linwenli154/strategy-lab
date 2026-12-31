@@ -135,10 +135,14 @@ _BALLOT_PHASES = ('任务：表决\n', '任务：复审\n')
 _SEARCH_PHASES = ('任务：检索\n',)
 
 
-def _extension(row, auto_review):
+def _extension(row, auto_review, *, autonomous=False):
     if auto_review:
         cap = catalog.phase_output(row)
         if cap > MAX_OUTPUT:
+            if row['family'] == 'Gemini':
+                # Exactly one initial autonomous ballot. No expansion of
+                # short follow-ups or the older 32-dispatch review schedule.
+                return (('任务：表决\n',), cap) if autonomous else ((), MAX_OUTPUT)
             phases = {'GPT': _AUTHOR_PHASES, 'Claude': _BALLOT_PHASES, 'Kimi': _SEARCH_PHASES}
             return phases[row['family']], cap
     return (), MAX_OUTPUT
@@ -166,7 +170,7 @@ def _review_reservation(rows):
 def _phase_output(row, phase, auto_review, autonomous):
     if autonomous and phase in _AUTONOMOUS_OUTPUT:
         return _AUTONOMOUS_OUTPUT[phase]
-    extended, extra = _extension(row, auto_review)
+    extended, extra = _extension(row, auto_review, autonomous=autonomous)
     return extra if f'任务：{phase}\n' in extended else MAX_OUTPUT
 
 
@@ -585,8 +589,15 @@ def _request(spec, messages, key, *, auto_review=False, autonomous=False):
     header, newline, _ = messages[1]['content'].partition('\n')
     if newline and header.startswith('任务：'):
         payload['max_tokens'] = _phase_output(spec, header[3:], auto_review, autonomous)
+    extra = 0
+    if autonomous:
+        from joint_actions52 import response_format
+        fmt = response_format(messages[1]["content"])
+        if fmt:
+            payload["response_format"] = fmt
+            extra = len(wire._encode(fmt))
     body = wire._encode(payload)
-    estimate_tokens = min(MAX_INPUT, len(wire._encode(messages)) + _OVERHEAD)
+    estimate_tokens = min(MAX_INPUT, len(wire._encode(messages)) + _OVERHEAD + extra)
     if auto_review and estimate_tokens > _REVIEW_INPUT:
         raise CloudError('input_invalid')
     reserve = token_cost(spec, estimate_tokens, payload['max_tokens'])
@@ -594,6 +605,8 @@ def _request(spec, messages, key, *, auto_review=False, autonomous=False):
 
 
 class _Client:
+    _AUTONOMOUS_TURN_LIMIT = Decimal('0.075')
+
     def __init__(self, config, rows, ledger, scope, *, autonomous=False):
         self._config = config
         self._rows = {row['family']: row for row in rows}
@@ -610,6 +623,9 @@ class _Client:
         self._prior_receipts = set()
         self._dispatched_phases = set()
         self._autonomous = autonomous
+        # This live client owns one turn, including pauses. Never take a
+        # remaining allowance from a project or a browser checkpoint.
+        self._turn_liability = Decimal(0)
         self._order = list(_AUTONOMOUS_ORDER) if autonomous else None
         self._remaining = (_REVIEW_COUNTS if config.auto_review else _COUNTS).copy()
         if autonomous:
@@ -649,10 +665,17 @@ class _Client:
         if self._autonomous and (not self._order or self._order[0][1] != family
                                  or not header.startswith(f'任务：{self._order[0][0]}\n')):
             raise CloudError('service_changed')
+        if self._autonomous:
+            # Hold the full admitted input bound for this dispatch, even if
+            # the shared ledger estimates a lower cost for this prompt.
+            micro = Decimal('0.000001')
+            exposure = token_cost(spec, _REVIEW_INPUT, cap).quantize(micro, rounding=ROUND_CEILING)
+            if self._turn_liability + exposure > self._AUTONOMOUS_TURN_LIMIT:
+                raise CloudError('turn_budget')
         ballot = self._config.auto_review and family == 'Claude' and header.startswith(_BALLOT_PHASES)
         search = self._config.auto_review and family == 'Kimi' and header.startswith(_SEARCH_PHASES)
         phase = header.partition('\n')[0] if ballot or search or cap > MAX_OUTPUT else ''
-        if phase in self._dispatched_phases:
+        if (family, phase) in self._dispatched_phases:
             raise CloudError('joint_limit')
         wire._step_seconds()
         account = _account(self._config)
@@ -699,11 +722,12 @@ class _Client:
             progress = publish_request_progress('model', 'started', requested_model=spec['model'])
             self._remaining[family] -= 1
             if self._autonomous:
+                self._turn_liability += exposure
                 self._order.pop(0)
             if self._ballots is not None:
                 self._ballots.pop(0)
             if phase:
-                self._dispatched_phases.add(phase)
+                self._dispatched_phases.add((family, phase))
             sent = True
 
         def settle_receipt(response_id, receipt):
@@ -754,6 +778,11 @@ class _Client:
             try:
                 if ticket is not None:
                     self._ledger.finish(ticket, **settlement)
+                    # Only a settled, verifier-approved receipt releases the
+                    # difference. Unknown outcomes retain their entire hold.
+                    if self._autonomous and sent and settlement.get('cost_usd') is not None:
+                        paid = Decimal(str(settlement['cost_usd'])).quantize(micro, rounding=ROUND_CEILING)
+                        self._turn_liability -= exposure - paid
             except Exception:
                 self._stopped = True
                 settlement['error_code'] = 'settlement_unavailable'

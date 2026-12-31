@@ -313,6 +313,11 @@ def _check(run, *, interrupted=False):
         or any(len(j[group]) != (0 if refresh else 6) for group in ("queries", "findings", "challenges", "search_log"))
     ):
         return None
+    if "seat_action_version" in j and (
+        type(j["seat_action_version"]) is not int or j["seat_action_version"] != 1
+        or j.get("seat_protocol") != 2 or j.get("seat_evidence_version") != 1
+    ):
+        return None
     if "seat_protocol" in j and (type(j["seat_protocol"]) is not int or j["seat_protocol"] != 2 or j.get("autonomous") != 1):
         return None
     if any(k in j for k in ("autonomous", "read_calls", "seat_traces")):
@@ -396,6 +401,13 @@ def _check(run, *, interrupted=False):
                     return None
             continue
         messages, refs = _prompt(run, phase, i)
+        if "structured_vote" in rec or "structured_vote_hash" in rec:
+            from joint_actions52 import ballot
+            original = rec.get("structured_vote")
+            if (j.get("seat_action_version") != 1 or not isinstance(original, str)
+                    or rec.get("structured_vote_hash") != digest(original)
+                    or not vote["raw"] or ballot(original, messages[1]["content"]) != vote["raw"]):
+                return None
         choice, reason = parse_vote(vote["raw"], receipt_panel(j, name), review=review)
         if (
             j["draft"] not in messages[1]["content"]

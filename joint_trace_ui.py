@@ -39,8 +39,10 @@ def _lookup(trace, prefix, sources):
         return []
     if prefix and prefix + "plan" in trace and not get("plan") and not get("selected") and not error:
         return ["未触发新查询或补读"]
-    title = {'': '初次检索', 'retry_': '选读补查', 'more_': '分析补查', 'challenge_': '讨论补查'}[prefix]
+    title = {'': '初次检索', 'retry_': '选读补查', 'more_': '分析补查', 'challenge_': '讨论补查', 'late_': '质询后新查'}[prefix]
     lines = [' · '.join(filter(None, (title, query or '未记录检索词', rule)))]
+    if prefix == 'late_':
+        lines.append("本席指定条件选读 · 新标题唯一包含「" + _text(get("title")) + "」")
     if terms := get("terms"):
         lines.append("用于筛选的主题词　" + "、".join(map(_text, terms)))
     if prefix and prefix+"plan" in trace:
@@ -49,7 +51,7 @@ def _lookup(trace, prefix, sources):
         lines.append("  " + _text(event))
     selected = {n for n in get('selected') or [] if type(n) is int}
     for index, row in enumerate(leads, 1):
-        state = '选读' if index in selected else '候选'
+        state = ('条件选读' if prefix == 'late_' else '选读') if index in selected else '候选'
         lines.append(f'  {index}　{state}　' + (_reference(row) or '条目暂缺'))
     if not leads:
         lines.append('  暂无候选条目')
@@ -106,6 +108,8 @@ def seat_records(run):
             if decision or gap:
                 lines.append(label + '　' + ' · '.join(filter(None, (decision, gap))))
             lines.extend(_lookup(trace, prefix or 'more_', sources))
+            if prefix and trace.get("late_plan"):
+                lines.extend(_lookup(trace, "late_", sources))
         result[name] = '\n'.join(lines)
     return result
 

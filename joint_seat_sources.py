@@ -212,26 +212,47 @@ def _title_term(target, name, keywords, common_leads):
     return '', ''
 
 
-def _direction(name, terms, *, title_term=''):
+def _direction(name, terms, *, title_term='', expanded=False):
     """Route only pre-approved facets, keeping the full public name intact."""
     facets = [title_term] if title_term else []
+    broad = _BROAD | {'经营', '战略'} if expanded else _BROAD
     def priority(t):
-        return (t not in _SECTOR_TERMS, t in _BROAD, len(terms) > 2 and t in _GENERAL)
+        return (t not in _SECTOR_TERMS, t in broad, len(terms) > 2 and t in _GENERAL)
     for t in sorted(terms, key=priority):
         if t not in _PUBLIC_TERMS or t in name or any(t in x or x in t for x in facets):
             continue
+        if expanded and len(facets) >= 2 and (t in broad or t in _GENERAL):
+            continue
         if media._public_name(' '.join((name, *facets, t))):
             facets.append(t)
-        if len(facets) == 2:
+        if len(facets) == (3 if expanded else 2):
             break
     # Single-facet requests retain their existing business-index route.
     channel = 'finance'
-    if len(facets) == 2:
+    if len(facets) >= 2:
         if _REGULATION.intersection(facets):
             channel = 'cns'
         elif _INDUSTRY.intersection(facets) or _SECTOR_TERMS.intersection(facets):
             channel = 'cctv'
     return channel, ' '.join((name, *facets)) if facets else ''
+
+
+def _matching_titles(pages, name, terms):
+    """Check beyond the generic shortlist in the same bounded public responses.
+
+    Retain the publisher's article and title checks. No snippet, query supplied
+    by a model, or additional network read is used to create these leads.
+    """
+    found = []
+    for channel, raw in pages:
+        try:
+            rows = media._rows(channel, raw)
+            for _, item in media._rank(channel, rows, name, name, terms):
+                if any(t in item['title'] for t in terms):
+                    found.append(item)
+        except (ValueError, RecursionError):
+            continue
+    return found
 
 
 def _requester(searcher):
@@ -342,6 +363,8 @@ def discover(searcher, target, keywords, *, _restore=()):
     if not name:
         return []
     terms = _focus(keywords)
+    expanded = getattr(searcher, 'seat_action_version', None) == 1
+    pages = []
     focus = ' '.join(terms)
     official = _directory(searcher, target, name, focus)
     if official:
@@ -406,12 +429,17 @@ def discover(searcher, target, keywords, *, _restore=()):
                 searcher._seat_indexes[key] = raw
             else:
                 searcher.index_events.append(f"本轮索引复用 · {channel} · {args[-1]}")
+            if expanded and func is media._index:
+                pages.append((args[0], searcher._seat_indexes[key]))
             return searcher._seat_indexes[key]
 
         def specific(func, *args):
             # The index must see this reviewer's actual intent. Parse its
             # response against the subject, not an exact multi-word title.
-            return query(func, *args[:-1], scoped, mode=mode)
+            raw = query(func, *args[:-1], scoped, mode=mode)
+            if expanded and func is media._index:
+                pages.append((args[0], raw))
+            return raw
 
         domestic = (not name.startswith('中国') and re.search('中国|国内|全国', target)
                     and re.search('行业|产业|市场|赛道', target))
@@ -423,13 +451,13 @@ def discover(searcher, target, keywords, *, _restore=()):
             # resolved by this turn's authorized publisher requests. Reuse the
             # original dispatch budget even if none of the static terms match.
             basic = media.discover(name, focus, request=common, limit=10)
-            _, preset = _direction(name, terms)
+            _, preset = _direction(name, terms, expanded=expanded)
             if preset or (finance._index, (qualified,)) in searcher._seat_indexes:
                 other = finance.discover(qualified, focus, request=common, limit=8)
             extra, publisher = _title_term(target, name, keywords, basic + other)
             if extra:
                 searcher.index_events.append(f"题名核对 · {publisher} · {extra}")
-            channel, scoped = _direction(name, terms, title_term=extra)
+            channel, scoped = _direction(name, terms, title_term=extra, expanded=expanded)
             mode = '定向检索'
             # Reuse the single index slot only when a subsequent independent
             # query would repeat a known-empty search. A refusal, timeout or
@@ -456,7 +484,13 @@ def discover(searcher, target, keywords, *, _restore=()):
                     targeted = media.discover(name, focus, request=specific, limit=8, channel=channel, trace=trace)
                 if any('条，匹配' in status for status in trace.values()):
                     searcher.index_events.append(f"定向目录匹配 · {_CHANNELS[channel]} · {len(targeted)} 条")
-                    if not targeted:
+                    missed = not targeted
+                    if expanded:
+                        facets = scoped[len(name):].split()
+                        matches = sum(any(t in row['title'] for t in facets) for row in targeted)
+                        searcher.index_events.append(f"定向候选标题含方向词 {matches} 条")
+                        missed = not matches
+                    if missed:
                         if len(empty) >= 32 and scoped not in empty:
                             empty.pop(next(iter(empty)))
                         empty.setdefault(scoped, set()).add(channel)
@@ -467,6 +501,10 @@ def discover(searcher, target, keywords, *, _restore=()):
         else:
             extra = ''
         ranking_terms = (*terms,extra) if extra else terms
+        directions = [t for t in ranking_terms if t not in name]
+        if expanded and directions:
+            basic.extend(_matching_titles(pages, name, directions))
+            ranking_terms = directions
         pool = {}
         for group, bonus in ((targeted, 1), (basic, 0), (other, 0)):
             for pos, lead in enumerate(group):
@@ -491,12 +529,25 @@ def discover(searcher, target, keywords, *, _restore=()):
             representatives.setdefault(item['publisher'],item)
         room = max(0, 8-len(official))
         kept = list(representatives.values())[:room]
+        if expanded:
+            # Do not let many stories about one facet displace the only
+            # indexed title for another explicit aspect of this query.
+            for term in directions:
+                if len(kept) == room:
+                    break
+                if term in _BROAD or any(term in item['title'] for item in kept):
+                    continue
+                match = next((item for item in ranked if term in item['title']), None)
+                if match:
+                    kept.append(match)
         kept.extend([item for item in ranked if item not in kept][:room-len(kept)])
         found = early + [item for item in ranked if item in kept] + delayed
-        directions = [t for t in ranking_terms if t not in name]
         if directions:
             matches = sum(any(t in item['title'] for t in directions) for item in found)
             searcher.index_events.append(f"候选 {len(found)} 条 · 标题含方向词 {matches} 条")
+            if expanded:
+                hits = [t for t in directions if any(t in item['title'] for item in found)]
+                searcher.index_events.append("候选标题方向词 · " + ("、".join(hits) or "未命中"))
         key = _key(target, keywords, found)
         if len(searcher._seat_choices) >= 32:
             searcher._seat_choices.pop(next(iter(searcher._seat_choices)))
@@ -564,6 +615,8 @@ def _article(searcher, request, target, focus, url):
 
 def read(searcher, target, keywords, leads, indices, *, max_choices=2):
     """Read selected positions only. Revalidate an interrupted turn against the index."""
+    from joint_engine import _excerpt
+
     if (not isinstance(searcher, search.SearchSession) or not searcher._public_search
             or not isinstance(leads, list) or not isinstance(indices, (tuple, list))
             or type(max_choices) is not int or max_choices not in (2,3)
@@ -575,6 +628,11 @@ def read(searcher, target, keywords, leads, indices, *, max_choices=2):
         return []
     selected = _chosen(searcher,target,keywords,leads,indices)
     focus = ' '.join(_focus(keywords))
+    directions = []
+    if selected and getattr(searcher, 'seat_action_version', None) == 1:
+        name = topic_for(target)
+        extra, _ = _title_term(target, name, keywords, selected)
+        directions = [t for t in (*_focus(keywords), extra) if t and t not in name]
     request = _requester(searcher)
     results = []
     for lead in selected:
@@ -601,4 +659,9 @@ def read(searcher, target, keywords, leads, indices, *, max_choices=2):
         if (row and row.get('url') == url
                 and not any(other['content_hash'] == row['content_hash'] for other in results)):
             results.append(row)
+            if directions:
+                excerpt = _excerpt(row)
+                hits = [t for t in directions if t in excerpt]
+                searcher.index_events.append(
+                    f"原文摘录方向词 · {'、'.join(hits) or '未命中'} · {url}")
     return results

@@ -54,8 +54,10 @@ def _matches(j, call, text):
     if not raw or call.get("response_hash") != digest(raw) or text != trace.get(key):
         return False
     if _seat_v2(j):
-        from joint_seat_rounds import _decision
-        body = _decision(raw, discussion=key == "challenge")[-1]
+        from joint_seat_rounds import _decision, _structured
+        # Verify the original receipt above, then recover exactly the same
+        # model-written lines that were available during this seat's turn.
+        body = _decision(raw, discussion=key == "challenge", structured=_structured(j))[-1]
     else:
         from joint_autonomous import _decision
         body = _decision(raw)[-1]

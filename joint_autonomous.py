@@ -121,10 +121,44 @@ def _shared(traces, i):
 def _roundup(j):
     traces = j["seat_traces"]
     priority = [
-        t.get("challenge_read", []) + t.get("more_read", []) + t["cited"] + t["read"]
+        t.get("late_read", []) + t.get("challenge_read", []) + t.get("more_read", []) + t["cited"] + t["read"]
         for t in traces
     ]
     return _unique(*(p[:1] for p in priority), *priority)
+
+
+def _review_request(run, trace):
+    """Bind a late read to its owner without changing the common manuscript."""
+    from joint_seat_rounds import _gap_note
+    from joint_web_review import prompt as web_prompt
+    from general_sources import verified
+
+    j = run["joint"]
+    pub = j["publication"]
+    choices = pub["web_choices"]
+    note = _gap_note(trace, detail=True)
+    focus = "\n本人待核问题（不作证据）：" + note if note else ""
+    # An analysis supplement already had a discussion turn. Only the final
+    # review can respond to a source selected during that discussion.
+    owner = trace.get("late_read") or trace.get("challenge_read") or trace.get("more_read")
+    if trace.get("late_plan"):
+        focus += ("\n你因讨论新查了「" + trace["late_plan"] + "」，指定标题含「" + trace["late_title"] +
+                  "」。根据选读结果回应原质疑，不能把标题当证据。")
+    if owner:
+        sid = owner[0]
+        source = next((s for s in run["sources"] if s["id"] == sid), None)
+        if (sid in pub["visible"] and sid in pub["opinion_sources"] and source
+                and verified(source, j["target"])):
+            packet, ids = _packet(run, [sid], 650)
+            refs = [ref for ref, row in choices.items() if row["sid"] == sid]
+            focus += (
+                "\n你选读的补充原文\n" + packet
+                + f"\n请复核与[{sid}]对应的缺口。说明原文显示的事实及如何修正或维持判断。"
+                  "只支持有限判断时，指出仍待核的事项和核查办法。不能把假设当成已证实的事实。"
+            )
+            return web_prompt(j, review=(focus, refs + ids)), ids
+        focus += "\n本席补读不在可引用的本版原文内，未核实的问题应保留。"
+    return web_prompt(j, review=(focus, list(choices))), []
 
 
 def prompt(run, phase, i):
@@ -158,24 +192,32 @@ def prompt(run, phase, i):
         )
         if j.get("seat_protocol") == 2:
             trace = j["seat_traces"][i]
-            ordered = _unique(trace.get("challenge_read", []), trace.get("more_read", []), ordered)
-        request = ballot_prompt(j)
-        if j.get("seat_protocol") == 2:
-            from joint_seat_rounds import _gap_note
-            if note := _gap_note(trace):
-                request += "\n本人关键缺口与补读编号：" + note + "。若有直接依据，务必在观点中引用对应的新原文并明确回答该缺口，不足时直说。"
-        if j.get("seat_protocol") == 2 and trace.get("challenge_read"):
-            request += "\n请核对你本人为争议选读的新增材料，据此复核或修正观点，仍按指定格式回答。"
-        if options:
-            request += (
-                "\n请选择能支撑你自己意见的引文。第二行必须保留“观点”和一个W编号。"
-                "引用原文中连续的具体词语，指出其局限和可执行的核查建议。"
-                "除W编号外不用任何数字，不照抄示例，允许反对。"
-            )
+            ordered = _unique(trace.get("late_read", []), trace.get("challenge_read", []),
+                              trace.get("more_read", []), ordered)
+        structured = (options and j.get("seat_protocol") == 2 and j.get("seat_action_version") == 1
+                      and not j.get("propositions") and not j.get("review"))
+        if structured:
+            request, focus = _review_request(run, trace)
+            ordered = [sid for sid in ordered if sid not in focus]
+            preferred = _unique(focus, preferred)
+        else:
+            request = ballot_prompt(j)
+            if j.get("seat_protocol") == 2:
+                from joint_seat_rounds import _gap_note
+                if note := _gap_note(trace):
+                    request += "\n本人关键缺口与补读编号：" + note + "。若有直接依据，务必在观点中引用对应的新原文并明确回答该缺口，不足时直说。"
+            if j.get("seat_protocol") == 2 and trace.get("challenge_read"):
+                request += "\n请核对你本人为争议选读的新增材料，据此复核或修正观点，仍按指定格式回答。"
+            if options:
+                request += (
+                    "\n请选择能支撑你自己意见的引文。第二行必须保留“观点”和一个W编号。"
+                    "引用原文中连续的具体词语，指出其局限和可执行的核查建议。"
+                    "除W编号外不用任何数字，不照抄示例，允许反对。"
+                )
         # Keep the entire edition, the exact offered quotations and the question.
         # Compact only secondary excerpts; never truncate the ballot itself.
         for size in (2180, 1800, 1400, 1050, 700, 0):
-            packet, ids = _packet(run, ordered, size) if size else ("", [])
+            packet, ids = _packet(run, ordered, size) if size and (ordered or not structured) else ("", [])
             text = (
                 "核对材料（原文摘录）\n" + packet + "\n" if packet else ""
             ) + request
@@ -300,6 +342,7 @@ def _find(session, run, t, prefix, query):
     if metrics["tool_calls"] >= run["config"]["max_tools"]:
         t[prefix + "error"] = "本轮检索次数已用完"
         return []
+    session.seat_action_version = run["joint"].get("seat_action_version")
     session.index_events = []
     leads, err = _get(session, run, web.discover, query)
     t[prefix + "index_events"] = session.index_events[:24]
@@ -313,6 +356,7 @@ def _read(session, run, t, prefix):
     if not chosen:
         return []
     query = t["more_query" if prefix == "more_" else prefix + "query"]
+    session.seat_action_version = run["joint"].get("seat_action_version")
     session.index_events = []
     options = {"max_choices": 3} if len(chosen) == 3 and run["joint"].get("seat_protocol") == 2 else {}
     rows, err = _get(session, run, web.read, query, leads, chosen, **options)
@@ -661,8 +705,8 @@ def unresolved_queries(j, *, docs=None, reviews=()):
                 )
     return gaps
 
-def supplement_limits(j):
+def supplement_limits(j, *, docs=None, reviews=()):
     if j.get("seat_protocol") != 2:
         return []
     from joint_seat_rounds import limitations
-    return limitations(j, critical=False)
+    return limitations(j, critical=False, docs=docs, reviews=reviews)

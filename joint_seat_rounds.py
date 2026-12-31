@@ -95,14 +95,77 @@ def _exclude(run, t, prefix):
     return {r["url"] for r in run["sources"] if r["id"] in ids}
 
 
-def _decision(raw, *, discussion, strict=False):
+def _structured(j):
+    return (
+        j.get("route") == "cloud"
+        and j.get("seat_evidence_version") == 1
+        and j.get("seat_action_version") == 1
+    )
+
+
+_ACTIONS = {
+    "结束": "结束", "停止": "结束", "停止补查": "结束",
+    "补读": "补读", "补充阅读": "补读", "追加选读": "补读",
+    "补查": "补查", "补搜": "补查", "补充检索": "补查", "重新检索": "补查",
+}
+_COMMAND = re.compile(
+    r"(?:^|[;。,!?\s])\s*(?:[-•]|\d+[.、])?\s*[*]*(?:(?:决定|决策|动作)[* ]*[:|][* ]*)?"
+    r"(" + "|".join(_ACTIONS) + r")[* ]*[:|]"
+)
+
+
+def _action_fields(line, command):
+    """Accept harmless label variants without inferring a choice from prose."""
+    action = _ACTIONS[command[1]]
+    tail = line[command.end():]
+    fields = [f.strip(" *") for f in (
+        tail.split("|") if "|" in tail or action == "结束" else tail.split(":", 2)
+    )]
+    if len(fields) == 3 and action != "结束":
+        arg, weight, reason = fields
+        weight = {"核心": "关键", "辅助": "旁证", "非关键": "旁证"}.get(weight, weight)
+        if action == "补读":
+            match = re.fullmatch(r"(?:编号\s*:?\s*)?第?([1-8])篇?", arg)
+            arg = match[1] if match else ""
+        else:
+            arg = re.sub(r"^(?:搜索词|检索词|关键词)\s*:\s*", "", arg).strip('“”"「」')
+            if (
+                not base.web.search._text(arg, 68)
+                or base._BAD.search(arg) or base.web._PRIVATE.search(arg)
+                or base.web.search._UNSAFE.search(arg)
+                or re.fullmatch(r"(?:一组)?(?:新|公开)?(?:检索词|搜索词|关键词)", arg)
+            ):
+                return []
+        fields = [arg, weight, reason]
+    return [action, *fields]
+
+
+def _decision(raw, *, discussion, strict=False, structured=False):
     """Only a complete last-line instruction is actionable."""
+    if structured and raw.lstrip().startswith("{"):
+        from joint_actions52 import unpack
+
+        raw = unpack(raw, discussion=discussion)
     lines = _lines(raw)
     fields = (
         [f.strip() for f in re.split(r"[|:]", lines[-1], maxsplit=3)] if lines else []
     )
     body = "\n".join(raw.strip().splitlines()[:-1])
-    if strict and lines:
+    if structured and lines:
+        commands = [m for line in lines for m in _COMMAND.finditer(line)]
+        if len(commands) > 1:
+            return "未明确", "", "", "收到多个决定，未代为选择", raw
+        last = _COMMAND.match(lines[-1])
+        fields = _action_fields(lines[-1], last) if last else []
+        if fields:
+            reason = fields[-1]
+            if (
+                len(reason) > 100
+                or not re.search(r"[a-zA-Z一-鿿]{2}", _GAP_WORDS.sub(" ", reason))
+                or re.fullmatch(r"(?:一个)?(?:具体)?(?:待核指标|事件|停止依据|停止理由)", reason)
+            ):
+                return "未明确", "", "", "未说明具体指标、事件或局限", raw
+    elif strict and lines:
         if any(re.match(r"^(?:结束|补读|补查)\s*[:|]", line) for line in lines[:-1]):
             return "未明确", "", "", "收到多个决定，未代为选择", raw
         # A colon inside an explicit bar-delimited field belongs to its text.
@@ -121,12 +184,32 @@ def _decision(raw, *, discussion, strict=False):
         action, arg, weight, reason = fields
         if action == "补读" and re.fullmatch("[1-8]", arg):
             return action, arg, weight, engine.clean(reason, 100), body
-        if action == "补查" and not discussion and (query := base._query(arg)):
-            return action, query, weight, engine.clean(reason, 100), body
+        if action == "补查" and (query := base._query(arg)):
+            if not discussion or (structured and _title_request(query)):
+                return action, query, weight, engine.clean(reason, 100), body
     return "未明确", "", "", "未收到可执行的补查决定", raw
 
 
+def _peer_label(line):
+    line = unicodedata.normalize("NFKC", line).strip(" *。")
+    return re.fullmatch(r"(?:[-•] *)?[*]*(?:回应|回复|质询)(?:对象)?[* ]*(?:[:|]|(?=第))\s*(.*)", line)
+
+
 def _target(run, body, i):
+    if _structured(run["joint"]):
+        labels = [m[1] for line in body.splitlines() if (m := _peer_label(line))]
+        if len(labels) != 1:
+            return ""
+        label = labels[0].strip(" *").casefold()
+        matches = []
+        for k, t in enumerate(run["joint"]["seat_traces"], 1):
+            name = re.escape(t["seat"].casefold())
+            if re.fullmatch(rf"{name}|第?{k}席?(?:\s*(?:\({name}\)|{name}))?", label):
+                matches.append((k, t))
+        if len(matches) != 1 or matches[0][0] == i + 1:
+            return ""
+        peer = matches[0][1]
+        return peer["seat"] if peer.get("opinion") else ""
     rows = [re.fullmatch(r"回应\s*[|:]\s*第?([1-6])席?", x) for x in _lines(body)]
     seats = [int(m[1]) - 1 for m in rows if m]
     if len(seats) != 1 or seats[0] == i:
@@ -187,13 +270,16 @@ def _unsupported_reason(run, reason, visible):
 
 def entry(run, t, phase, i, raw, visible):
     discussion = phase == "讨论"
+    structured = _structured(run["joint"])
     key, prefix, label = (
         ("challenge", "challenge_", "challenge_")
         if discussion
         else ("opinion", "more_", "")
     )
     strict = run["joint"].get("seat_evidence_version") == 1
-    action, arg, weight, reason, body = _decision(raw, discussion=discussion, strict=strict)
+    action, arg, weight, reason, body = _decision(
+        raw, discussion=discussion, strict=strict, structured=structured
+    )
     if strict and action != "未明确" and _unsupported_reason(run, reason, visible):
         action, arg, weight, reason = "未明确", "", "", "决定含有无法核对的引文或数值"
     if strict and (
@@ -204,7 +290,19 @@ def entry(run, t, phase, i, raw, visible):
     ):
         action, arg, weight, reason = "未明确", "", "", "只复述了决定格式"
     target = _target(run, body, i) if discussion and t.get("opinion") else ""
-    if discussion:
+    previous = t.get("opinion") if discussion else ""
+    if structured:
+        # Even an invalid instruction may contain a real reference. It cannot
+        # count as an independent judgment when the control line is rejected.
+        body = "\n".join(
+            line for line in body.splitlines()
+            if not _peer_label(line)
+            and not _COMMAND.match(unicodedata.normalize("NFKC", line).strip())
+        )
+        if target:
+            peer = next(p for p in run["joint"]["seat_traces"] if p["seat"] == target)
+            previous += "\n" + peer["opinion"]
+    elif discussion:
         body = "\n".join(
             x
             for x in body.splitlines()
@@ -218,7 +316,7 @@ def entry(run, t, phase, i, raw, visible):
             not claim
             or len(claim) < 7
             or (run["joint"].get("seat_evidence_version") == 1
-                and _echo(run, line, t.get("opinion") if discussion else "", visible))
+                and _echo(run, line, previous, visible))
             or re.fullmatch(
                 r"(?:目前|现有|本席|我|公开|原文|相关|仍|暂时|还|尚|无法|不能|没有|资料|材料|证据|依据|信息|不足|充分|支持|同意|不同意|判断|对方|以上|上述|观点|意见|需要|补充|核实|核查|得出|明确|结论|分析|进一步)+",
                 claim,
@@ -235,6 +333,8 @@ def entry(run, t, phase, i, raw, visible):
         leads = t[prefix + "leads"]
         if n <= len(leads) and leads[n - 1]["url"] not in _exclude(run, t, prefix):
             selected.append(n)
+        elif structured:
+            action, weight, reason = "未明确", "", "补读编号不在本席可选的未读候选中"
     info = {
         key: text,
         key + "_raw": raw,
@@ -253,6 +353,13 @@ def entry(run, t, phase, i, raw, visible):
     )
     if discussion:
         info["responds_to"] = item["target"] = target
+        if action == "补查" and structured:
+            new, title = _title_request(arg)
+            if new in (t.get("query"), t.get("more_query"), t.get("challenge_query")):
+                info.update(challenge_decision="未明确", challenge_rule="",
+                            challenge_gap="检索式重复，未作为新补查")
+            else:
+                info.update(late_plan=new, late_title=title, late_rule=weight)
     else:
         info["challenge_plan"] = arg if action == "补查" else ""
     return info, item
@@ -275,7 +382,7 @@ def _evidence_order(j, seat=None):
             traces[seat].get("more_read", []), *anchors, base._shared(traces, seat)
         )
     return base._unique(
-        *(p["challenge_read"] for p in traces),
+        *(p.get("late_read") or p["challenge_read"] for p in traces),
         *anchors,
         *(p["more_read"] for p in traces),
         *(p["challenge_cited"] for p in traces),
@@ -284,7 +391,16 @@ def _evidence_order(j, seat=None):
     )
 
 
-def _gap_note(t):
+def _gap_note(t, *, detail=False, width=100):
+    if detail:
+        notes = []
+        for k, weight, source in _needs(t):
+            question = t[k + "gap"]
+            if len(question) > width:
+                question = question[:width] + "…"
+            refs = "".join(f"[{sid}]" for sid in t.get(source + "read", []))
+            notes.append(f"{weight} {question} {refs or '未取得新原文'}")
+        return "；".join(dict.fromkeys(notes))
     return " ".join(
         (t[k + "gap"][:42] + " " + "、".join(t.get(source + "read", [])))
         for k, weight, source in _needs(t)
@@ -295,18 +411,29 @@ def _gap_note(t):
 def _body(run, phase, i, scale):
     j = run["joint"]
     traces = j.get("seat_traces", [])
+    structured = _structured(j)
     if phase == "检索":
         return (
             f"自行选择适合问题的公开研究方向，可核实{engine.ROLES[i][1]}。只输出一条检索式，"
             "用主题加两三个具体关键词，空格分隔，不超过35字。勿包含个人、私密信息或网址。"
         ), []
     if phase == "主笔":
+        # Reserve room for six cited anchors and up to twelve supplements,
+        # ahead of uncited items. Only shrink the discussion summaries.
         packet, ids = base._packet(
-            run, _evidence_order(j), max(1830, int(2600 * scale))
+            run, _evidence_order(j), 2600 if structured else max(1830, int(2600 * scale))
         )
         opinions = []
         for t in traces:
             width = int(140 * scale)
+            if structured:
+                note = _gap_note(t, detail=True, width=int(80 * scale))
+                opinions.append(
+                    f"{t['seat']} 独立意见 {t['opinion'][:width] or '待核'} "
+                    f"回应{t['responds_to'] or '未指定'} {t['challenge'][:width] or '待核'}"
+                    + (" 补证问题 " + note if note else "")
+                )
+                continue
             opinions.append(
                 f"{t['seat']} 独立意见 {t['opinion'][:width] or '待核'} "
                 + (" 关键缺口 " + _gap_note(t) if _gap_note(t) else "")
@@ -322,6 +449,8 @@ def _body(run, phase, i, scale):
             + packet
             + "\n独立意见和讨论（不可充当事实）\n"
             + "\n".join(opinions)
+            + ("\n逐项对照补证问题和对应原文。引用能改变结论的补证，说明如何修正判断，"
+               "未证实的关键前提明确列为待核，不能用假设代替。" if structured else "")
             + "\n先回答用户，按问题选择经营、战略、财务或投资视角。区分事实、推断和待核事项，"
             "说明成因、风险、不同解释和行动条件。对照新增原文修正判断，保留有依据的分歧。"
             "缺少数据只作定性分析，禁止虚构数字。每句开头逐字复制一个可见原文编号，"
@@ -356,24 +485,41 @@ def _body(run, phase, i, scale):
             if p["challenge"] and p["responds_to"]
         )
         others = (
-            "\n各席独立意见与已发生的讨论（不作证据）\n"
-            + peers
-            + "\n"
-            + earlier
-            + "\n你的补读原文："
-            + ("、".join(t["more_read"]) or "无")
-            + (
-                "。此前缺口：" + t["gap"] + "。请明确引用新增原文，说明它能否弥补该缺口"
-                if t["more_read"]
-                else ""
-            )
-            + "。先核对补读内容，自选另一位有引文的同事，回应其论据，指出关键假设或反证并修正自己的判断。"
-            "首行仅写 回应｜对方席位数字，第二行开始写正文。"
+            "\n各席独立意见与已发生的讨论（不作证据）\n" + peers + "\n" + earlier
         )
+        if not structured:
+            others += (
+                "\n你的补读原文："
+                + ("、".join(t["more_read"]) or "无")
+                + (
+                    "。此前缺口：" + t["gap"] + "。请明确引用新增原文，说明它能否弥补该缺口"
+                    if t["more_read"]
+                    else ""
+                )
+                + "。先核对补读内容，自选另一位有引文的同事，回应其论据，指出关键假设或反证并修正自己的判断。"
+                "首行仅写 回应｜对方席位数字，第二行开始写正文。"
+            )
     else:
         shared = base._unique(t["read"], t.get("more_read", []) if discussion else [])
         others = "\n请独立判断，说明最重要的依据、因果条件、反例和不确定性。"
-    packet, ids = base._packet(run, shared, int((2440 if discussion else 2600) * scale))
+    budget = int((2440 if discussion else 2600) * scale)
+    if structured and discussion and t.get("more_read"):
+        # A single owner-selected source can contain 550 characters. Never
+        # resolve an early gap against text cropped out of the owner's view.
+        packet, ids = base._packet(run, t["more_read"], 650)
+        rest = [sid for sid in shared if sid not in ids]
+        if rest:
+            body, extra = base._packet(run, rest, max(860, budget - len(packet)))
+            packet += "\n" + body
+            ids.extend(extra)
+        others += (
+            f"\n你提出的补证问题：{t['gap']}。正文首句以[{t['more_read'][0]}]开头，"
+            "直接说明原文显示的事实和对判断的影响。无法证实时写明仍待核的事项。"
+        )
+    else:
+        packet, ids = base._packet(run, shared, budget)
+    if structured and discussion and t["opinion"]:
+        others += "\n回应一位同事的具体论据，指出关键假设或反证并更新自己的判断。"
     decision = (
         "\n候选标题（仅供选择，不能引用）\n"
         + choices
@@ -408,6 +554,7 @@ def _instructions(run, phase, i, ids):
         return ""
     owner = run["joint"]["seat_traces"][i]
     address = ""
+    peers = []
     if phase == "讨论" and owner.get("opinion"):
         peers = [str(k + 1) for k, t in enumerate(run["joint"]["seat_traces"])
                  if k != i and t.get("opinion")]
@@ -419,6 +566,30 @@ def _instructions(run, phase, i, ids):
     seen = _exclude(run, owner, prefix)
     choices = [str(n) for n, row in enumerate(owner[prefix + "leads"], 1)
                if row["url"] not in seen]
+    if _structured(run["joint"]):
+        peer = ""
+        if phase == "讨论":
+            peer = ("peer 自选下方一位有引文的他席，填席号。回应对方论据，勿复述原意见。"
+                    if peers else "无可回应席，peer 填 -。")
+        actions = []
+        if choices:
+            actions.append("有匹配的未读原文时选补读并附一个编号")
+        if phase == "分析":
+            actions.append("候选未覆盖缺口时选补查，query 填一组公开检索词，勿含隐私或网址")
+        else:
+            actions.append("讨论引出新缺口可选补查，query 严格填 新检索词#标题必含词，"
+                           "井号后用二至十二字指定选读标准。只读唯一符合的新标题，终审再判断。勿含隐私或网址")
+        actions.append("已有充分依据或只能作有限判断时选结束")
+        return (
+            "\n仅返回一个符合约定的 JSON 对象。" + peer
+            + "view 写两至三句，共不超过180字，逐句换行，" + evidence
+            + "。区分原文事实、推断与局限。勿照抄标题或摘录。"
+            + "action 根据已读材料只选一项。" + "。".join(actions) + "。"
+            + "未发起检索时 query 留空。importance 仅缺证会改变核心判断时填关键，"
+            "其余补证填旁证，结束时留空。reason 用至少四字写明一个待核指标、事件或具体停止依据。"
+            + "\n指令版本 52\n可选编号 " + (",".join(choices) or "-")
+            + "\n可回应席 " + (",".join(peers) or "-")
+        )
     options = ["结束｜具体依据或局限"]
     if choices:
         options.append("补读｜序号｜关键或旁证｜具体缺口（序号只选" + "、".join(choices) + "之一）")
@@ -481,6 +652,42 @@ def _originals(run, session, t, prefix):
             t[prefix + "error"] = t.get(prefix + "error") or "未选中新的有效编号"
 
 
+def _title_request(arg):
+    query, sep, phrase = arg.partition("#")
+    query, phrase = query.strip(), phrase.strip()
+    if (sep and base._query(query) and base.web._keyword_text(query)
+            and re.fullmatch(r"[一-鿿a-zA-Z0-9]{2,12}", phrase)
+            and not phrase.isdecimal() and not base.web._PRIVATE_NOUN.search(query)):
+        return query, phrase
+    return None
+
+
+def _conditional(run, t, leads):
+    # A model's explicit predicate is not permission to pick the first hit.
+    seen = _exclude(run, t, "challenge_")
+    phrase = t["late_title"].casefold()
+    rows = [i for i, r in enumerate(leads, 1) if r["url"] not in seen
+            and phrase in unicodedata.normalize("NFKC", r["title"]).casefold()]
+    return rows if len(rows) == 1 else []
+
+
+def _late(run, session, t):
+    if "late_read" in t:
+        return
+    if "late_leads" not in t:
+        t["late_query"] = t["late_plan"]
+        rows = base._find(session, run, t, "late_", t["late_query"])
+        if run["metrics"]["tool_calls"] < run["config"]["max_tools"]:
+            run["metrics"]["tool_calls"] += 1
+        t["late_leads"] = rows
+        t["late_selected"] = _conditional(run, t, rows)
+        if not t["late_selected"]:
+            t["late_error"] = t.get("late_error") or "按本席条件未唯一匹配新标题，未代选"
+            t["late_read"] = []
+            return
+    t["late_read"] = base._read(session, run, t, "late_")
+
+
 def advance(run, client, session, phase, i):
     j = run["joint"]
     if phase == "检索":
@@ -535,17 +742,22 @@ def advance(run, client, session, phase, i):
         info, item = entry(run, t, phase, i, raw, visible)
         t.update(info)
         j[group].append(item)
+        if not analysis and t.get("late_plan"):
+            run["stage"] = "按本席新查询核查争议 · " + t["seat"]
+            return False
         if t[prefix + "selected"]:
             run["stage"] = "补读指定原文 · " + t["seat"]
             return False
     if prefix + "read" not in t:
         _originals(run, session, t, prefix)
+    if not analysis and t.get("late_plan"):
+        _late(run, session, t)
     if i == 5:
         from joint_cross import for_run
 
         j["checks"] = for_run(run)
         if not any(
-            x.get("read") or x.get("more_read") or x.get("challenge_read")
+            x.get("read") or x.get("more_read") or x.get("challenge_read") or x.get("late_read")
             for x in traces
         ):
             run.update(
@@ -557,6 +769,13 @@ def advance(run, client, session, phase, i):
 
 
 def linked(run, t):
+    if any(key.startswith("late_") for key in t):
+        if (not _structured(run["joint"]) or t.get("challenge_decision") != "补查"
+                or not t.get("late_plan") or t["late_query"] != t["late_plan"]
+                or len(t["late_leads"]) > 8
+                or t["late_selected"] != _conditional(run, t, t["late_leads"])
+                or not base._link(run, t, "late_", t["read"] + t["more_read"])):
+            return False
     if any(k.startswith("retry_") for k in t) or t["more_plan"] != _plan(t["selector"]):
         return False
     for prefix, previous in (("more_", ""), ("challenge_", "more_")):
@@ -577,7 +796,9 @@ def _needs(t):
     ):
         action = t.get(key + "decision")
         if action in ("补读", "补查"):
-            yield key, t.get(weight), ("challenge_" if action == "补查" else prefix)
+            if action == "补查":
+                prefix = "late_" if key or t.get("late_read") else "challenge_"
+            yield key, t.get(weight), prefix
 
 
 _UNCONFIRMED = re.compile(
@@ -592,6 +813,11 @@ _GAP_WORDS = re.compile(
     r"以及|[的，,、和与及；;。？！?!：:\s]+"
 )
 _GENERIC = frozenset(("成本", "风险", "影响", "变化", "趋势", "计划", "业务", "发展", "指标", "水平"))
+_PENDING = re.compile(
+    r"待核|待查|待证|未决|未明|存疑|有待|未见|不详|不明|尚无|仍缺|缺少|缺失|缺乏|"
+    r"仍需核|尚需核|未给出|未提供|无法|不能|不足以|尚未|未知|不确定|未解决|仍有缺口"
+)
+_FINDING = re.compile(r"显示|表明|已证实|已确认|已核实|已披露|可确认|可证实|原文记载|明确记载")
 
 
 def _directions(metric, text):
@@ -601,7 +827,7 @@ def _directions(metric, text):
     return {1 if m[1] else -1 for m in re.finditer(pattern, text)}
 
 
-def _addresses(gap, excerpt, judgment):
+def _addresses(gap, excerpt, judgment, *, strict=False):
     """Conservative text alignment for one seat, one quote and one judgment.
 
     Require a common specific anchor for each part of the question. A matching
@@ -613,6 +839,15 @@ def _addresses(gap, excerpt, judgment):
     )
     if _UNCONFIRMED.search(judgment):
         return False
+    if strict:
+        # A hypothesis, request for more evidence or mere restatement of
+        # the topic is not a finding. Check the factual clause separately
+        # from any recommendation that follows it.
+        if _PENDING.search(judgment):
+            return False
+        judgment = re.split(r"[。；;!?！？]|[,，](?=若|如|建议|应|需|可|宜|对方)", judgment)[0]
+        if not _FINDING.search(judgment) or re.search(r"如果|若|可能|能否|是否|假设|预计|有望", judgment):
+            return False
     anchors = []
     for part in _GAP_WORDS.split(gap):
         for term in re.findall(r"[a-z][a-z0-9]+|\d{2,}|[一-鿿]{2,}", part):
@@ -626,6 +861,7 @@ def _addresses(gap, excerpt, judgment):
     evidence = [
         line for line in re.split(r"[。！？!?；;\n]", excerpt)
         if line and not _UNCONFIRMED.search(line)
+        and not (strict and (_PENDING.search(line) or re.search(r"预计|拟于|计划将|有望|或将", line)))
     ]
     for term in anchors:
         if term.isascii() or len(term) <= 4:
@@ -639,7 +875,7 @@ def _addresses(gap, excerpt, judgment):
                 continue
             reported = _directions(piece, "。".join(evidence))
             asserted = _directions(piece, judgment)
-            if reported and asserted and not asserted.issubset(reported):
+            if (reported or strict) and asserted and not asserted.issubset(reported):
                 return False
             matched = True
         if not matched:
@@ -647,8 +883,34 @@ def _addresses(gap, excerpt, judgment):
     return True
 
 
-def _checked(t, prefix, gap, docs, reviews):
+def _responses(t, prefix, sid, docs, reviews):
+    """Yield only attributable, validated responses to this particular read."""
+    if sid not in docs:
+        return
+    excerpt = docs[sid][0]["excerpt"]
+    if prefix == "more_":
+        for line in re.split(r"(?<=[。！？!?])", t.get("challenge", "")):
+            if engine._ref_ids(line) == [sid]:
+                yield "讨论", excerpt, line
+    for row in reviews:
+        if ("issue" not in row and row.get("seat") == t["seat"] and row.get("sid") == sid
+                and row.get("quote") and row["quote"] in excerpt and row.get("text")):
+            yield "终审", row["quote"], row["text"]
+
+
+def _checked(t, prefix, gap, docs, reviews, *, strict=False):
     for sid in t.get(prefix + "read", []):
+        if strict:
+            replies = list(_responses(t, prefix, sid, docs, reviews))
+            if not replies:
+                continue
+            # A reviewer may retract the earlier assessment. Never combine
+            # keywords attached to other sources to manufacture a resolution.
+            _, quote, judgment = replies[-1]
+            if (set(engine._ref_ids(judgment)) <= {sid}
+                    and _addresses(gap, quote, judgment, strict=True)):
+                return True
+            continue
         if prefix == "more_" and sid in docs:
             for line in re.split(r"(?<=[。！？!?])", t.get("challenge", "")):
                 if sid in engine._ref_ids(line) and _addresses(
@@ -666,17 +928,41 @@ def _checked(t, prefix, gap, docs, reviews):
     return False
 
 
+def revision_notes(j, docs, reviews):
+    """Link the reviewer's words to their own question, apart from the sealed draft."""
+    result = []
+    for t in j["seat_traces"]:
+        for key, weight, prefix in _needs(t):
+            for sid in t.get(prefix + "read", []):
+                replies = _responses(t, prefix, sid, docs, reviews)
+                lines = [f"{phase}　{view}" for phase, _, view in replies]
+                if lines:
+                    result.append(
+                        f"{t['seat']} · {weight} · {t[key + 'gap']} [{sid}]\n" + "\n".join(lines)
+                    )
+    return list(dict.fromkeys(result))
+
+
 def limitations(j, *, critical, docs=None, reviews=()):
     result = []
+    strict = j.get("seat_action_version") == 1
     for t in j["seat_traces"]:
         for key, weight, source in _needs(t):
             if (weight == "关键") != critical:
                 continue
             gap = t[key + "gap"]
             if t.get(source + "read"):
-                if not critical or _checked(t, source, gap, docs or {}, reviews):
+                if (not critical and not strict) or _checked(
+                    t, source, gap, docs or {}, reviews, strict=strict
+                ):
                     continue
                 reason = "取得原文，但缺少本席针对该缺口的后续有效引文"
+                if strict:
+                    sid = t[source + "read"][0]
+                    reason = ("已引用补读原文，尚不足以核实该问题"
+                              if any(_responses(t, source, sid, docs or {}, reviews))
+                              else "未取得本席引用补读原文的有效复核")
+                    reason = f"[{sid}] {reason}"
             else:
                 reason = t.get(source + "error") or "没有选读到新增原文"
             result.append(f"{t['seat']} · {gap}（{reason}）")

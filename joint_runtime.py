@@ -364,7 +364,7 @@ def advance(p, visitor):
             run.update(status="failed", stage="公开查阅暂不可用", error=notice)
             run["revision"] += 1
             return
-        j.update(autonomous=1, seat_protocol=2, seat_evidence_version=1, read_calls=[])
+        j.update(autonomous=1, seat_protocol=2, seat_evidence_version=1, seat_action_version=1, read_calls=[])
         run["config"]["max_tools"] = run["resume_policy"]["max_tools"] = 18
     autonomous = j.get("autonomous") == 1
     if autonomous and (not _autonomous_study(run, config)
