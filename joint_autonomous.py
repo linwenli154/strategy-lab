@@ -546,6 +546,11 @@ def valid(run):
     ):
         return False
     modern = j.get("seat_protocol") == 2
+    strict = j.get("seat_evidence_version") == 1
+    if "seat_evidence_version" in j and (
+        not modern or not strict or type(j["seat_evidence_version"]) is not int
+    ):
+        return False
     entry = _entry
     if modern:
         from joint_seat_rounds import entry, linked, select
@@ -556,7 +561,10 @@ def valid(run):
             or t["query"] != _query(t["query_raw"])
             or j["queries"][i] != dict(seat=t["seat"], query=t["query"], fallback=False)
             or j["search_log"][i]["ids"] != t["read"]
-            or t["selected"] != (select if modern else _selector)(t["selector"], t["leads"])
+            or t["selected"] != (
+                select(t["selector"], t["leads"], strict=strict)
+                if modern else _selector(t["selector"], t["leads"])
+            )
             or (modern and not linked(run, t))
         ):
             return False

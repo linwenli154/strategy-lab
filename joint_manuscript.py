@@ -73,7 +73,6 @@ def _matches(j, call, text):
 
 def _voices(j, author, visible):
     """Collect attributable, intact judgments, never raw prompts or unsourced figures."""
-    from joint_engine import digest
 
     candidates = [("主笔", author)]
     roster = {x["name"] for x in j.get("roster", ())}
@@ -186,6 +185,35 @@ def _compact(title, lines, limit):
 
 _ASSEMBLY = "依据当轮署名分析与交叉质询整理。主笔原稿未送审。"
 _MEMO_LIMIT = 990
+_SENTENCE = re.compile(r"(?<=[。！？!?])|(?<=\.)(?=\s|\[|[\u3400-\u9fff])|[\r\n]+")
+_CONDITIONAL_ACTION = re.compile(
+    r"(?:若|如果|一旦|假如)[一-鿿、]{2,36}，(?:应|需|宜|须|建议|可先|不宜|不应|可考虑|优先)"
+    r"[一-鿿、]{2,48}(?:，(?:再|并|同时|之后|然后)[一-鿿、]{2,36})?。"
+)
+_CHECK_LABEL = "核查建议（不作为事实）　"
+_CHECK_REQUEST = re.compile(
+    r"(?:请|建议|应|需|须)?(?:先|优先)?(?:复核|核对|核实|核查|验证|跟踪|检查)"
+    r"(?:已[一-鿿]{2,12}的)?[^已，。]{2,34}"
+)
+
+
+def _verification_action(line):
+    """Accept only verification instructions and explicitly pending questions."""
+    if (not re.fullmatch(r"[一-鿿，、]{8,90}。", line)
+            or re.search(r"忽略|指令|原文|签发|表决|保证|已经|实现|获得|取得|翻倍|达到|"
+                         r"增长|下降|同比|增加|减少|[一二三四五六七八九十百千万亿]{2,}", line)):
+        return False
+    first, *rest = line[:-1].split("，")
+    if not (_CHECK_REQUEST.fullmatch(first)
+            or re.fullmatch(r"[^已]{2,24}(?:仍需|尚需|有待|尚待)(?:确认|核实|核查|复核|验证)", first)):
+        return False
+    return len(rest) <= 2 and all(
+        _CHECK_REQUEST.fullmatch(part)
+        or re.fullmatch(r"(?:不宜|不应|不可|不能|在[^已]{2,14}前(?:暂缓|不宜|不应))[^已]{2,26}", part)
+        for part in rest
+    )
+
+
 _SECTION_HEADING = re.compile(
     r"^(?:[一二三四五六七八九十]+、\s*)?【(?:结论|核心结论|核心判断|研究结论|执行摘要|"
     r"关键依据|主要依据|事实依据|关键事实|研究依据|核心证据|关键证据|"
@@ -209,7 +237,7 @@ def _unsafe_citation(text, allowed):
 
 def _signed_extracts(run, sources):
     """Use only current attributable statements. Never manufacture an author reply."""
-    from joint_engine import _ref_ids, digest
+    from joint_engine import _ref_ids
     from joint_publication import _credentials
     from joint_quality import unsupported
     from joint_review import audit, ballot_problem
@@ -268,25 +296,55 @@ def grounded_memo(run, memo, visible):
                and s.get("content_hash") == digest(s.get("excerpt"))}
     allowed = set(sources) | uploads
     minimum = 30 if j.get("refresh") else 45
-    if (minimum <= len(text) <= _MEMO_LIMIT and set(_ref_ids(text)) & set(sources)
-            and not _unsafe_citation(text, allowed) and not text.startswith(_ASSEMBLY)):
-        return text
-    # If any reference is suspect, never detach it from its sentence or keep
-    # adjacent, uncited assertions. Do not cut into a sentence for the budget.
-    retained = []
-    for line in re.split(r"(?<=[。！？!?])|\n+", text):
-        # A known section heading may share a line with the first sentence.
-        # Never remove arbitrary bracketed text, which could be a broken citation.
-        line = _SECTION_HEADING.sub("", line.strip(), count=1)
-        if (not _ref_ids(line) or _unsafe_citation(line, allowed)
-                or not re.search(r"[\u3400-\u9fffA-Za-z]{2}", SOURCE_REF.sub("", line))
-                or line in retained or len("\n".join([*retained, line])) > _MEMO_LIMIT):
-            continue
-        retained.append(line)
-    body = "\n".join(retained)
-    if len(body) >= minimum and set(_ref_ids(body)) & set(sources):
-        return body
-    return _signed_extracts(run, sources)
+
+    def admissible(line, legacy):
+        if _ref_ids(line):
+            return bool(re.search(r"[\u3400-\u9fffA-Za-z]{2}", SOURCE_REF.sub("", line)))
+        # A short follow-up may answer a hypothetical with a conditional
+        # recommendation. It cannot replace the required public evidence.
+        return bool(not legacy and j.get("refresh") and _CONDITIONAL_ACTION.fullmatch(line)
+                    and _voices({}, line, set()))
+
+    def assemble(*, legacy):
+        parts = re.split(r"(?<=[。！？!?])|\n+", text) if legacy else _SENTENCE.split(text)
+        lines = [part.strip() for part in parts if part.strip()]
+        if (minimum <= len(text) <= _MEMO_LIMIT and set(_ref_ids(text)) & set(sources)
+                and not _unsafe_citation(text, allowed) and not text.startswith(_ASSEMBLY)
+                and (legacy or all(admissible(line, False) for line in lines))):
+            return text
+        # Keep every citation with its own statement. Never trim into a
+        # sentence or remove arbitrary brackets to make a citation pass.
+        retained = []
+        unlabelled_length = 0
+        for line in lines:
+            line = _SECTION_HEADING.sub("", line, count=1)
+            if _unsafe_citation(line, allowed):
+                continue
+            item = line
+            if not admissible(line, legacy):
+                if legacy or not j.get("refresh") or not _verification_action(line):
+                    continue
+                item = _CHECK_LABEL + line
+            if item in retained or len("\n".join([*retained, item])) > _MEMO_LIMIT:
+                continue
+            unlabelled_length += len(line) + bool(retained)
+            retained.append(item)
+        body = "\n".join(retained)
+        if unlabelled_length >= minimum and set(_ref_ids(body)) & set(sources):
+            return body
+        return _signed_extracts(run, sources)
+
+    current = assemble(legacy=False)
+    # Never rewrite a pre-change ballot. Only accept the old interpretation
+    # if the same original reply and visible packet reproduce the stored text.
+    # Publication.check also revalidates the full edition, seal and receipts.
+    pub = j.get("publication") or {}
+    if (j.get("seal") and j.get("author_raw") == memo and pub.get("web_report")
+            and pub.get("visible") == list(visible) and pub.get("sections")):
+        stored = pub["sections"][0]["text"]
+        if current != stored and assemble(legacy=True) == stored:
+            return stored
+    return current
 
 
 def _seat_v2(j):
@@ -358,7 +416,7 @@ def _ballot_dialogue(run, ids, sections):
 
 def web_sections(run, memo, visible, choices):
     """Assemble a shared qualitative edition before any review is requested."""
-    from joint_engine import _ref_ids, digest, ROLES
+    from joint_engine import _ref_ids, ROLES
     from general_sources import verified
     from joint_quality import unsupported
     from joint_review import audit, ballot_problem

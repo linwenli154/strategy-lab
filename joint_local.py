@@ -18,7 +18,7 @@ _INSTALL = _DEV / "day05-mlx"
 _PYTHON = _INSTALL / "env/bin/python"
 _SANDBOX = Path("/usr/bin/sandbox-exec")
 _MAX_INPUT = 8192
-_MAX_OUTPUT = {"检索": 96, "分析": 320, "讨论": 320, "主笔": 640, "表决": 192}
+_MAX_OUTPUT = {"检索": 96, "选读": 200, "分析": 320, "讨论": 320, "主笔": 640, "表决": 192}
 _TIMEOUT = 48
 _SPECIAL = re.compile(r"<(?:\|[^>\s]{1,80}\||start_of_turn|end_of_turn|bos|eos|/?think|/?s)>")
 
@@ -131,7 +131,7 @@ def _choices(phase, prompt, *, current=False):
     """Only constrain the first field. Never add a reference or repair a vote after decoding."""
     if phase == "表决":
         return ("同意｜", "保留｜", "退回｜")
-    if phase == "检索":
+    if phase in ("检索", "选读"):
         return ()
     # Exclude inline examples, the question, and references quoted in other readers' answers.
     if current:
@@ -253,6 +253,169 @@ def _sampler(tokenizer, choices, *, short=False):
     return sample
 
 
+def _selection_count(text):
+    """Read the bounded, contiguous title list, excluding the user's question."""
+    start = "\n选读任务，仅返回你选中的编号。禁止复述标题、撰写摘要、编造资料。\n"
+    end = "\n标题不是证据。第一行只输出一至三个编号"
+    if text.count(start) != 1 or text.count(end) != 1:
+        return None
+    block, sep, _ = text.partition(start)[2].partition(end)
+    if not sep:
+        return None
+    if block == "无可选标题":
+        return 0
+    lines = block.splitlines()
+    if 1 <= len(lines) <= 8 and all(s.startswith(f"{n}. ") for n, s in enumerate(lines, 1)):
+        return len(lines)
+    return None
+
+
+def _selection_options(chosen, count):
+    """All and only the legal next choices. An empty string denotes EOS."""
+    free = tuple(str(n) for n in range(1, count + 1) if str(n) not in chosen)
+    if not chosen:
+        return (*free, "放弃")
+    more = () if "放弃" in chosen or len(chosen) >= 3 else tuple("," + n for n in free)
+    return (*more, "\n备查｜", "")
+
+
+def _selection_sampler(tokenizer, count):
+    """Only constrain the syntax of local ID choices. The model ranks tokens.
+
+    No selection is imputed after decoding. A model may decline every lead or
+    continue with a free-form search plan, which still passes the search filter.
+    """
+    import mlx.core as mx
+    from mlx_lm.sample_utils import make_sampler
+
+    greedy = make_sampler(temp=0)
+    chosen = []
+    paths = []
+    free_text = False
+
+    def sample(logits):
+        nonlocal paths, free_text
+        if free_text:
+            return greedy(logits)
+        if not paths:
+            for label in _selection_options(chosen, count):
+                if label:
+                    tokens = tokenizer.encode(label, add_special_tokens=False)
+                    if not tokens or tokenizer.decode(tokens) != label:
+                        raise ValueError("invalid_selection_tokens")
+                    paths.append((tokens, label))
+                else:
+                    paths.extend(([token], "") for token in tokenizer.eos_token_ids)
+        legal = mx.array(sorted({path[0] for path, _ in paths}))
+        pos = mx.argmax(mx.take(logits, legal, axis=-1), axis=-1)
+        token = mx.take(legal, pos)
+        value = token.item()
+        paths = [(p[1:], label) for p, label in paths if p[0] == value]
+        for rest, label in paths:
+            if not rest:
+                if label.startswith("\n") or not label:
+                    free_text = True
+                else:
+                    chosen.append(label.lstrip(","))
+                paths = []
+                break
+        return token
+
+    return sample
+
+
+def _opinion_fields(text, phase):
+    """Read only the final local contract, never a title or user-supplied ID."""
+    if phase not in ("分析", "讨论"):
+        return None
+    prefix, marker, tail = text.rpartition("正文一句，不超过70字，")
+    if not marker or "\n结束｜说明目前能判断到哪一步" not in tail:
+        return None
+    sources = re.match(r"每句开头只用可见引文编号((?:\[S[1-9]\d?\]、?)+)。", tail)
+    if not sources and not tail.startswith("尚无原文，只说明缺口"):
+        return None
+    labels = tuple(sources[1].split("、")) if sources else ()
+    peers = re.fullmatch(r"第一行只写回应｜数字，对方从([1-6、]+)中自选。不得重复原意见。", prefix.split("\n")[-1])
+    targets = ()
+    if peers and phase == "讨论":
+        targets = tuple(f"回应｜{n}\n" for n in peers[1].split("、")) + ("无法回应\n",)
+    actions = ["\n结束｜"]
+    choices = re.search(r"序号只选([1-8、]+)之一", tail)
+    if choices:
+        actions.extend(f"\n补读｜{n}｜" for n in choices[1].split("、"))
+    if phase == "分析" and "\n补查｜" in tail:
+        actions.append("\n补查｜")
+    return dict(peer=targets, source=(*labels, "证据不足"), action=tuple(actions))
+
+
+def _opinion_sampler(tokenizer, fields):
+    """Constrain field separators and valid choices, leaving judgments,
+    queries and justifications to the model. Never fill in a missing field.
+    """
+    import mlx.core as mx
+    from mlx_lm.sample_utils import make_sampler
+
+    greedy = make_sampler(temp=0)
+    options = dict(fields, weight=("关键｜", "旁证｜"), query_weight=("｜关键｜", "｜旁证｜"))
+    stage = "peer" if fields["peer"] else "source"
+    body, choose = [], None
+    stops = set(tokenizer.eos_token_ids)
+    special = set(getattr(tokenizer, "all_special_ids", ()))
+
+    def advance(next_stage):
+        nonlocal stage, choose
+        stage, choose = next_stage, None
+        body.clear()
+
+    def sample(logits):
+        nonlocal choose
+        if stage in options:
+            if choose is None:
+                choose = _sampler(tokenizer, options[stage])
+            token = choose(logits)
+            body.append(token.item())
+            value = tokenizer.decode(body)
+            if value in options[stage]:
+                if stage == "action":
+                    advance({"\n结束｜": "reason", "\n补查｜": "query"}.get(value, "weight"))
+                else:
+                    advance({"peer": "source", "source": "view"}.get(stage, "reason"))
+            return token
+        # Only a complete sentence can transition from a view to a decision.
+        # An early stop or token cap is left unaltered for downstream checks.
+        for _ in range(32):
+            token = greedy(logits)
+            ident = token.item()
+            if ident in stops:
+                return token
+            text = tokenizer.decode(body + [ident])
+            if stage == "query" and body and re.search(r"[｜|\n]", text):
+                advance("query_weight")
+                return sample(logits)
+            if ident not in special and _line_allowed(text):
+                body.append(ident)
+                if stage == "view" and text.endswith(("。", "！", "？")):
+                    advance("action")
+                return token
+            logits = mx.put_along_axis(
+                logits, token[..., None], mx.array(-float("inf"), logits.dtype), axis=-1
+            )
+        raise ValueError("no_legal_opinion_token")
+
+    return sample
+
+
+def _opinion_complete(text):
+    # Stop only after both model-generated sentences, including the reason.
+    if not text.endswith(("。", "！", "？")):
+        return False
+    body, sep, last = text.rpartition("\n")
+    return bool(sep and body.endswith(("。", "！", "？")) and re.fullmatch(
+        r"(?:结束｜|(?:补读｜[1-8]|补查｜[^｜|\n]{2,68})｜(?:关键|旁证)｜)"
+        r"[^｜|\n]{4,}[。！？]", last
+    ))
+
+
 def _sentence_complete(text, phase):
     """Stop only at a declared end-of-sentence delimiter, never at a length cap."""
     if phase not in ("分析", "讨论", "表决") or not text.rstrip().endswith(("。", "！", "？")):
@@ -294,7 +457,13 @@ def _infer(request):
         )
         current = messages[0]["content"].endswith(_CURRENT_PROTOCOL)
         choices = _choices(phase, messages[-1]["content"], current=current)
-        sampler = _sampler(tokenizer, choices, short=_short_reply(messages, phase))
+        count = _selection_count(messages[-1]["content"]) if phase == "选读" else None
+        fields = _opinion_fields(messages[-1]["content"], phase)
+        sampler = (
+            _selection_sampler(tokenizer, count) if count is not None
+            else _opinion_sampler(tokenizer, fields) if fields is not None
+            else _sampler(tokenizer, choices, short=_short_reply(messages, phase))
+        )
     except Exception:
         return {"error": "local_load_error"}
     if len(prompt) > _MAX_INPUT:
@@ -319,8 +488,9 @@ def _infer(request):
     ):
         chunks.append(event.text)
         if (
-            one_sentence
+            (one_sentence or fields)
             and event.generation_tokens < _MAX_OUTPUT[phase]
+            and (not fields or _opinion_complete("".join(chunks)))
             and _sentence_complete("".join(chunks), phase)
         ):
             delimiter = True

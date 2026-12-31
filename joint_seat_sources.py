@@ -15,6 +15,7 @@ import general_finance_news as finance
 import general_sources as originals
 import joint_search as search
 from providers import ServiceError
+from subject_labels import _SECTORS
 
 
 _PRIVATE = re.compile(
@@ -56,6 +57,12 @@ _TERMS = tuple(dict.fromkeys((
     '能源','能耗','减排','环保','碳排放','可持续','人才','薪酬','劳动力','培训',
     '利率','通胀','汇率','利息','零售','消费需求','客流','门店','选址','租金')))
 _PATTERN = re.compile('|'.join(map(re.escape, sorted(_TERMS, key=len, reverse=True))))
+# Keep the other side of a cross-industry question even if topic_for()
+# resolves just the first subject. Never derive a new public search token
+# from an arbitrary model-supplied name, private document or user phrase.
+_SECTOR_TERMS = _SECTORS | {s[:-1] for s in _SECTORS if s.endswith('业') and len(s) >= 3}
+_PUBLIC_TERMS = frozenset(_TERMS) | _SECTOR_TERMS
+_SEARCH_PATTERN = re.compile('|'.join(map(re.escape, sorted(_PUBLIC_TERMS, key=lambda t: (-len(t), t)))))
 _BROAD = frozenset('行业 市场 业务 重点 经济 影响 趋势 进展 发展 数据'.split())
 _GENERAL = frozenset('风险 机会 竞争 挑战'.split())
 # The full noun is never invented from suffixes. Only take an exact,
@@ -66,7 +73,7 @@ _NOUN_END = re.compile(
     r'制造|供货|交付|产线|工厂|算法|算力|设施|网络|产业|结构件|组件|租赁|'
     r'产能|产量|出货量|增长率|普及率|占比|储能|测试|协同|效率|产值)$')
 _PRIVATE_NOUN = re.compile(
-    r'个人|名字|姓名|联系方式|身份|证件|地址|住处|住所|财产|个人|保密|私有|'
+    r'个人|名字|姓名|联系方式|身份|证件|地址|住处|住所|财产|私人|保密|私有|'
     r'口令|密文|编号|档案|花名册|授权码|合同号|验证|指令|敏感|地址|账号|帐户|名单')
 _REGULATION = frozenset('监管 立法 合规 反垄断 政策 制裁 关税 出口管制 出口限制 补贴'.split())
 _INDUSTRY = frozenset('技术 研发 产能 量产 生产 交付 产量 安全 标准 试点 产业化 应用 落地 '
@@ -174,7 +181,9 @@ def _keyword_text(keywords):
 
 def _focus(keywords):
     text = re.sub(r'替代(?:解释|假设|论证)', ' ', _keyword_text(keywords))
-    return tuple(dict.fromkeys(_PATTERN.findall(text)))[:8]
+    if _PRIVATE_NOUN.search(text):
+        return ()
+    return tuple(dict.fromkeys(_SEARCH_PATTERN.findall(text)))[:8]
 
 
 def _title_term(target, name, keywords, common_leads):
@@ -206,9 +215,10 @@ def _title_term(target, name, keywords, common_leads):
 def _direction(name, terms, *, title_term=''):
     """Route only pre-approved facets, keeping the full public name intact."""
     facets = [title_term] if title_term else []
-    priority = lambda t: (t in _BROAD, len(terms)>2 and t in _GENERAL)
+    def priority(t):
+        return (t not in _SECTOR_TERMS, t in _BROAD, len(terms) > 2 and t in _GENERAL)
     for t in sorted(terms, key=priority):
-        if t not in _TERMS or t in name or any(t in x or x in t for x in facets):
+        if t not in _PUBLIC_TERMS or t in name or any(t in x or x in t for x in facets):
             continue
         if media._public_name(' '.join((name, *facets, t))):
             facets.append(t)
@@ -219,7 +229,7 @@ def _direction(name, terms, *, title_term=''):
     if len(facets) == 2:
         if _REGULATION.intersection(facets):
             channel = 'cns'
-        elif facets[0] in _INDUSTRY or facets[1] in _INDUSTRY:
+        elif _INDUSTRY.intersection(facets) or _SECTOR_TERMS.intersection(facets):
             channel = 'cctv'
     return channel, ' '.join((name, *facets)) if facets else ''
 
@@ -308,7 +318,22 @@ def verified(row, target):
                      or prior[0] in ('filing','composition') and not subject[2]))
 
 
-def discover(searcher, target, keywords):
+def _restore_channel(selected, common):
+    """Recheck missing selections only via fixed publisher directories.
+
+    An earlier query might have used a second publisher. No persisted query
+    text, URL path or field gets sent in this lookup. The selected row still
+    has to match a freshly returned candidate before it can be read.
+    """
+    known = {row['url'] for row in common}
+    publishers = {route[0] for url in selected if url not in known
+                  and (route := originals._route(url))}
+    if len(publishers) == 1:
+        return next((key for key, name in _CHANNELS.items() if name in publishers), '')
+    return ''
+
+
+def discover(searcher, target, keywords, *, _restore=()):
     """A fresh topic-specific index search plus reusable general index pages."""
     if not isinstance(searcher, search.SearchSession) or not searcher._public_search:
         return []
@@ -386,7 +411,7 @@ def discover(searcher, target, keywords):
         def specific(func, *args):
             # The index must see this reviewer's actual intent. Parse its
             # response against the subject, not an exact multi-word title.
-            return query(func, *args[:-1], scoped, mode='定向检索')
+            return query(func, *args[:-1], scoped, mode=mode)
 
         domestic = (not name.startswith('中国') and re.search('中国|国内|全国', target)
                     and re.search('行业|产业|市场|赛道', target))
@@ -405,7 +430,25 @@ def discover(searcher, target, keywords):
             if extra:
                 searcher.index_events.append(f"题名核对 · {publisher} · {extra}")
             channel, scoped = _direction(name, terms, title_term=extra)
-            if scoped:
+            mode = '定向检索'
+            # Reuse the single index slot only when a subsequent independent
+            # query would repeat a known-empty search. A refusal, timeout or
+            # transport error is never a reason to dispatch another search.
+            empty = getattr(searcher, '_seat_empty_directions', None)
+            if empty is None:
+                searcher._seat_empty_directions = empty = {}
+            tried = empty.get(scoped, set())
+            previous = _restore_channel(_restore, basic + other) if _restore else ''
+            if scoped and previous and previous != channel:
+                channel = previous
+                mode = '恢复核对定向检索'
+            elif scoped and channel in tried:
+                channel = next((c for c in ('cctv', 'finance', 'cns')
+                                if c not in tried and _CHANNELS[c] not in searcher._seat_denials), '')
+                if not channel:
+                    searcher.index_events.append('本轮同式目录已无匹配 · 不重复外发')
+                mode = '换源定向检索'
+            if scoped and channel:
                 trace = {}
                 if channel == 'finance':
                     targeted = finance.discover(name, focus, request=specific, limit=8, trace=trace)
@@ -413,6 +456,10 @@ def discover(searcher, target, keywords):
                     targeted = media.discover(name, focus, request=specific, limit=8, channel=channel, trace=trace)
                 if any('条，匹配' in status for status in trace.values()):
                     searcher.index_events.append(f"定向目录匹配 · {_CHANNELS[channel]} · {len(targeted)} 条")
+                    if not targeted:
+                        if len(empty) >= 32 and scoped not in empty:
+                            empty.pop(next(iter(empty)))
+                        empty.setdefault(scoped, set()).add(channel)
                 elif '页面格式变化' in trace.values():
                     searcher.index_events.append(f"定向目录格式变化 · {_CHANNELS[channel]}")
             elif not preset and not other:
@@ -446,6 +493,10 @@ def discover(searcher, target, keywords):
         kept = list(representatives.values())[:room]
         kept.extend([item for item in ranked if item not in kept][:room-len(kept)])
         found = early + [item for item in ranked if item in kept] + delayed
+        directions = [t for t in ranking_terms if t not in name]
+        if directions:
+            matches = sum(any(t in item['title'] for t in directions) for item in found)
+            searcher.index_events.append(f"候选 {len(found)} 条 · 标题含方向词 {matches} 条")
         key = _key(target, keywords, found)
         if len(searcher._seat_choices) >= 32:
             searcher._seat_choices.pop(next(iter(searcher._seat_choices)))
@@ -473,7 +524,8 @@ def _chosen(searcher, target, keywords, leads, indices):
             return []
         # After a restart, repeat only the bounded public directory lookup.
         # Even an in-domain saved URL is never fetched on its own authority.
-        current = discover(searcher, target, keywords)
+        current = discover(searcher, target, keywords,
+                           _restore=tuple(leads[i-1]['url'] for i in indices))
         searcher._seat_restored = True
     elif current != leads:
         return []
@@ -542,7 +594,10 @@ def read(searcher, target, keywords, leads, indices, *, max_choices=2):
                                 'request_deadline_exceeded', 'timeout', 'joint_search_http',
                                 'joint_search_partial'):
                 raise
+            searcher.index_events.append(f"原文读取失败 · {exc.code} · {url}")
             continue
+        if not row and url in searcher._seat_originals:
+            searcher.index_events.append(f"原文未通过核验 · {url}")
         if (row and row.get('url') == url
                 and not any(other['content_hash'] == row['content_hash'] for other in results)):
             results.append(row)

@@ -37,7 +37,7 @@ def _same_title(line, lead):
     )
 
 
-def select(raw, leads):
+def select(raw, leads, *, strict=False):
     """Accept explicit indices or a verified title paired with its actual ID."""
     lines = _lines(raw)
     if not lines:
@@ -45,6 +45,12 @@ def select(raw, leads):
     numbered = [s for s in lines if not s.startswith(("备查|", "备查:"))]
     if not numbered:
         return []
+    if strict:
+        if 1 < len(numbered) <= 3 and all(re.fullmatch("[1-8]", x) for x in numbered):
+            selected = list(dict.fromkeys(map(int, numbered)))
+            return selected if max(selected) <= len(leads) else []
+        if re.search(r"[1-8]\s*\|\s*\d", numbered[0]):
+            return []
     match = re.fullmatch(
         r"(?:(?:选读|选择|编号|阅读)[ :|*]*)?第?\[?([1-8](?:[ 、,和及]+[1-8]){0,2})\]?篇?(?:\s*\|[^|]+)?",
         numbered[0],
@@ -89,13 +95,21 @@ def _exclude(run, t, prefix):
     return {r["url"] for r in run["sources"] if r["id"] in ids}
 
 
-def _decision(raw, *, discussion):
+def _decision(raw, *, discussion, strict=False):
     """Only a complete last-line instruction is actionable."""
     lines = _lines(raw)
     fields = (
         [f.strip() for f in re.split(r"[|:]", lines[-1], maxsplit=3)] if lines else []
     )
     body = "\n".join(raw.strip().splitlines()[:-1])
+    if strict and lines:
+        if any(re.match(r"^(?:结束|补读|补查)\s*[:|]", line) for line in lines[:-1]):
+            return "未明确", "", "", "收到多个决定，未代为选择", raw
+        # A colon inside an explicit bar-delimited field belongs to its text.
+        if re.match(r"^(?:结束|补读|补查)\s*\|", lines[-1]):
+            fields = [item.strip() for item in lines[-1].split("|")]
+            if len(fields) == 4 and fields[0] == "补查":
+                fields[1] = re.sub(r"^(?:搜索词|检索词|关键词)\s*:\s*", "", fields[1]).strip('“”"「」')
     if (
         len(fields) == 2
         and fields[0] == "结束"
@@ -121,6 +135,56 @@ def _target(run, body, i):
     return peer["seat"] if peer.get("opinion") else ""
 
 
+def _echo(run, line, previous, visible):
+    """Detect a copied label, excerpt or repeated claim, not its conclusion."""
+    def plain(s):
+        clean = re.sub(r"\[S\d+\]", "", unicodedata.normalize("NFKC", s))
+        return re.sub(r"[^a-z0-9一-鿿]", "", clean.casefold())
+
+    claim = plain(line)
+    if not claim or re.fullmatch(
+        r"(?:我认为|我觉得|本席认为|这是|这点|这|是|一个|一项|非常|很|值得|重要|"
+        r"特别|高度|注意|重视|关注|考虑|认真|讨论|的问题|的|问题|情况|事项|观点|风险)+",
+        claim,
+    ):
+        return True
+    if previous and claim in plain(previous):
+        return True
+    # An excerpt copied under the wrong number is still a copy. Do not use
+    # later additions to the common pool to re-judge an earlier response.
+    for s in run["sources"]:
+        if s["id"] not in visible:
+            continue
+        publisher = plain(engine.clean(s.get("publisher", ""), 13))
+        date = plain(engine.clean(s.get("published_at", ""), 10))
+        text = claim.removeprefix(publisher).removeprefix(date)
+        packet = plain(engine.clean(s.get("title", ""), 28) + engine._excerpt(s))
+        if not text or text in packet or text in plain(s.get("title", "")):
+            return True
+    return False
+
+
+def _unsupported_reason(run, reason, visible):
+    """Keep unverifiable claims in the raw trace, out of later prompts."""
+    from joint_manuscript import _unsafe_citation
+
+    if base._BAD.search(reason) or _unsafe_citation(reason, set(visible)):
+        return True
+    quantities = re.compile(r"(?<![\d.])\d+(?:\.\d+)?\s*(?:%|倍|(?:万|亿)?(?:元|吨|台|辆|件))")
+    cited = set(engine._ref_ids(reason)) or set(visible)
+    def values(body):
+        text = unicodedata.normalize("NFKC", body)
+        return {re.sub(r"\s+", "", q) for q in quantities.findall(text)}
+    requested = values(reason)
+    if not requested:
+        return False
+    observed = set()
+    for source in run["sources"]:
+        if source["id"] in cited and source["id"] in visible:
+            observed.update(values(engine._excerpt(source)))
+    return not requested.issubset(observed)
+
+
 def entry(run, t, phase, i, raw, visible):
     discussion = phase == "讨论"
     key, prefix, label = (
@@ -128,7 +192,17 @@ def entry(run, t, phase, i, raw, visible):
         if discussion
         else ("opinion", "more_", "")
     )
-    action, arg, weight, reason, body = _decision(raw, discussion=discussion)
+    strict = run["joint"].get("seat_evidence_version") == 1
+    action, arg, weight, reason, body = _decision(raw, discussion=discussion, strict=strict)
+    if strict and action != "未明确" and _unsupported_reason(run, reason, visible):
+        action, arg, weight, reason = "未明确", "", "", "决定含有无法核对的引文或数值"
+    if strict and (
+        arg in ("新检索词", "检索词", "关键词") or reason in (
+            "停止理由", "结束理由", "停止的具体依据或局限", "具体依据或局限",
+            "具体缺口", "证据缺口", "待核问题", "尚缺的具体证据", "具体停止理由",
+        )
+    ):
+        action, arg, weight, reason = "未明确", "", "", "只复述了决定格式"
     target = _target(run, body, i) if discussion and t.get("opinion") else ""
     if discussion:
         body = "\n".join(
@@ -143,6 +217,8 @@ def entry(run, t, phase, i, raw, visible):
         if (
             not claim
             or len(claim) < 7
+            or (run["joint"].get("seat_evidence_version") == 1
+                and _echo(run, line, t.get("opinion") if discussion else "", visible))
             or re.fullmatch(
                 r"(?:目前|现有|本席|我|公开|原文|相关|仍|暂时|还|尚|无法|不能|没有|资料|材料|证据|依据|信息|不足|充分|支持|同意|不同意|判断|对方|以上|上述|观点|意见|需要|补充|核实|核查|得出|明确|结论|分析|进一步)+",
                 claim,
@@ -310,6 +386,9 @@ def _body(run, phase, i, scale):
         decision += (
             "如需另搜新候选供讨论时选择，写 补查｜新检索词｜关键或旁证｜具体缺口。"
         )
+    if j.get("seat_evidence_version") == 1:
+        # Avoid suggesting a misleading S1 or an impossible follow-up action.
+        decision = "\n候选标题（仅供选择，不能引用）\n" + choices
     if discussion and t.get("challenge_plan"):
         intro += (
             "你在分析中提出补查：" + t["challenge_plan"] + "。缺口：" + t["gap"] + "\n"
@@ -317,11 +396,58 @@ def _body(run, phase, i, scale):
     return intro + "可引用的公开原文摘录\n" + packet + others + decision, ids
 
 
+def _instructions(run, phase, i, ids):
+    """Short output contract for new studies. Never rewrite a saved prompt."""
+    if run["joint"].get("seat_evidence_version") != 1:
+        return ""
+    if phase == "选读":
+        return "\n直接写编号，按最值得读到次要排序。无关可放弃。最多选三项。"
+    if phase == "主笔":
+        return "\n正文限六句，每句一个有出处的判断，直接从引文编号开始，不要复制标题或原文。"
+    if phase not in ("分析", "讨论"):
+        return ""
+    owner = run["joint"]["seat_traces"][i]
+    address = ""
+    if phase == "讨论" and owner.get("opinion"):
+        peers = [str(k + 1) for k, t in enumerate(run["joint"]["seat_traces"])
+                 if k != i and t.get("opinion")]
+        if peers:
+            address = "第一行只写回应｜数字，对方从" + "、".join(peers) + "中自选。不得重复原意见。"
+    evidence = ("每句开头只用可见引文编号" + "、".join("[" + s + "]" for s in ids)
+                if ids else "尚无原文，只说明缺口，不可猜测或引用")
+    prefix = "more_" if phase == "分析" else "challenge_"
+    seen = _exclude(run, owner, prefix)
+    choices = [str(n) for n, row in enumerate(owner[prefix + "leads"], 1)
+               if row["url"] not in seen]
+    options = ["结束｜具体依据或局限"]
+    if choices:
+        options.append("补读｜序号｜关键或旁证｜具体缺口（序号只选" + "、".join(choices) + "之一）")
+    if phase == "分析":
+        options.append("补查｜新检索词｜关键或旁证｜具体缺口")
+    importance = "缺证会推翻核心判断才选关键，否则选旁证。" if len(options) > 1 else ""
+    if run["joint"].get("route") == "local":
+        actions = ["结束｜说明目前能判断到哪一步"]
+        if choices:
+            actions.append("补读｜序号只选" + "、".join(choices) + "之一，选关键或旁证，再写待核事项")
+        if phase == "分析":
+            actions.append("补查｜自己写一组搜索词，选关键或旁证，再写待核事项")
+        return (
+            "\n" + address + "正文一句，不超过70字，" + evidence + "。"
+            "说明这对决策有何影响。不得把标题或摘抄当作判断。下一行自主决定，任选一项。"
+            + importance + "两行都用句号结束。\n" + "\n".join(actions)
+        )
+    return (
+        "\n" + address + "正文二至三句，合计不超过180字，" + evidence + "。不得把标题、摘抄或空泛认同作为判断。"
+        "最后另写一行决定。用至少四字说明具体指标或事件。" + importance +
+        "只输出一种，替换占位词，决定后停止。\n" + "\n".join(options)
+    )
+
+
 def compose(run, phase, i, head):
     # Rebuild from the same chronological slice during publication verification.
     for scale in (1, 0.89, 0.76, 0.62, 0.48, 0.35):
         text, ids = _body(run, phase, i, scale)
-        messages = _messages(head, text)
+        messages = _messages(head, text + _instructions(run, phase, i, ids))
         if len(json.dumps(messages, ensure_ascii=False).encode()) <= 16900:
             return messages, ids
     raise ServiceError("本轮材料超过限额。", code="joint_input")
@@ -368,7 +494,7 @@ def advance(run, client, session, phase, i):
             raw, _ = engine._call(run, client, i, phase)
             t.update(
                 selector=raw,
-                selected=select(raw, t["leads"]),
+                selected=select(raw, t["leads"], strict=j.get("seat_evidence_version") == 1),
                 more_plan=_plan(raw),
             )
             run["stage"] = "读取所选原文 · " + t["seat"]
@@ -454,56 +580,71 @@ def _needs(t):
             yield key, t.get(weight), ("challenge_" if action == "补查" else prefix)
 
 
+_UNCONFIRMED = re.compile(
+    r"(?:尚未|未能|无法|不能|难以|不足以|不可|没有|并未|暂未|有待|仍待|尚待|未)"
+    r"(?:据此|直接|独立|充分|明确|有效|可靠|完全|进一步)?"
+    r"(?:查证|核实|查明|验证|核验|证实|确认|披露|判断|证明|确定|取得证据|获得证据)"
+    r"|(?:证据|依据|资料|信息)不足|(?:缺少|缺乏|暂无|尚无|没有)(?:直接|可靠|充分)?(?:证据|依据)"
+)
+_GAP_WORDS = re.compile(
+    r"进一步|尚需|需要|仍需|有待|需查|核实|核查|验证|相关|重要|关键|资料|用户|企业|公司|"
+    r"是否|信息|缺少|佐证|情况|证据|依据|数据|公开|披露|问题|缺口|原文|确认|不足|判断|缺乏|"
+    r"以及|[的，,、和与及；;。？！?!：:\s]+"
+)
+_GENERIC = frozenset(("成本", "风险", "影响", "变化", "趋势", "计划", "业务", "发展", "指标", "水平"))
+
+
+def _directions(metric, text):
+    """Only simple, explicit trends adjacent to this metric, never a forecast."""
+    pattern = (re.escape(metric) + r"(?:同比|环比|较上年|有所|出现|持续|明显|小幅|大幅){0,3}"
+               r"(?:(增长|上升|提高|增加|上涨|上行)|(下降|降低|下滑|减少|下跌|下行))(?!率)")
+    return {1 if m[1] else -1 for m in re.finditer(pattern, text)}
+
+
 def _addresses(gap, excerpt, judgment):
-    """Require specific shared terms. A topical hit alone is never proof."""
-    if re.search(
-        r"无法核实|不能验证|尚无依据|缺乏依据|无法判断|证据不足|尚待核实|未能核实",
-        judgment,
-    ):
-        return False
-    skip = {
-        "尚需",
-        "需查",
-        "核实",
-        "核查",
-        "验证",
-        "需要",
-        "相关",
-        "重要",
-        "关键",
-        "资料",
-        "用户",
-        "企业",
-        "公司",
-        "是否",
-        "仍需",
-        "信息",
-        "缺少",
-        "佐证",
-        "情况",
-        "证据",
-        "依据",
-        "数据",
-        "进一步",
-        "公开",
-        "披露",
-        "问题",
-        "缺口",
-        "原文",
-        "确认",
-        "不足",
-        "判断",
-        "缺乏",
-        "计划",
-    }
-    for piece in re.split(r"以及|[，,、和与及；;]", gap):
-        terms = set(re.findall(r"(?=([一-鿿]{2}))", piece)) - skip
-        if terms and not any(x in excerpt and x in judgment for x in terms):
-            return False
-    return any(
-        x in excerpt and x in judgment
-        for x in set(re.findall(r"(?=([一-鿿]{2}))", gap)) - skip
+    """Conservative text alignment for one seat, one quote and one judgment.
+
+    Require a common specific anchor for each part of the question. A matching
+    bigram in unrelated compound metrics is not corroboration. This is a
+    lexical guard, not a semantic proof or a substitute for the review.
+    """
+    gap, excerpt, judgment = (
+        unicodedata.normalize("NFKC", x).casefold() for x in (gap, excerpt, judgment)
     )
+    if _UNCONFIRMED.search(judgment):
+        return False
+    anchors = []
+    for part in _GAP_WORDS.split(gap):
+        for term in re.findall(r"[a-z][a-z0-9]+|\d{2,}|[一-鿿]{2,}", part):
+            if term in _GENERIC:
+                continue
+            anchors.append(term)
+    if not any(not term.isdigit() for term in anchors):
+        return False
+    # Never join a negated excerpt to another sentence that mentions a
+    # different metric. Preserve statements about other, unrelated limits.
+    evidence = [
+        line for line in re.split(r"[。！？!?；;\n]", excerpt)
+        if line and not _UNCONFIRMED.search(line)
+    ]
+    for term in anchors:
+        if term.isascii() or len(term) <= 4:
+            fragments = [term]
+        else:
+            width = max(4, (len(term) * 2 + 2) // 3)
+            fragments = [term[n:n+width] for n in range(len(term) - width + 1)]
+        matched = False
+        for piece in fragments:
+            if piece not in judgment or not any(piece in line for line in evidence):
+                continue
+            reported = _directions(piece, "。".join(evidence))
+            asserted = _directions(piece, judgment)
+            if reported and asserted and not asserted.issubset(reported):
+                return False
+            matched = True
+        if not matched:
+            return False
+    return True
 
 
 def _checked(t, prefix, gap, docs, reviews):

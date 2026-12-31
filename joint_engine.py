@@ -221,8 +221,33 @@ def scoped_study(p, text, study, *, _normalized=False):
     from subject_scope import resolve_scope
 
     if not _normalized and not p.get("run") and not p.get('draft_scope') and not p.get('research_case') and p.get("workspace_kind") == "ai":
-        from joint_seat_sources import normalized_question
+        from joint_seat_sources import normalized_question, topic_for
+        from subject_labels import REGION
+
         normalized = normalized_question(text)
+        # Short-name inference can absorb "的海外" or "在东南亚" before a
+        # metric. Split only at a marked geographic modifier, not a region
+        # *inside* a name. Keep historical targets and source bindings intact.
+        initial = study["scope"]
+        regional = re.search(
+            r"(?:的|在)\s*(" + REGION + r"|国际)(?:化|市场)?的?\s*"
+            r"(?=经营|运营|竞争|盈利|利润|收入|营收|销售|渠道|投资|战略|财务|风险|业务|市场份额)",
+            normalized,
+        )
+        if (regional and initial.get("origin") == "inferred"
+                and initial["kind"] in ("company", "topic") and not initial.get("options")
+                and not initial.get("requires_pair") and len(initial["subjects"]) <= 1
+                and not re.search(r"比较|对比|对标|对照|集团|公司|行业|产业|赛道|\d{6}", text)
+                and topic_for(text)):
+            head = normalized[:regional.start()].strip()
+            stem = topic_for(head)
+            if (stem and head.endswith(stem) and not is_industry(stem)
+                    and not re.search(r"[与及和、，,]|如果|假如|假设|倘若|如何|为什么", head)
+                    and resolve_scope(stem)["kind"] == "topic"):
+                result = study_for(p, text, selected=company_scope(stem, confirmed=False))
+                if not result["brief"]["region"]:
+                    result["brief"]["region"] = regional[1]
+                return result
         if normalized and normalized != text:
             # Resolve the entity on the short request, then rebuild the plan
             # from the unmodified question, keeping its dates and dimensions.
@@ -495,7 +520,7 @@ def _selection(run):
         revision.update(autonomous=j["autonomous"], read_calls=j["read_calls"],
                         seat_traces=j["seat_traces"],
                         directory_origins=[s.get("directory_binding") for s in run["sources"]])
-    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol"):
+    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol", "seat_evidence_version"):
         if key in j:
             revision[key] = j[key]
     if "opinion_protocol" in j:
@@ -1698,7 +1723,9 @@ def step(run, client, searcher):
             _freeze(run, text, visible)
             from joint_opinions import active as opinion_review
 
-            if opinion_review(j) and not j.get("publication"):
+            local_proof = (j["route"] == "local" and j.get("autonomous") == 1
+                           and j.get("publication_version") == 1)
+            if (opinion_review(j) or local_proof) and not j.get("publication"):
                 # No comparable table and an incomplete or uncited manuscript.
                 # Never dispatch reviewers with an absent edition.
                 run.update(
