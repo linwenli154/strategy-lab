@@ -456,6 +456,9 @@ def render_running(p):
     if run.get('status') == 'paused' and run.get('resume_policy'):
         with st.container(border=True):
             st.markdown(f"**研究已暂停**　已保存 {run.get('steps_saved', 0)} 个步骤")
+            if (run.get('joint') or {}).get('route') == 'cloud' and re.fullmatch(
+                    r'[0-9a-f]{12}', str(run.get('id', ''))):
+                st.caption('研究编号 ' + run['id'])
             if p.get('workspace_error'):
                 st.warning(p['workspace_error'])
             else:
@@ -1522,7 +1525,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20270101.53.0">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20270101.53.1">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

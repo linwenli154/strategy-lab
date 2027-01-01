@@ -44,6 +44,24 @@ def _cloud(p):
     return (p.get('run', {}).get('joint') or {}).get('route') == 'cloud'
 
 
+def _bind_store(library, *, ballot=False):
+    """A Streamlit tab may outlive a watched module. Keep its exact database and visit."""
+    from visitor_store import VisitorStore
+
+    store = library.store
+    cls = type(store)
+    previous = (cls.__module__, cls.__name__) == (VisitorStore.__module__, VisitorStore.__name__)
+    # Older ballot continuations also used a wrapper with a different
+    # start_job signature. Preserve their existing same-path upgrade.
+    if cls is not VisitorStore and (previous or (ballot and not isinstance(store, VisitorStore))):
+        store = VisitorStore(store.path, clock=store.clock)
+    if not all(callable(getattr(store, name, None)) for name in (
+            'driver_lock', 'take_restart_proof', 'freeze_job', 'generation_used')):
+        raise StoreError('后台正在更新，暂不能安全启动研究。')
+    if store is not library.store:
+        library.store = store
+
+
 def _confirmed(p):
     run = p['run']
     joint = run.get('joint') or {}
@@ -178,6 +196,13 @@ class BackgroundJobs:
         if run['status'] != 'running' or not run.get('config') or not p.get('service_binding'):
             raise ValueError('未确认研究配置')
         generation = run['job_generation']
+        if _cloud(p) or run.get('ballot_continuation'):
+            _bind_store(library, ballot=bool(run.get('ballot_continuation')))
+            if self is JOBS:
+                import research_tasks
+                if (self.tasks is not research_tasks.TASKS
+                        or not callable(getattr(research_tasks, 'checkpoint_model_intent', None))):
+                    raise StoreError('后台任务组件正在更新，未发送请求。')
         job = _Job(library.store, library.token, library.visitor, generation,
                    deepcopy({k:v for k,v in p.items() if k not in ('council','workspace_export','case_export')}))
         with self._lock:
@@ -192,11 +217,6 @@ class BackgroundJobs:
                 from joint_ballot_resume import prepare
                 from joint_runtime import authorize_ballots
                 from providers import ServiceError
-                from visitor_store import VisitorStore
-                # Streamlit can keep an instance of the previous implementation
-                # in an already open tab even after the module has been updated.
-                if not isinstance(job.store, VisitorStore):
-                    job.store = VisitorStore(job.store.path, clock=job.store.clock)
                 if not prepare(p, library, sending=True):
                     raise ConflictError('原稿或此前回执无法核对，未继续审议。')
                 job.store.start_job(job.token, generation, _snapshot(p), expected_revision=library.revision,
@@ -377,6 +397,8 @@ class BackgroundJobs:
         generation = run.get('job_generation')
         if not generation or run.get('status') != 'running':
             return False
+        if _cloud(p):
+            _bind_store(library)
         if (run.get('input_version', p['data_version']) != p['data_version']
                 or run.get('case_version') != (p.get('research_case') or {}).get('version')):
             previous = library.store.load_job(library.token, generation)
@@ -405,6 +427,26 @@ class BackgroundJobs:
         # read, the next sync picks up its last committed step.
         live = job is not None and not job.stopped.is_set()
         blob = library.store.load_job(library.token, generation)
+        if not blob and _cloud(p) and action != 'stop':
+            # Never launch on a read. Only offer the normal in-session resume
+            # path if this generation never crossed the atomic start boundary.
+            used = library.store.generation_used(library.token, generation,
+                                                 expected_revision=library.revision)
+            joint = run['joint']
+            uncertain = (used or live or bool(run.get('steps_saved') or run.get('step_open')
+                         or run.get('pending_model_request') or run.get('background_dispatch_token')
+                         or run.get('request_progress') or run.get('async_request_outcome_unknown')
+                         or run.get('ballot_continuation') or joint.get('preflight')
+                         or joint.get('calls') or joint.get('read_calls') or joint.get('loop_calls')
+                         or (run.get('metrics') or {}).get('model_calls')))
+            _pause_step(p, interrupted=uncertain)
+            if uncertain:
+                p['workspace_error'] = '后台记录缺失，无法确认请求状态。已停止重发，请核对回执和费用。'
+            elif run.get('config') and p.get('service_binding'):
+                p['workspace_error'] = '后台任务尚未启动，未发送模型请求。可继续当前研究。'
+            else:
+                p['workspace_error'] = '后台任务尚未启动，原会话授权已失效。'
+            return True
         if blob:
             saved = load_project(blob)
             incoming = saved['run']

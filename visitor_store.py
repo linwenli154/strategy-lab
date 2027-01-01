@@ -417,6 +417,19 @@ class VisitorStore:
                 return None
         return row
 
+    def generation_used(self, token: str, generation: str, *, expected_revision: int) -> bool:
+        """A job can disappear while its atomic start marker remains spent."""
+        owner = _owner(token)
+        marker = _job_marker(owner, generation)
+        with self._connection() as db:
+            row = db.execute("""
+                SELECT EXISTS(SELECT 1 FROM job_generations WHERE owner=? AND marker=?)
+                FROM workspaces WHERE owner=? AND revision=? AND expires_at>? AND sealed IS NOT NULL
+            """, (owner, marker, owner, expected_revision, self._now())).fetchone()
+        if row is None:
+            raise ConflictError(_CONFLICT)
+        return bool(row[0])
+
     def job_active(self, token: str, generation: str) -> bool:
         owner = _owner(token)
         return self._read_job(owner, _job_marker(owner, generation), metadata_only=True) is not None
