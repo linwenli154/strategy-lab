@@ -9,8 +9,8 @@ import re
 import unicodedata
 
 from research import COMPANIES
-from subject_labels import (bank_sector, code_label, english_label, exchange_conflict, is_sector_label, legal_label,
-                            normalise_codes, short_label)
+from subject_labels import (_TICKER_NUMBER, bank_sector, code_label, english_label, exchange_conflict, is_sector_label, legal_label,
+                            normalise_codes, ordered_filing_subject, short_label)
 
 
 _GROUP = '四川长虹电子控股集团有限公司'
@@ -178,6 +178,10 @@ def _candidate(phrase, previous, *, paired, infer_short=True):
     if alias and re.match(r'(?:两家|所在|所处|在|的|近|过去|进入|拟进入|应否进入|是否应?进入)', text[len(alias):]):
         name = alias
     elif market and not _GENERIC.match(market[0]) and (not legal or market.end() < legal.end()):
+        # A cross-sector modifier describes the inquiry. It is not
+        # itself an industry, and question text is not an issuer name.
+        if re.search(r'跨(?:行业|产业|市场|赛道)$', market[0]):
+            return None
         # A question about frameworks or policy does not name a new market.
         if re.search(r'(?:分析|判断|研究|评估|看|对|这个|该|本|所在|所处)(?:行业|市场|赛道)$', market[0]):
             return None
@@ -247,12 +251,15 @@ def _coded_scope(text, previous):
     """Resolve a ticker pair before splitting at 与 or 和 inside an issuer's name."""
     for clause in re.split(r'[,。!?;:\n](?=(?:请)?(?:改为|换成|改看|换为|只看))', text):
         phrase = _INTRO.sub('', _SWITCH.sub('', clause.strip())).strip()
+        phrase = ordered_filing_subject(phrase)
         first = _TICKER.match(phrase)
         if not first:
             continue
         rest = phrase[first.end():].lstrip()
         separator = re.match(r'以及|[、与和及跟,]|(?i:vs\.?)|对比|相比', rest)
         a = _listed(first, previous)
+        if a.get('label') == _LISTED and re.search(r'集团(?:合并)?口径', rest):
+            return _changhong(phrase, previous)
         if separator:
             other = re.sub(r'^' + _UPLOAD_INTRO, '', rest[separator.end():].lstrip())
             second = _TICKER.match(other)
@@ -316,6 +323,26 @@ def _phrases(clause, paired):
 
 def resolve_scope(question, previous=None, *, local=False, case=None):
     """Return one serializable scope or a small set of explicit alternatives."""
+    scope = _resolve_scope(question, previous, local=local, case=case)
+    if (not case and scope['kind'] in ('listed', 'company', 'topic') and not scope.get('options')
+            and len(scope['subjects']) <= 1 and re.search(r'\d{6}', str(question)[:4096])):
+        text = normalise_codes(_EXCLUDE.sub('', unicodedata.normalize('NFKC', str(question)[:4096])))
+        # Two different codes must never silently become a single lookup.
+        # Deliberate comparisons and explicit changes of subject have their own gates.
+        codes = set(re.findall(r'(?<!\d)' + _TICKER_NUMBER, text))
+        if len(codes) > 1 and re.search(r'\d{6}', scope['label']) and not _SWITCH.search(text):
+            return dict(scope, options=[dict(scope, origin='confirmed')],
+                        boundary='问题含多个证券代码，请先确认本次研究的主体与代码。')
+        if (codes and '有限公司' in text and '(' in text and
+                (not any(code in scope['label'] for code in codes) or scope['label'].isdigit())):
+            # Do not pass a guessed prefix to public search. A code-only
+            # lookup needs an explicit new selection, never an automatic fallback.
+            return dict(scope, options=[_scope('company', c, origin='confirmed') for c in sorted(codes)],
+                        boundary='名称与代码未完整配对。请修正全称和括号，或明确选择仅按证券代码研究。')
+    return scope
+
+
+def _resolve_scope(question, previous=None, *, local=False, case=None):
     if case and case.get('entity'):
         entity = case['entity']
         scope = case.get('scope', '')

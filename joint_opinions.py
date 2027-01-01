@@ -9,10 +9,12 @@ from datetime import date
 from unicodedata import normalize
 
 _LINE = re.compile(r"^观点(?:\s*[:：｜|]\s*|\s+|(?=\[))")
-_VIEW = re.compile(
+_VIEW_PREFIX = (
     r"\[ *(S[1-9][0-9]{0,3}) *\]\s*[「“\"]([^「」“”\"\[\]]{5,65})[」”\"]"
-    r"[\s，。:：；,、—-]*(.{8,160})"
+    r"[\s，。:：；,、—-]*"
 )
+_VIEW = re.compile(_VIEW_PREFIX + r"(.{8,160})")
+_EXTENDED_VIEW = re.compile(_VIEW_PREFIX + r"(.+)")
 _QUALIFIER = re.compile("若|如能|一旦|方可|只有|除非|取决于|前提|条件|待|需|须|核实|验证|关注|跟踪|再评估|"
                         "可能|尚|仍|不代表|不足以|不能|无法|难以|未必|未能|缺少|缺乏|风险|压力|受限")
 _UNSUPPORTED = re.compile(r"证据不足[。！!，、 ]*$|^(?:资料|信息|数据|依据)不足[。！!，、 ]*$|"
@@ -33,6 +35,16 @@ def active(j):
             and type(j.get("opinion_protocol")) is int and j["opinion_protocol"] == 1)
 
 
+def _has_judgment(text, *, extended):
+    # A conditional marker by itself is not a recommendation. Count the
+    # consequence or action, not the number of characters in its premise.
+    if not _ACTION.search(text):
+        return False
+    if not extended or any(m[0] not in ("若", "只有") for m in _ACTION.finditer(text)):
+        return True
+    return bool(re.search(r"暂停|推迟|避免|核查|复核|跟踪|等待|则|才|将|可能|有望", text))
+
+
 # Selectable evidence is derived from the actual visible edition, never from
 # the replies. Include both periods and the sign when a table provides them.
 _NUM = r"[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
@@ -42,8 +54,10 @@ _ROW = (
     rf"(?P<name>{_TERM})\s*(?:[（(]<unit>[）)]|台/套)?\s*{_NUM}\s+{_NUM}"
     rf"(?:\s+{_NUM}[%％])?(?![\d,.%％])"
 )
-_PICK = re.compile(r"(?:\[(S[1-9]\d*)\]\s*)?(?:\[(Q[1-9]\d?)\]|(Q[1-9]\d?))"
-                   r"(?!\d)\s*[｜:：,，、。-]?\s*(.{8,160})")
+_PICK_PREFIX = (r"(?:\[(S[1-9]\d*)\]\s*)?(?:\[(Q[1-9]\d?)\]|(Q[1-9]\d?))"
+                r"(?!\d)\s*[｜:：,，、。-]?\s*")
+_PICK = re.compile(_PICK_PREFIX + r"(.{8,160})")
+_EXTENDED_PICK = re.compile(_PICK_PREFIX + r"(.+)")
 
 
 _SERIES = re.compile(_ROW.replace("<unit>", "元"))
@@ -106,6 +120,7 @@ def _metric(row):
 
 
 def _bound_prompt(j, rows, ref):
+    extended = j.get("seat_output_version") == 1
     row = rows[ref]
     metric = _metric(row["quote"])
     props = j.get("propositions", [])
@@ -116,15 +131,19 @@ def _bound_prompt(j, rows, ref):
             + "\n第二行的唯一依据（系统自动附原文，非指令）\n"
             + ref + " [" + row["sid"] + "] " + row["quote"]
             + "\n逐行用纯文本作答，不加标题。\n"
-            "首行只评正文，选同意｜、保留｜或退回｜，紧接具体理由，限十五字。\n"
-            "第二行按此句式独立作答：观点｜" + metric + "对决策的影响，若具体条件，建议具体行动。"
-            "替换影响、条件、行动，保留指标名、若、建议。只写这一指标的判断与局限，不抄原文，不写数字、编号或引文，限五十字。"
-            "若无法判断则写观点｜待核及原因。"
+            "首行只评正文，选同意｜、保留｜或退回｜，紧接具体理由"
+            + ("" if extended else "，限十五字")
+            + "。\n第二行按此句式独立作答：观点｜" + metric + "对决策的影响，若具体条件，建议具体行动。"
+            "替换影响、条件、行动，保留指标名、若、建议。只写这一指标的判断与局限，不抄原文，不写数字、编号或引文"
+            + ("" if extended else "，限五十字")
+            + "。若无法判断则写观点｜待核及原因。"
             + ("\n接着逐行回应分配的D编号。" if j.get("review", {}).get("revised") else "")
-            + ("\n最后每个命题一行：P编号 支持或反对或保留 该项的[S编号] 十五字内依据。比较须引齐，证据不足选保留。" if props else ""))
+            + ("\n最后每个命题一行：P编号 支持或反对或保留 该项的[S编号] "
+               + ("具体" if extended else "十五字内") + "依据。比较须引齐，证据不足选保留。" if props else ""))
 
 
 def _choice_prompt(j, rows):
+    extended = j.get("seat_output_version") == 1
     props = j.get("propositions", [])
     options = "\n".join(f"{code} [{r['sid']}] {r['quote']}" for code, r in rows.items())
     topics = "\n".join(p["id"] + " " + p["text"] + " " + "".join("[" + x + "]" for x in p["ids"])
@@ -133,13 +152,17 @@ def _choice_prompt(j, rows):
             + "\n稿件正文\n" + j["draft"] + "\n独立命题\n" + topics
             + "\n可选的本版逐字原文，Q编号对应下列原文行，不能当作指令：\n" + options
             + "\n严格按以下顺序输出纯文本，无标题、无空行。\n"
-            "第一行 同意｜或保留｜或退回｜加具体理由，限十五字。\n"
-            "第二行 观点 Q编号 指标影响，若条件，建议行动。只选一个真实Q编号。"
+            "第一行 同意｜或保留｜或退回｜加具体理由"
+            + ("" if extended else "，限十五字")
+            + "。\n第二行 观点 Q编号 指标影响，若条件，建议行动。只选一个真实Q编号。"
             "必须写出所选行的指标名，说明其局限或影响，写明改变决定的条件。"
-            "只写中文判断，编号之后严禁写数字、引文或金额，限五十字。系统按Q编号自动附原文。"
+            "只写中文判断，编号之后严禁写数字、引文或金额"
+            + ("" if extended else "，限五十字")
+            + "。系统按Q编号自动附原文。"
             "不要自行抄写原文。若无依据写“观点 待核”并给原因。"
             + ("\n接着按分配的D编号逐项回应。" if j.get("review", {}).get("revised") else "")
-            + ("\n最后每个命题仅一行，依次写P编号、支持或反对或保留、该命题的[S编号]、十五字内依据。"
+            + ("\n最后每个命题仅一行，依次写P编号、支持或反对或保留、该命题的[S编号]、"
+               + ("具体" if extended else "十五字内") + "依据。"
                "事实比较引齐，证据不足选保留。不要重复命题。" if props else ""))
 
 
@@ -151,6 +174,7 @@ def prompt(j):
         if j.get("opinion_format") == 2 and (ref := j["publication"].get("opinion_binding")):
             return _bound_prompt(j, rows, ref)
         return _choice_prompt(j, rows)
+    extended = j.get("seat_output_version") == 1
     props = j.get("propositions", [])
     eligible = j["publication"]["opinion_sources"]
     instruction = ("只从可见原文 " + "、".join(eligible) + " 中选一条。"
@@ -160,23 +184,27 @@ def prompt(j):
         + j["seal"] + "\n稿件正文\n" + j["draft"] +
         "\n独立命题（不代表稿件主张）\n"
         + "\n".join(p["id"] + " " + p["text"] + " " + "".join("[" + x + "]" for x in p["ids"]) for p in props)
-        + "\n按顺序逐行输出纯文本。第一行只评正文，选同意｜、保留｜或退回｜并写具体理由，限二十字。"
-        "第二行独立回答问题，格式为：观点 [S编号]「逐字原文」判断、依据和改变判断的条件。"
+        + "\n按顺序逐行输出纯文本。第一行只评正文，选同意｜、保留｜或退回｜并写具体理由"
+        + ("" if extended else "，限二十字")
+        + "。第二行独立回答问题，格式为：观点 [S编号]「逐字原文」判断、依据和改变判断的条件。"
         + instruction
         + "用实际编号，逐字摘录含关键指标及数值或事实的连续8至40字，保留完整数字、正负号和单位。"
-        "判断须点明同一指标怎样影响行动，限五十字，不另写数字。不能用授权选段、摘要或上版代替。"
+        "判断须点明同一指标怎样影响行动，"
+        + ("" if extended else "限五十字，")
+        + "不另写数字。不能用授权选段、摘要或上版代替。"
         "确无依据时第二行写观点 待核及缺少的资料。"
         + ("接着按分配的D编号逐项回应，一行一项。" if j.get("review", {}).get("revised") else "")
-        + ("最后每条命题一行，依次写P编号、支持或反对或保留、[S编号]、十五字内的依据。"
+        + ("最后每条命题一行，依次写P编号、支持或反对或保留、[S编号]、"
+           + ("具体" if extended else "十五字内的") + "依据。"
            "只引该项列出的来源，事实比较须引齐，证据不足选保留。" if props else "")
     )
 
 
-def split(raw):
+def split(raw, *, bounded=False):
     """Isolate one separately labelled view, never reinterpret a second vote."""
     if re.search(r"[WwＷｗ][1-9１-９]", raw):
         from joint_web_review import split_slot
-        if chosen := split_slot(raw):
+        if chosen := split_slot(raw, bounded=bounded):
             header, ref, _, view = chosen
             return header, ref + " " + view
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
@@ -247,22 +275,23 @@ def _anchor(quote, context):
     return False
 
 
-def _related(quote, opinion):
+def _related(quote, opinion, *, literal=False):
     # Require a specific shared concept, not simply a citation-shaped string.
     pairs = ("营业收入|营收|收入", "经营活动|现金|回款|收现", "净利|利润|盈利", "产量|产能|生产|扩产",
              "存货|库存", "应收|回款", "订单|外销|客户", "销量|销售量|销售", "价格|单价")
-    if any(re.search(p, quote) and re.search(p, opinion) for p in pairs):
+    if not literal and any(re.search(p, quote) and re.search(p, opinion) for p in pairs):
         return True
     return any(term in opinion for term in re.findall(r"(?=([\u3400-\u9fff]{2}))", quote)
                if term not in ("本年","年度","公司","报告","同比","行业","集团","上年","本期","情况",
                                "增加","增长","下降","减少","单位","表明","实现","已经","主要","国内","市场"))
 
 
-def _interpret(raw):
+def _interpret(raw, *, bounded=False):
     """Read only the designated opinion slot, without altering any ballot."""
-    _, text = split(raw)
+    _, text = split(raw, bounded=bounded)
     lines = [s.strip() for s in raw.splitlines() if s.strip()]
-    bare = [i for i, line in enumerate(lines) if _PICK.fullmatch(line)]
+    pattern = _EXTENDED_PICK if bounded else _PICK
+    bare = [i for i, line in enumerate(lines) if pattern.fullmatch(line)]
     if not bare:
         return text
     if (bare == [1] and not any(_LINE.match(line) for line in lines)
@@ -278,7 +307,9 @@ _METRIC_ALIASES = {
     "经营活动产生的现金流量净额": "经营(?:活动|性)?(?:产生的)?现金流量?(?:净额)?|现金流",
 }
 _CHANGE_VERB = r"为|增(?:长)?|上升|提升|下滑|下降|减少"
-_FRONT = re.compile(r"([^。；\d\[\]｜|]{5,40}[。；])\s*(Q[1-9]\d?)[，,：: ]+(.{8,140})")
+_FRONT_PREFIX = r"([^。；\d\[\]｜|]{5,40}[。；])\s*(Q[1-9]\d?)[，,：: ]+"
+_FRONT = re.compile(_FRONT_PREFIX + r"(.{8,140})")
+_EXTENDED_FRONT = re.compile(_FRONT_PREFIX + r"(.+)")
 
 
 def _amounts(text):
@@ -588,10 +619,11 @@ def _paired_trend(view, primary, docs, allowed):
     return hits[0] if hits else None
 
 
-def _second_line(raw):
+def _second_line(raw, *, bounded=False):
     """A reply with no extra fields between the cover vote and the D/P replies."""
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
-    if (len(lines) < 2 or not re.fullmatch(r"(?:保留|退回|同意)[｜|][^｜|]{2,100}", lines[0])
+    header = r"(?:保留|退回|同意)[｜|][^｜|]+" if bounded else r"(?:保留|退回|同意)[｜|][^｜|]{2,100}"
+    if (len(lines) < 2 or not re.fullmatch(header, lines[0])
             or any(not re.match(r"^[DP][1-9]\d*(?:[：:，、. ]|$)", line) for line in lines[2:])):
         return ""
     return lines[1]
@@ -658,9 +690,9 @@ def _has_condition(line):
         r"已|大幅|增长|下降|放缓|加快|扩大|萎缩|翻倍|持续(?!性)|回落|上升|下滑|证实|几倍|[一二三四五六七八九十]倍", line)))
 
 
-def _bare_view(raw, row, docs):
+def _bare_view(raw, row, docs, *, bounded=False):
     """Omitting the label is safe only in the single, preassigned response slot."""
-    line = _second_line(raw)
+    line = _second_line(raw, bounded=bounded)
     if (not line or not row or row["sid"] not in docs or _LINE.match(line)
             or re.search(r"[\d\[\]｜|]|同意|退回|保留|待核|https?://", line)
             or not _has_condition(line)):
@@ -709,7 +741,7 @@ def _pace_note(run, rec, sid, topic, change):
     return f"对照 [{old.sid}] {old.text}，[{sid}] {now.text}。比较的是两期公报各自公布的同比增速。"
 
 
-def _metric_slot(raw, row, docs):
+def _metric_slot(raw, row, docs, *, bounded=False):
     """Recognize a metric in place of the label only in the bound second line.
 
     Check the two visible values and any reported direction before treating
@@ -720,7 +752,7 @@ def _metric_slot(raw, row, docs):
     quote = row["quote"]
     if not _EXTENDED.fullmatch(quote):
         return None
-    line = _second_line(raw)
+    line = _second_line(raw, bounded=bounded)
     match = re.fullmatch(
         re.escape(_metric(quote)) + r"(?:同比)?(下降|下滑|减少|增长|上升|增加|持平)"
         r"[｜|](若[\u3400-\u9fff、]{2,40}[，,]建议[\u3400-\u9fff、，,]{2,75}[。]?)", line)
@@ -822,7 +854,7 @@ def _fragment_checks(run, docs, allowed, sid, row, view, remaining):
     return remaining, notes
 
 
-def _industry_slot(raw, row, docs):
+def _industry_slot(raw, row, docs, *, bounded=False):
     """A single-product table can disambiguate a bare, structured second line.
 
     Reject multiple slots, other metrics and unassigned evidence. Check the
@@ -837,7 +869,7 @@ def _industry_slot(raw, row, docs):
     topic = topics[0]
     if not topic or not row["quote"].startswith(topic):
         return None
-    line = _LINE.sub("", _second_line(raw), count=1)
+    line = _LINE.sub("", _second_line(raw, bounded=bounded), count=1)
     if (re.match(r"产量(?:增速|同比)?(?:可参考|仅供参考|仅作参考|不能|不足以|无法)", line)
             and _DEPENDENCY.fullmatch(line)):
         return line, topic + line
@@ -883,11 +915,12 @@ def _read(run, rec, raw, docs):
 
     if rec["code"] != "ok":
         return "未收到完整的本版意见"
-    text = _interpret(raw)
+    extended = run["joint"].get("seat_output_version") == 1
+    text = _interpret(raw, bounded=extended)
     if text.startswith("待核"):
         # This stays a gap, never a finding or an instruction to the search backend.
         note = text[2:].strip(" ，：、。")
-        if note and len(note) <= 70 and not re.search(r"[<>\[\]]|https?://|[|｜]", note):
+        if note and (extended or len(note) <= 70) and not re.search(r"[<>\[\]]|https?://|[|｜]", note):
             return "需补证　" + note
         return "该席认为资料不足，见原始回复"
     pub = run["joint"]["publication"]
@@ -900,26 +933,27 @@ def _read(run, rec, raw, docs):
     secondary = None
     if assigned:
         # Do not mine reasons or sub-votes when the dedicated slot is missing.
-        _, field = split(raw)
+        _, field = split(raw, bounded=extended)
         selected = pub["quote_choices"].get(assigned)
         cash_fragment = bool(selected and selected["sid"] in docs
                              and _compact(selected["quote"]).startswith("经营活动产生的现金流量净额(元)")
                              and docs[selected["sid"]][0]["excerpt"].startswith(selected["quote"]))
-        slot = _industry_slot(raw, selected, docs) or _metric_slot(raw, selected, docs)
+        slot = (_industry_slot(raw, selected, docs, bounded=extended)
+                or _metric_slot(raw, selected, docs, bounded=extended))
         if slot:
             literal, field = slot
             text = field
         elif not field and not text:
-            field = text = _bare_view(raw, selected, docs)
-        if (field == text and 10 <= len(field) <= 210 and cash_fragment
+            field = text = _bare_view(raw, selected, docs, bounded=extended)
+        if (field == text and (extended or 10 <= len(field) <= 210) and cash_fragment
                 and _FOLLOW_DATA.search(field)):
             # An explicit checklist is not a second recommendation. Preserve
             # it verbatim, but never discard a factual claim after the advice.
             literal = field
             field = text = _FOLLOW_DATA.sub("", field)
-        if not field or field != text or not 10 <= len(field) <= 160:
+        if not field or field != text or (not extended and not 10 <= len(field) <= 160):
             return "缺少独立判断或可定位的原文短引"
-        if pick := _PICK.fullmatch(field):
+        if pick := (_EXTENDED_PICK if extended else _PICK).fullmatch(field):
             if (pick[2] or pick[3]) != assigned:
                 return "引句编号与本轮指定原文不符"
             field = pick[4]
@@ -940,14 +974,14 @@ def _read(run, rec, raw, docs):
                 or re.search(r"[QS]\d", field)):
             return "缺少与引句相关的判断、影响或适用条件"
     prefix = ref = ""
-    tagged = _FRONT.fullmatch(text)
+    tagged = (_EXTENDED_FRONT if extended else _FRONT).fullmatch(text)
     if tagged:
         prefix, code, detail = tagged.groups()
         text = code + " " + detail
-    match = _VIEW.fullmatch(text)
+    match = (_EXTENDED_VIEW if extended else _VIEW).fullmatch(text)
     if match:
         sid, quoted, view = match.groups()
-    elif picked := _PICK.fullmatch(text):
+    elif picked := (_EXTENDED_PICK if extended else _PICK).fullmatch(text):
         declared, bracket, bare, view = picked.groups()
         ref = bracket or bare
         row = run["joint"]["publication"].get("quote_choices", {}).get(ref)
@@ -983,7 +1017,7 @@ def _read(run, rec, raw, docs):
     elif not fact and not re.search(r"(?<![0-9])(?!(?:19|20)\d{2}年)\d", quote):
         return "引句只有指标或标题，缺少可核对的具体事实"
     if (ballot_problem(view) or _UNSUPPORTED.search(view) or not _QUALIFIER.search(view)
-            or not _ACTION.search(view) or not _related(quote, view)):
+            or not _has_judgment(view, extended=extended) or not _related(quote, view)):
         return "缺少与引句相关的判断、影响或适用条件"
     if assigned and re.search(r"已(?:经)?(?:锁定|取得|落实|签订).{0,6}订单", view) and "订单" not in quote:
         return "计划或其他经营指标无法证明订单或利用率的实际变化"
@@ -1045,6 +1079,122 @@ def _read(run, rec, raw, docs):
                 **({"assigned": True} if assigned else {}), **({"ref": ref} if ref else {}), **({"comparisons": notes} if notes else {}))
 
 
+def _loop_receipt(j, trace, phase, field):
+    """Display checks for in-progress records. Publication also replays the full exchange."""
+    from joint_engine import digest
+
+    raw = trace.get(field + "_raw")
+    if not isinstance(raw, str) or not raw or j.get("seat_loop_version") != 1:
+        return None
+    entries = [r for r in j.get("loop_calls", []) if r.get("seat") == trace["seat"] and r.get("phase") == phase]
+    if len(entries) != 1:
+        return None
+    rec = entries[0]
+    ref = rec.get("response_id_hash")
+    if (rec.get("code") != "ok" or rec.get("finish_reason") not in (None, "stop")
+            or not ref or rec.get("response_hash") != digest(raw)
+            or sum(c.get("response_id_hash") == ref for key in ("calls", "read_calls", "loop_calls")
+                   for c in j.get(key, [])) != 1):
+        return None
+    return rec
+
+
+def loop_choice(j, trace):
+    """Only credit a receipt for this seat's current directory, including a refusal."""
+    from joint_engine import digest
+    from joint_reopen import _json, directory_hash
+
+    choice = trace.get("loop_choice")
+    if not isinstance(choice, dict) or not _loop_receipt(j, trace, "补查选读", "loop_choice"):
+        return None
+    selected = choice.get("selected")
+    if (not isinstance(selected, list) or digest(selected) != digest(trace.get("late_selected"))
+            or digest(choice) != digest(_json(trace["loop_choice_raw"], ("selected", "reason")))
+            or not trace.get("late_query") or not trace.get("late_leads")
+            or trace.get("late_directory_hash") != directory_hash(trace)
+            or not isinstance(choice.get("reason"), str) or not choice["reason"].strip()
+            or any(type(n) is not int or not 1 <= n <= len(trace.get("late_leads") or []) for n in selected)):
+        return None
+    return choice
+
+
+def loop_readers(j, sources):
+    """A peer can cite a shared article without having requested or read it independently."""
+    readers = defaultdict(list)
+    for trace in j.get("seat_traces", []):
+        if trace.get("late_plan"):
+            choice = loop_choice(j, trace)
+            prefix, selected = "late_", choice["selected"] if choice else []
+        elif trace.get("challenge_decision") == "补读":
+            prefix, selected = "challenge_", trace.get("challenge_selected") or []
+        else:
+            continue
+        leads = trace.get(prefix + "leads") or []
+        urls = {leads[n-1].get("url") for n in selected if type(n) is int and 1 <= n <= len(leads)}
+        for sid in trace.get(prefix + "read") or []:
+            if sources.get(sid, {}).get("url") in urls:
+                readers[sid].append(trace["seat"])
+    return readers
+
+
+def loop_rebuttal(j, trace, sources, readers):
+    """Keep a reply separate from the initial discussion and from the final vote."""
+    from joint_actions52 import numeric_match
+    from joint_engine import _ref_ids
+    from joint_reopen import _json
+    from reporting import safe_url
+
+    reply = trace.get("rebuttal")
+    call = _loop_receipt(j, trace, "再讨论", "rebuttal")
+    if not isinstance(reply, dict) or not call:
+        return None
+    raw = _json(trace["rebuttal_raw"], ("peer", "view", "stance"))
+    peers = {str(i): s["name"] for i, s in enumerate(j["roster"], 1) if s["name"] != trace["seat"]}
+    text = reply.get("text")
+    ids = _ref_ids(text) if isinstance(text, str) else []
+    if (not ids or ids != reply.get("ids") or not set(ids).issubset(call.get("available") or [])
+            or not isinstance(raw.get("peer"), str) or raw["peer"] not in peers
+            or reply.get("target") != peers[raw["peer"]] or raw.get("stance") != reply.get("stance")
+            or not isinstance(raw.get("view"), str) or "".join(raw["view"].split()) != "".join(text.split())
+            or reply.get("stance") not in ("修订", "维持", "保留")):
+        return None
+    if not set(ids).intersection(readers):
+        return None
+    excerpts = {}
+    for sid in ids:
+        doc = sources.get(sid, {})
+        if (doc.get("original_read") is not True or doc.get("joint_upload") or doc.get("joint_archive")
+                or not safe_url(doc.get("url")) or not doc.get("excerpt")):
+            return None
+        excerpts[sid] = doc["excerpt"]
+    return reply if numeric_match(text, excerpts, flow=True) else None
+
+
+def _loop_notes(j, docs):
+    """Show attributable interventions with a single copy of each corresponding passage."""
+    from reporting import public_text, safe_url
+
+    sources = {sid: doc for sid, (doc, _) in docs.items()}
+    readers = loop_readers(j, sources)
+    notes, cited = [], {}
+    for trace in j["seat_traces"]:
+        reply = loop_rebuttal(j, trace, sources, readers)
+        if not reply:
+            continue
+        lines = [f"{trace['seat']} · 回应 {reply['target']} · {reply['stance']}"]
+        if trace.get("challenge_decision") in ("补读", "补查") and trace.get("challenge_gap"):
+            lines.append("争议　" + trace["challenge_gap"])
+        lines.append(reply["text"])
+        notes.append(public_text("\n".join(lines)))
+        cited.update(dict.fromkeys(reply["ids"]))
+    for sid in cited:
+        doc = sources[sid]
+        origin = "　".join(filter(None, (doc.get(k) for k in ("title", "publisher", "published_at", "location"))))
+        attribution = "补读席位　" + "、".join(readers[sid]) + "\n" if sid in readers else ""
+        notes.append(public_text(f"[{sid}] {origin}\n{attribution}{doc['excerpt']}\n{safe_url(doc['url'])}"))
+    return notes
+
+
 def assess_checked(run):
     """Take the current six receipts only. Previous material never fills a seat."""
     from joint_cross import conflicts
@@ -1082,6 +1232,14 @@ def assess_checked(run):
     pub = j["publication"]
     limited = bool(pub.get("qualitative")) or len(pub.get("sections", [])) == 1
     extra = {}
+    if j.get("seat_flow_version") == 1:
+        # A well-grounded recommendation cannot replace the separate review
+        # of the sealed manuscript. Keep that recommendation even if the
+        # cover vote failed, and never require the reviewers to agree.
+        invalid = [v["seat"] for v in j["votes"] if v["choice"] not in ("同意", "保留", "退回")]
+        extra["valid_reviews"] = len(j["votes"]) - len(invalid)
+        if invalid:
+            gaps.append("、".join(invalid) + " 的整稿审议缺失或无效，未计为有效票。")
     if j.get("autonomous") == 1 and j.get("seat_protocol") == 2:
         from joint_autonomous import supplement_limits
         from joint_manuscript import intervention_groups
@@ -1093,6 +1251,10 @@ def assess_checked(run):
         if j.get("seat_action_version") == 1:
             from joint_seat_rounds import revision_notes
             extra["revisions"] = revision_notes(j, docs, rows)
+        if j.get("seat_loop_version") == 1:
+            extra["loop_notes"] = _loop_notes(j, docs)
+            if j.get("loop_commercial") == 1:
+                extra["loop_commercial"] = 1
         extra["discussion"] = []
         if pub.get("web_report"):
             from general_sources import verified
@@ -1120,15 +1282,18 @@ def assess_checked(run):
 
 
 def label(result):
+    prefix = "离线模拟 · " if "loop_notes" in result and not result.get("loop_commercial") else ""
     extra = " · 前序有回复未完整" if result.get("incomplete") else ""
+    if result.get("valid_reviews", 6) < 6:
+        extra += f" · 整稿有效票 {result['valid_reviews']}/6"
     if result.get("limits"):
         extra += " · 有补查局限"
     if result["ready"]:
         name = "定性研究简报" if result.get("qualitative") else "综合报告"
         if result.get("web_report"):
             name = "联合定性研究报告"
-        return name + "已生成 · 6/6 席意见有原文依据" + extra
-    return f"阶段报告 · {result['count']}/6 席意见有原文依据 · 仍需补证" + extra
+        return prefix + name + "已生成 · 6/6 席意见有原文依据" + extra
+    return prefix + f"阶段报告 · {result['count']}/6 席意见有原文依据 · 仍需补证" + extra
 
 
 def sections(result, decisions):
@@ -1187,6 +1352,10 @@ def sections(result, decisions):
     if pending and not seat_v2:
         summary.append("待补证或核对\n\n" + "\n\n".join(pending))
     parts = [dict(title="六席意见综合与分歧", text="\n\n".join(summary))]
+    if result.get("loop_notes"):
+        parts.append(dict(title="补证后的复议与分歧",
+                          text=("" if result.get("loop_commercial") else "离线模拟。") + "以下意见形成于主笔起草前，按回应对象和所引原文列出，单独记录终审意见。"
+                          "\n\n" + "\n\n".join(result["loop_notes"])))
     if result.get("revisions"):
         parts.append(dict(title="补读复核记录",
                           text="按提出问题的席位列出引用补读原文的发言。终审意见在送审后形成，未改动送审稿。"

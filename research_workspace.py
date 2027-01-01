@@ -35,6 +35,8 @@ def service_binding(config):
     # direct cloud answer to a different authorization after a reload.
     if config.get('public_free_v3') is True and config.get('free_only') is True:
         return binding + ('public_free_v3',)
+    if config.get("provider") == "JointCloud" and config.get("public_evidence_loop") is True:
+        return binding + ("public_evidence_loop",)
     return binding
 
 
@@ -476,6 +478,16 @@ def _reconnect(p):
         if (run.get('joint', {}).get('autonomous') == 1 and settings['provider'] == 'JointCloud'
                 and settings.get('auto_review') and previous.get('max_tools') == 18):
             settings['max_tools'] = 18
+            if 'loop_commercial' in run['joint']:
+                # Reattach an existing turn only. A saved file cannot increase
+                # its allowance or initiate a second reservation.
+                import joint_runtime
+                settings['max_model_calls'] = 43
+                candidate = dict(run, config=settings)
+                if (not joint_runtime.resumable(p)
+                        or not joint_runtime._autonomous_study(candidate, joint_runtime._resolve()[1])
+                        or _resume_policy(cfg, settings) != previous):
+                    raise ValueError
         if _resume_policy(cfg, settings)['service_digest'] != previous['service_digest']:
             raise ValueError
         for key in _LIMITS:
@@ -1208,7 +1220,10 @@ def workspace_report(p):
         current = 'completed' if delivery['synthesis']['ready'] else 'partial'
         if current != state:
             state = f"{current}\n最初运行结果为 {state}。本次按原始回执重新核对引文，未修改投票或增加模型调用。"
-    sections.append({'title':'研究记录','text':f"实际响应模型：{actual}\n{requests}\n状态：{state}\n分析推断需结合原始资料核对。"})
+    protocol = run.get("joint") or {}
+    offline_loop = protocol.get("seat_loop_version") == 1 and not protocol.get("loop_commercial")
+    model_label = "离线协议测试席位（无真实调用）" if offline_loop else "实际响应模型"
+    sections.append({'title':'研究记录','text':f"{model_label}：{actual}\n{requests}\n状态：{state}\n分析推断需结合原始资料核对。"})
     header='# '+title+'\n\n'
     extra = {}
     summary = redact(verified['summary']) if verified else text

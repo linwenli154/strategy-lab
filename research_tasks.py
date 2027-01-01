@@ -8,6 +8,7 @@ from copy import deepcopy
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 import math
 import re
 import threading
@@ -40,7 +41,8 @@ def _model_name(value):
 
 class _Progress:
     """Only a bounded allowlist of request metadata may cross worker boundaries."""
-    def __init__(self, run):
+    def __init__(self, run, *, before_dispatch=None):
+        self.before_dispatch = before_dispatch
         metrics=run.get('metrics',{})
         self.baseline={key:metrics.get(key,0) if type(metrics.get(key,0)) is int
                        and 0<=metrics.get(key,0)<=10**6 else 0
@@ -105,6 +107,15 @@ def publish_request_progress(kind, event, *, token=None, requested_model=None,
     if progress is None: return None
     return progress.publish(kind,event,token=token,requested_model=requested_model,
                             actual_model=actual_model,http_status=http_status)
+
+
+def checkpoint_model_intent(family, prompt_hash):
+    """A managed job records intent before transmission, never a receipt."""
+    progress = _REQUEST_PROGRESS.get()
+    if progress is not None and progress.before_dispatch is not None:
+        remaining_request_seconds()
+        progress.before_dispatch(family, prompt_hash)
+        remaining_request_seconds()
 
 
 def remaining_request_seconds():
@@ -264,7 +275,7 @@ class ResearchTasks:
                     del self._tasks[key]
         return False
 
-    def poll(self, project, visitor):
+    def poll(self, project, visitor, *, before_dispatch=None):
         """Dispatch one step or merge its completed snapshot; never wait for I/O."""
         key = self._key(project, visitor)
         now = self.clock()
@@ -303,13 +314,22 @@ class ResearchTasks:
                 expired = (task.finished_at > task.deadline if task.done.is_set()
                            else now >= task.deadline)
                 if expired:
+                    confirmed = False
+                    if task.done.is_set() and run.get('pending_model_request'):
+                        from joint_recovery import collect_late_receipt
+                        confirmed = collect_late_receipt(run, task.result)
                     self._apply_progress(run,progress,restore_metrics=True)
                     task.abandoned = True
                     task.cancelled.set()
                     if task.done.is_set(): self._tasks.pop(key, None)
-                    self._failure(project, 'background_timeout',
-                                  '等待服务响应超时，已停止本次等待，资料与问题已保留。'
-                                  '上游请求可能仍在执行，请稍后手动重试。', unknown=True)
+                    message = '等待服务响应超时，已停止本次等待，资料与问题已保留。'
+                    if confirmed:
+                        message += '已核对并记录本次用量，未采纳迟到的答复，也未重发请求。'
+                    elif run.get('pending_model_request'):
+                        message += '本次模型请求的结果未确认，已阻止重发。请先核对回执和费用。'
+                    else:
+                        message += '上游请求可能仍在执行，请稍后手动重试。'
+                    self._failure(project, 'background_timeout', message, unknown=not confirmed)
                     return 'timed_out'
                 if task.done.is_set():
                     self._tasks.pop(key, None)
@@ -350,7 +370,8 @@ class ResearchTasks:
             run.pop('request_progress',None)
             task = _Task(key, run.get('revision', 0), token, now + self.deadline_seconds,
                          deepcopy({k:v for k,v in project.items() if k!='council'}))
-            task.progress=_Progress(run)
+            journal = partial(before_dispatch, token) if before_dispatch is not None else None
+            task.progress=_Progress(run, before_dispatch=journal)
             self._tasks[key] = task
             worker = threading.Thread(target=self._work, args=(task,),
                                       name='strategy-research-step', daemon=True)

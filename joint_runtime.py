@@ -14,6 +14,18 @@ _BALLOT_GRANTS = {}
 _BALLOT_USED = set()
 
 
+def restart_proof(p, visitor):
+    """Server-only side record. Never a property of a saved/exported project."""
+    from joint_restart_client import capture
+    return capture(p, visitor)
+
+
+def restore_checkpoint(p, visitor, proof):
+    """For the driver owning an authenticated server job. No network calls."""
+    from joint_restart_client import restore
+    return restore(p, visitor, proof)
+
+
 def _checkpoint(p):
     """Pin the last completed step, excluding mutable UI and worker fields."""
     from joint_engine import digest
@@ -139,6 +151,7 @@ def settings():
         estimated_request_usd=0,
         max_cost_usd=_turn_limit(cfg),
         auto_review=review,
+        **({"public_evidence_loop": True} if route == "cloud" and _commercial_enabled(cfg) else {}),
         **({"public_joint_study": 1} if route == "cloud" and _autonomous_service(cfg) else {}),
         **({"opinion_protocol": 1, "opinion_format": 2} if review else {}),
         max_model_calls=32 if review or (route == "local" and getenv("STRATEGY_LOCAL_MLX") == "1") else 25,
@@ -153,6 +166,20 @@ def _autonomous_service(config):
             and getattr(config, "allow_public", False) is True)
 
 
+def _commercial_enabled(config):
+    return _autonomous_service(config) and getattr(config, "evidence_loop", False) is True
+
+
+def _loop_policy(run, config):
+    """Allow the extended protocol only on an admitted, public first study."""
+    from joint_reopen import _protocol
+    j = run["joint"]
+    return (_commercial_enabled(config) and _protocol(j) and j.get("loop_commercial") == 1
+            and "full_followup" not in run and not j.get("parent")
+            and run["config"].get("max_model_calls") == 43
+            and run["resume_policy"].get("max_model_calls") == 43)
+
+
 def _autonomous_study(run, config):
     j = run["joint"]
     return (_autonomous_service(config) and j.get("route") == "cloud"
@@ -160,7 +187,8 @@ def _autonomous_study(run, config):
             and not j.get("private") and "refresh" not in j and "review" not in j
             and not run.get("ballot_continuation") and not j.get("source_probe_pending")
             and not any(s.get("joint_upload") for s in run.get("sources", ()))
-            and run["config"].get("max_model_calls") == 32)
+            and (_loop_policy(run, config) if "seat_loop_version" in j
+                 else run["config"].get("max_model_calls") == 32))
 
 
 def _create(route, config, visitor, *, autonomous=False):
@@ -181,6 +209,7 @@ def _create(route, config, visitor, *, autonomous=False):
 
 
 _NOTICES = {
+    "input_limit": "本阶段材料超过可用输入额度，未发送这次请求。已有资料已保留。",
     "visitor_limit": "每位访客每天可发起 2 次完整研究，当前名额已用完或已预留。北京时间零点重置，仍可保存问题和阅读已有报告。",
     "http_402": "平台研究余额不足，已暂停新的模型请求。可先保存问题，已有报告仍可下载。",
     "http_403": "云端服务暂未授权本次请求，请联系网站维护者。",
@@ -221,7 +250,7 @@ def _reading_notice(visitor):
     return ""
 
 
-def capacity_message(*, refresh=False):
+def capacity_message(*, refresh=False, followup=False):
     """Read-only hint. Admission on the worker remains authoritative."""
     route, cfg = _resolve()
     if route != "cloud":
@@ -229,6 +258,8 @@ def capacity_message(*, refresh=False):
     from joint_provider import availability
 
     slots = 7 if refresh else (31 if _autonomous_service(cfg) else 32 if getattr(cfg, "auto_review", False) else 25)
+    if not refresh and not followup and _commercial_enabled(cfg):
+        slots = 43
     code = availability(cfg, slots)
     if code in ('expired', 'key_invalid'):
         return '六模型服务授权暂不可用。可先选择「仅创建项目」保存问题，已有报告仍可下载。'
@@ -247,6 +278,13 @@ def capacity_message(*, refresh=False):
         except CloudError as exc:
             return explain(exc.code)
     return explain(code)
+
+
+def followup_capacity():
+    """The full follow-up has a distinct plan only on extended servers."""
+    if _commercial_enabled(_resolve()[1]):
+        return capacity_message(followup=True)
+    return capacity_message()
 
 
 def _release(services):
@@ -292,6 +330,10 @@ def advance(p, visitor):
 
     run = p["run"]
     route, config = _resolve()
+    j = run["joint"]
+    extended = "seat_loop_version" in j or any(k.startswith("loop_") for k in j)
+    if extended and (not j.get("preflight") or not _loop_policy(run, config)):
+        raise ServiceError("补查复议协议与原授权不符，未继续发出请求。", code="service_changed")
     if (
         not route
         or not run.get("config")
@@ -305,7 +347,7 @@ def advance(p, visitor):
         or p["workspace_kind"] != "ai"
         or p.get("research_case")
         or bool(run["joint"].get("auto_review")) != (route == "cloud" and getattr(config, "auto_review", False) is True)
-        or run["metrics"]["model_calls"] >= (32 if run["joint"].get("auto_review") or local_review(run) else 25)
+        or run["metrics"]["model_calls"] >= (43 if extended else 32 if j.get("auto_review") or local_review(run) else 25)
     ):
         raise ServiceError("联合研究配置已更改，请重新开始。", code="service_changed")
     epoch = sha256(config._key.encode()).digest() if config else None
@@ -342,7 +384,6 @@ def advance(p, visitor):
                                    or run["joint"].get("read_calls")):
         raise ServiceError("旧授权会话已结束，已停止以免重复计费。", code="service_changed")
 
-    j = run["joint"]
     if "full_followup" in run and (
         not isinstance(run["full_followup"], dict)
         or run["full_followup"].get("autonomous") is not bool(cloud and _autonomous_study(run, config))
@@ -351,6 +392,10 @@ def advance(p, visitor):
     # Admit a fresh public study once. Existing sessions keep their original
     # protocol. The 18 logical tool tasks use the same per-GET meter as before.
     if cloud and not active and _autonomous_study(run, config):
+        planned_loop = "public_evidence_loop" in (p.get("service_binding") or ())
+        if ("full_followup" not in run and not j.get("parent")
+                and planned_loop != _commercial_enabled(config)):
+            raise ServiceError("首研调用计划已经变更，未发出请求。", code="service_changed")
         if (j.get("phase") != 0 or j.get("pos") != 0 or run["metrics"]["model_calls"]
                 or run["metrics"]["tool_calls"] or j.get("read_calls")):
             raise ServiceError("本轮研究进度无法核对，未重复发起。", code="service_changed")
@@ -364,14 +409,26 @@ def advance(p, visitor):
             run.update(status="failed", stage="公开查阅暂不可用", error=notice)
             run["revision"] += 1
             return
-        j.update(autonomous=1, seat_protocol=2, seat_evidence_version=1, seat_action_version=1, seat_recovery_version=1, read_calls=[])
+        if planned_loop and "full_followup" not in run and not j.get("parent"):
+            from joint_seat_sources import directory_notice
+            if notice := directory_notice(run):
+                run.update(status="failed", stage="公开检索暂不可用", error=notice)
+                run["revision"] += 1
+                return
+        j.update(autonomous=1, seat_protocol=2, seat_evidence_version=1, seat_action_version=1, seat_recovery_version=1,
+                 seat_output_version=1, seat_flow_version=1, read_calls=[])
         run["config"]["max_tools"] = run["resume_policy"]["max_tools"] = 18
+        if _commercial_enabled(config) and "full_followup" not in run and not j.get("parent"):
+            j.update(seat_loop_version=1, seat_intent_version=1, seat_issuer_version=1, seat_lookup_version=1,
+                     seat_direct_version=1, loop_commercial=1, loop_calls=[], loop_slots=12)
+            run["config"]["max_model_calls"] = run["resume_policy"]["max_model_calls"] = 43
+            extended = True
     autonomous = j.get("autonomous") == 1
     if autonomous and (not _autonomous_study(run, config)
                        or run["config"].get("max_tools") != 18
                        or run["resume_policy"].get("max_tools") != 18
-                       or len(j["calls"]) + len(j["read_calls"]) != run["metrics"]["model_calls"]
-                       or run["metrics"]["model_calls"] >= 31 or run["metrics"]["tool_calls"] > 18):
+                       or len(j["calls"]) + len(j["read_calls"]) + len(j.get("loop_calls", [])) != run["metrics"]["model_calls"]
+                       or run["metrics"]["model_calls"] >= (43 if extended else 31) or run["metrics"]["tool_calls"] > 18):
         raise ServiceError("自主研究进度或授权已改变，未重复发起。", code="service_changed")
     binding = p.get("service_binding")
 
@@ -384,6 +441,7 @@ def advance(p, visitor):
             and _turn_limit(current) == run["config"]["max_cost_usd"]
             and current.budget_usd == config.budget_usd
             and (not autonomous or _autonomous_service(current))
+            and (not extended or _loop_policy(run, current))
             and (not continuing or getattr(current, "public_lifetime", False) is True)
             and bool(run["joint"].get("auto_review")) == (getattr(current, "auto_review", False) is True)
             and p.get("run") is run and binding and p.get("service_binding") == binding
@@ -402,6 +460,8 @@ def advance(p, visitor):
                 _admit_ballots(pair[0], run)
             else:
                 admit_turn(pair[0], run, visitor=visitor)
+                if autonomous and run.get("job_generation"):
+                    pair[0]._restart_generation = run["job_generation"]
             return pair
         services = preflight(run, create_turn, validate=validate)
     else:
@@ -431,7 +491,12 @@ def advance(p, visitor):
         elif cloud and run["joint"].get("source_probe_pending"):
             _probe_sources(run, services[1], validate)
         elif cloud:
+            if extended:
+                from joint_provider import sync_loop
+                sync_loop(services[0], run)
             advance_step(run, *services, validate=validate)
+            if extended and run["status"] == "running":
+                sync_loop(services[0], run)
         else:
             step(run, *services)
     except Exception:

@@ -3,8 +3,10 @@
 The UI owns the workspace. A driver owns just its generation's encrypted
 checkpoint. Only a deliberate start/resume can allocate a new generation.
 """
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
+import re
 import threading
 import time
 from uuid import uuid4
@@ -29,6 +31,50 @@ def _snapshot(p):
     data = {k: p[k] for k in _fields(p) if k in p}
     return dump_project(dict(data, id=p['id'], workspace_kind=p['workspace_kind'],
                              question=p['question'], materials=[], material_consent=False))
+
+
+def _pause_step(p, *, interrupted=False):
+    pending = bool(p['run'].get('pending_model_request'))
+    if pause_research(p, interrupted=interrupted or pending) and pending:
+        p['workspace_error'] = '上次模型请求的结果未确认，已保留此前进度并阻止重发。请先核对回执和费用。'
+        p['run']['log'][-1]['result'] = p['workspace_error']
+
+
+def _cloud(p):
+    return (p.get('run', {}).get('joint') or {}).get('route') == 'cloud'
+
+
+def _confirmed(p):
+    run = p['run']
+    joint = run.get('joint') or {}
+    return (_cloud(p) and p['workspace_kind'] == 'ai' and joint.get('autonomous') == 1
+            and joint.get('seat_flow_version') == 1 and joint.get('preflight') is True
+            and bool(joint.get('calls')) and not joint.get('private')
+            and run.get('status') == 'running' and run.get('step_open') is False
+            and not any(run.get(k) for k in ('pending_model_request', 'pending_action', 'data_stale',
+                                              'async_request_outcome_unknown', 'background_dispatch_token',
+                                              'request_progress', 'ballot_continuation')))
+
+
+def _verify_workspace(library, saved):
+    """The caller's in-memory project is not an authorization record."""
+    from project_library import decode_workspace
+
+    row = library.store.load(library.token)
+    if not row or row.revision != library.revision or row.expires_at != library.expires_at:
+        raise ConflictError('项目已更新或过期。')
+    state = decode_workspace(row.payload)
+    project = state['workspace_projects'].get(saved['id'])
+    run = (project or {}).get('run') or {}
+    if (state['workspace_active']['ai'] != saved['id'] or not project
+            or project.get('research_case') or project.get('study_example')
+            or project.get('materials') or project.get('material_consent')
+            or project['question'] != saved['question'] or project['data_version'] != saved['data_version']
+            or run.get('revision', 0) > saved['run'].get('revision', 0)
+            or run.get('data_stale') or run.get('async_request_outcome_unknown')
+            or any(run.get(k) != saved['run'].get(k)
+                   for k in ('id', 'job_generation', 'status', 'input_version', 'question'))):
+        raise ConflictError('原工作区和研究进度不一致，未自动继续。')
 
 
 def prepare_job(p):
@@ -57,9 +103,54 @@ class _Job:
     project: dict
     lock: threading.Lock = field(default_factory=threading.Lock)
     stopped: threading.Event = field(default_factory=threading.Event)
+    lease: ExitStack | None = None
+
+    def _storage(self, operation, *args, **kwargs):
+        """Only repeat same-generation reads and replacements, never admission or a task."""
+        for delay in (.05, .15, None):
+            try:
+                return operation(self.token, self.generation, *args, **kwargs)
+            except ConflictError:
+                # Deletion, replacement and expiry are final even during backoff.
+                raise
+            except StoreError:
+                if delay is None or self.stopped.wait(delay):
+                    raise
+
+    def active(self):
+        return self._storage(self.store.job_active)
 
     def save(self):
-        self.store.write_job(self.token, self.generation, _snapshot(self.project))
+        options = {}
+        if self.lease and _confirmed(self.project):
+            from joint_runtime import restart_proof
+            proof = restart_proof(self.project, self.visitor)
+            if proof:
+                options['restart_proof'] = proof
+        self._storage(self.store.write_job, _snapshot(self.project), **options)
+
+    def before_dispatch(self, token, family, prompt_hash):
+        """Write only metadata to the driver copy. A merged step replaces this marker."""
+        from cloud_catalog import ROSTER
+        from providers import ServiceError, now
+        from research_tasks import remaining_request_seconds
+
+        with self.lock:
+            remaining_request_seconds()
+            run = self.project['run']
+            if (self.stopped.is_set() or run.get('status') != 'running'
+                    or run.get('job_generation') != self.generation
+                    or run.get('background_dispatch_token') != token
+                    or run.get('pending_model_request') or not run.get('step_open')
+                    or not isinstance(prompt_hash, str) or not re.fullmatch('[a-f0-9]{64}', prompt_hash)
+                    or family not in {seat['family'] for seat in ROSTER}):
+                raise ServiceError('本步已经变化，未发送模型请求。', code='service_changed')
+            run['pending_model_request'] = dict(seat=family, at=now(), prompt_hash=prompt_hash,
+                                                revision=run.get('revision', 0))
+            try:
+                self.save()
+            except (StoreError, ValueError):
+                raise ServiceError('无法保存本次请求记录，未发送模型请求。', code='service_changed') from None
 
 
 class BackgroundJobs:
@@ -78,6 +169,9 @@ class BackgroundJobs:
         with self._lock:
             if self._jobs.get(job.visitor) is job:
                 del self._jobs[job.visitor]
+            if job.lease:
+                job.lease.close()
+                job.lease = None
 
     def submit(self, p, library):
         run = p['run']
@@ -114,21 +208,97 @@ class BackgroundJobs:
                     p['workspace_error'] = '未取得本轮剩余六席的授权，没有重发前序请求。'
                     return
             else:
-                job.store.start_job(job.token, generation, _snapshot(p),
-                                    expected_revision=library.revision)
+                with ExitStack() as stack:
+                    if _cloud(p):
+                        lease = job.store.driver_lock(job.token, generation)
+                        if lease is None:
+                            raise ConflictError('任务已在运行。')
+                        stack.enter_context(lease)
+                    job.store.start_job(job.token, generation, _snapshot(p),
+                                        expected_revision=library.revision)
+                    if _cloud(p):
+                        job.lease = stack.pop_all()
             self._jobs[job.visitor] = job
+        self._launch(job, p)
+
+    def _launch(self, job, p):
         try:
             threading.Thread(target=self._drive, args=(job,), daemon=True,
                              name='strategy-research-driver').start()
+            return True
         except RuntimeError:
             self._retire(job)
             pause_research(p)
             p['workspace_error'] = '未能启动后台任务，请稍后继续。'
+            return False
+
+    def _rejoin(self, saved, blob, library, action):
+        """Take a closed server step once. A live owner keeps driving without us."""
+        from joint_runtime import discard, restore_checkpoint
+        from providers import ServiceError
+
+        generation = saved['run']['job_generation']
+        store, token = library.store, library.token
+        if action:
+            def freeze(payload):
+                latest = load_project(payload)
+                run = latest['run']
+                if (latest['id'] != saved['id'] or run.get('job_generation') != generation
+                        or run.get('id') != saved['run']['id']):
+                    raise ConflictError('任务已更新')
+                if run['status'] == 'running':
+                    if action == 'stop':
+                        stop_research(latest)
+                    else:
+                        _pause_step(latest, interrupted=bool(run.get('step_open')))
+                saved.clear()
+                saved.update(latest)
+                return _snapshot(latest)
+
+            store.freeze_job(token, generation, freeze, expected_revision=library.revision)
+            return False
+        with ExitStack() as stack:
+            lease = store.driver_lock(token, generation)
+            if lease is None:
+                return True
+            stack.enter_context(lease)
+            if store.load_job(token, generation) != blob:
+                # A concurrent driver finished while we were acquiring the lock.
+                return True
+            if not _confirmed(saved):
+                return False
+            _verify_workspace(library, saved)
+            with self._lock:
+                if library.visitor in self._jobs or len(self._jobs) >= self.tasks.max_workers:
+                    return True
+                proof = store.take_restart_proof(token, generation, blob,
+                                                 expected_revision=library.revision)
+                if not proof:
+                    return False
+                job = _Job(store, token, library.visitor, generation, deepcopy(saved))
+                try:
+                    restored = restore_checkpoint(job.project, job.visitor, proof)
+                except ServiceError:
+                    restored = False
+                if restored is not True:
+                    _pause_step(saved)
+                    saved['workspace_error'] = '未能核对原研究授权与剩余额度，已保留进度，未重发请求。'
+                    store.write_job(token, generation, _snapshot(saved))
+                    return False
+                job.lease = stack.pop_all()
+                self._jobs[job.visitor] = job
+        if not self._launch(job, saved):
+            discard(job.project['run'], job.visitor)
+            return False
+        return True
 
     def _advance(self, job):
         run = job.project['run']
         before = run.get('request_progress')
-        result = self.tasks.poll(job.project, job.visitor)
+        if (run.get('joint') or {}).get('route') == 'cloud':
+            result = self.tasks.poll(job.project, job.visitor, before_dispatch=job.before_dispatch)
+        else:
+            result = self.tasks.poll(job.project, job.visitor)
         run = job.project['run']
         if result == 'merged':
             if run['status'] in {'running', 'needs_clarification', 'completed', 'complete', 'partial'}:
@@ -147,7 +317,7 @@ class BackgroundJobs:
             draining_until = time.monotonic() + self.tasks.deadline_seconds
             while not job.stopped.is_set():
                 with job.lock:
-                    if job.stopped.is_set() or not job.store.job_active(job.token, job.generation):
+                    if job.stopped.is_set() or not job.active():
                         return
                     if self.tasks.draining(job.visitor):
                         if time.monotonic() >= draining_until:
@@ -200,7 +370,7 @@ class BackgroundJobs:
         library.store.drop_job(library.token, generation)
 
     def sync(self, p, library, *, action=None):
-        """Read committed outputs or freeze the current step. Never dispatch here."""
+        """Attach to the driver, reclaim a verified closed step, or freeze progress."""
         if action not in (None, 'pause', 'stop'):
             raise ValueError('无效操作')
         run = p.get('run') or {}
@@ -226,7 +396,7 @@ class BackgroundJobs:
                     if self.tasks.abandon(job.project, job.visitor, keep_completed=action == 'pause'):
                         self._advance(job)
                     if action == 'pause':
-                        pause_research(job.project)
+                        _pause_step(job.project)
                     else:
                         stop_research(job.project)
                     job.save()
@@ -242,6 +412,8 @@ class BackgroundJobs:
                     or incoming['id'] != run['id'] or incoming.get('revision', 0) < run.get('revision', 0)
                     or incoming.get('input_version') != run.get('input_version')):
                 raise ConflictError('任务已更新')
+            if not live and incoming['status'] == 'running' and _cloud(saved):
+                live = self._rejoin(saved, blob, library, action)
             for k in _fields(p):
                 if k in saved:
                     p[k] = saved[k]
@@ -249,7 +421,7 @@ class BackgroundJobs:
             if action == 'stop':
                 stop_research(p)
             else:
-                pause_research(p, interrupted=bool(p['run'].get('step_open')))
+                _pause_step(p, interrupted=bool(p['run'].get('step_open')))
                 if not p.get('workspace_error'):
                     p['workspace_error'] = '后台任务已中断，已恢复上次保存的进度。'
         return p['run']['status'] != 'running'

@@ -7,11 +7,13 @@ the serializable state. All six readers receive the same sealed manuscript.
 from __future__ import annotations
 
 import hashlib
+from copy import deepcopy
 import json
 import math
 import re
 
 from joint_quality import MALFORMED_SOURCE_REF, SOURCE_REF as _REF
+from joint_public_terms import check_text, credential_marker, glossary
 from providers import ServiceError, now
 from reporting import redact, safe_url
 
@@ -77,6 +79,23 @@ def _excerpt(s):
     return clean(s.get("excerpt") or s.get("text") or s.get("snippet"), 550)
 
 
+def _same_directory_source(run, saved, row):
+    if (row.get("issuer_identity") != saved.get("issuer_identity")
+            or row.get("content_hash") != saved.get("original_hash")
+            or clean(row.get("location", ""), 90) != saved.get("location")):
+        return False
+    if row.get("directory_binding") == saved.get("directory_binding"):
+        return True
+    # A new fetch time is not new evidence. Keep the original signed
+    # observation only when the new one matches it in every other respect.
+    target = run.get("joint", {}).get("target")
+    if not target or not row.get("issuer_identity") or not row.get("retrieved_at"):
+        return False
+    from joint_seat_sources import _binding, verified
+    return (verified(saved, target) and row.get("directory_binding") == _binding(target, row)
+            and saved.get("directory_binding") == _binding(target, dict(row, retrieved_at=saved["retrieved_at"])))
+
+
 def _source(run, row):
     url = safe_url(row.get("url", ""))
     excerpt = _excerpt(row)
@@ -84,6 +103,9 @@ def _source(run, row):
         return None
     for s in run["sources"]:
         if s.get("url") == url and _excerpt(s) == excerpt:
+            if ((row.get("directory_binding") or s.get("directory_binding"))
+                    and not _same_directory_source(run, s, row)):
+                continue
             return s["id"]
     j = run.get("joint", {})
     if len(run["sources"]) >= (30 if j.get("seat_protocol") == 2 else 24 if j.get("autonomous") == 1 else 18):
@@ -105,6 +127,7 @@ def _source(run, row):
             location=clean(row.get("location", ""), 90),
             original_hash=clean(row.get("content_hash", ""), 80),
             **({"directory_binding": row["directory_binding"]} if row.get("directory_binding") else {}),
+            **({"issuer_identity": deepcopy(row["issuer_identity"])} if row.get("issuer_identity") else {}),
             **({"article_binding": row["article_binding"]} if row.get("article_binding") else {}),
         )
     )
@@ -199,7 +222,11 @@ def _mode(run):
 
 
 def validate_input(question, supplements):
-    if len(question) > 800 or _SECRET.search(question) or redact(question) != question:
+    def sensitive(value):
+        checked = check_text(value)
+        return credential_marker(checked) or _SECRET.search(checked) or redact(value) != value
+
+    if len(question) > 800 or sensitive(question):
         raise ValueError("问题过长或包含疑似密钥。请删除敏感信息并限制在 800 字以内。")
     if not isinstance(supplements, (tuple, list)) or len(supplements) > 3:
         raise ValueError("每轮最多分享三段资料。")
@@ -208,8 +235,7 @@ def validate_input(question, supplements):
             not isinstance(part, str)
             or not part.strip()
             or len(part) > 550
-            or _SECRET.search(part)
-            or redact(part) != part
+            or sensitive(part)
         ):
             raise ValueError("请检查分享选段，每段最多 550 字且不能含凭据。")
 
@@ -229,6 +255,13 @@ def scoped_study(p, text, study, *, _normalized=False):
         # metric. Split only at a marked geographic modifier, not a region
         # *inside* a name. Keep historical targets and source bindings intact.
         initial = study["scope"]
+        # A glossary is an open research subject. An inferred stock ticker
+        # would erase the expansion and route the question to the wrong entity.
+        if ("(" in normalized and initial["kind"] in ("company", "topic")
+                and not initial.get("options") and not initial.get("requires_pair")
+                and glossary(topic_for(text))):
+            from subject_scope import _scope
+            return study_for(p, text, selected=_scope("topic", "主题研究", origin="inferred"))
         regional = re.search(
             r"(?:的|在)\s*(" + REGION + r"|国际)(?:化|市场)?的?\s*"
             r"(?=经营|运营|竞争|盈利|利润|收入|营收|销售|渠道|投资|战略|财务|风险|业务|市场份额)",
@@ -344,8 +377,18 @@ def initialize(run, route, *, previous=None, supplements=(), reuse_private=False
         run.pop(key, None)
     scope = run["study"]["scope"]
     target = scope["label"] if scope.get("subjects") else run["question"]
+    if route == "cloud" and not previous and scope["kind"] == "listed" and not scope.get("options"):
+        # An existing verified alias may label the workspace. Keep the user's
+        # exact legal form for the independent check against the selected PDF.
+        from joint_search import legal_subject
+        ticker = re.fullmatch(r'.+（([0-9]{6})）', target)
+        if ticker and (legal := legal_subject(run["question"])):
+            target = f"{legal}（{ticker[1]}）"
     year = run["study"].get("brief", {}).get("period")
     if scope.get("subjects") and year and year != "未指定":
+        if route == "cloud" and not previous and not supplements:
+            from joint_public_period import scope_period
+            year = scope_period(run["question"], year)
         target += " " + year
     context = ""
     parent = ""
@@ -520,9 +563,13 @@ def _selection(run):
         revision.update(autonomous=j["autonomous"], read_calls=j["read_calls"],
                         seat_traces=j["seat_traces"],
                         directory_origins=[s.get("directory_binding") for s in run["sources"]])
-    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol", "seat_evidence_version", "seat_action_version", "seat_recovery_version"):
+    for key in ("web_writer", "web_guidance", "held_edition", "seat_protocol", "seat_evidence_version", "seat_action_version", "seat_recovery_version", "seat_output_version", "seat_flow_version"):
         if key in j:
             revision[key] = j[key]
+    if "seat_loop_version" in j:
+        revision.update(seat_loop_version=j["seat_loop_version"], loop_calls=j["loop_calls"], loop_slots=j["loop_slots"])
+        if "loop_commercial" in j:
+            revision["loop_commercial"] = j["loop_commercial"]
     if "opinion_protocol" in j:
         revision["opinion_protocol"] = j["opinion_protocol"]
     if "opinion_format" in j:
@@ -648,10 +695,13 @@ def supplement_guidance(run, phase, visible):
     return note
 
 
-def _prompt(run, phase, i):
+def _prompt(run, phase, i, *, excerpts=None):
+    if phase in ("补查选读", "再讨论"):
+        from joint_reopen import prompt
+        return prompt(run, phase, i, excerpts=excerpts)
     if run["joint"].get("autonomous") == 1 and phase in ("检索", "选读", "分析", "讨论", "主笔", "表决"):
         from joint_autonomous import prompt
-        return prompt(run, phase, i)
+        return prompt(run, phase, i, excerpts=excerpts)
     if "refresh" in run["joint"]:
         from joint_refresh import prompt
         return prompt(run, phase)
@@ -867,12 +917,28 @@ def _prompt(run, phase, i):
     return messages, re.findall(r"(?m)^\[(S[1-9]\d*)\] ", packet)
 
 
-def _call(run, client, i, phase):
+def _wire_fields(record, finish, ceiling, usage):
+    """Only provider-verified accounting and bounded labels reach public logs."""
+    if type(ceiling) is int and ceiling > 0:
+        record["max_tokens"] = ceiling
+    if finish in ("stop", "length", "max_tokens", "content_filter", "tool_calls",
+                  "function_call", "error", "unknown"):
+        record["finish_reason"] = finish
+    if usage:
+        inputs, outputs = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if (type(inputs) is int and type(outputs) is int and inputs > 0 and outputs > 0
+                and inputs + outputs == usage.get("total_tokens")):
+            record["usage"].update(prompt_tokens=inputs, completion_tokens=outputs)
+
+
+def _call(run, client, i, phase, *, excerpts=None):
     from research_tasks import publish_request_progress, remaining_request_seconds
 
     j = run["joint"]
     seat = j["roster"][i]
-    messages, visible = _prompt(run, phase, i)
+    messages, visible = (_prompt(run, phase, i, excerpts=excerpts)
+                         if excerpts is not None else _prompt(run, phase, i))
+    measured = j.get("seat_output_version") == 1 and j["route"] == "cloud"
     record = dict(
         phase=phase,
         seat=seat["name"],
@@ -882,6 +948,9 @@ def _call(run, client, i, phase):
         available=visible,
         code="pending",
     )
+    if measured and phase in ("讨论", "主笔") and re.search(
+            r"(?:独立意见|回应[^\s]+|补证问题|第[1-6]席 [^\s]+) （节选）", messages[1]["content"]):
+        record["context_excerpted"] = True
     if phase in ("表决", "复审"):
         record["seal"] = j["seal"]
     remaining_request_seconds()
@@ -895,6 +964,15 @@ def _call(run, client, i, phase):
         limit = 32 if (j.get("auto_review") or enabled(run)) and phase in ("修订", "复审") else 25
         if j.get("autonomous") == 1:
             limit = 31
+        if phase in ("补查选读", "再讨论"):
+            from joint_reopen import authorize
+            authorize(j, client, phase, seat["name"])
+            if sent:
+                raise ServiceError("同一请求不可重复发送。", code="joint_budget")
+            sent = True
+            j["loop_calls"].append(record)
+            metrics["model_calls"] += 1
+            return
         if sent or len(j["calls"]) + len(j.get("read_calls", [])) >= min(limit, run.get("config", {}).get("max_model_calls", limit)):
             raise ServiceError("已达到联合研究请求上限。", code="joint_budget")
         sent = True
@@ -931,6 +1009,8 @@ def _call(run, client, i, phase):
         ):
             raise ServiceError("无法核对回执。", code="joint_usage")
         record.update(actual=model, usage={k: usage[k] for k in ("total_tokens", "cost")})
+        if measured:
+            _wire_fields(record, result.get("finish_reason"), result.get("max_tokens"), usage)
         if j["route"] == "local":
             for field in ("revision", "weight_sha256", "finish_reason"):
                 if field in result:
@@ -943,23 +1023,52 @@ def _call(run, client, i, phase):
             run["actual_models"].append(model)
         text = redact(result["content"]).strip()
         record["code"] = "ok" if text and not result.get("truncated") else "incomplete"
+        if measured and record.get("finish_reason") not in (None, "stop"):
+            record["code"] = "incomplete"
+        if measured and phase in ("分析", "讨论") and record["code"] == "ok":
+            from joint_actions52 import separate
+            body, command, _ = separate(text, discussion=phase == "讨论", bounded=True,
+                                        flow=j.get("seat_flow_version") == 1, reopen=j.get("seat_loop_version") == 1)
+            if not body:
+                record.update(code="response_invalid", format_error=True)
+            elif not command:
+                # Preserve attributable text even when the action is invalid.
+                record["decision_invalid"] = True
         if (j.get("seat_action_version") == 1 and phase == "表决" and record["code"] == "ok"
-                and text.startswith("{") and j["route"] == "cloud"):
-            from joint_actions52 import ballot
-            canonical = ballot(text, messages[1]["content"])
+                and (measured or text.startswith("{")) and j["route"] == "cloud"):
+            from joint_actions52 import ballot, response_format
+            canonical = ballot(text, messages[1]["content"], bounded=measured)
             if canonical:
                 record.update(structured_vote=text, structured_vote_hash=digest(text))
                 text = canonical
+            elif measured and response_format(messages[1]["content"]):
+                # A truncated object may have a plausible legacy vote on its
+                # second line. It is never an independently verified opinion.
+                record.update(code="response_invalid", format_error=True)
         record["response_hash"] = digest(text)
         if record["code"] != "ok":
-            record["partial_text"] = text[:1250]
+            if measured and result.get("verified_receipt") is True and record.get("response_id_hash"):
+                record["verified_receipt"] = True
+            if not measured:
+                record["partial_text"] = text[:1250]
             text = ""
     except Exception as exc:
         code = getattr(exc, "code", "provider_error")
         record["code"] = (
             code if isinstance(code, str) and re.fullmatch("[a-z0-9_]{2,45}", code) else "provider_error"
         )
-        if j["route"] == "cloud" and (receipt := getattr(exc, "usage", None)) and "usage" not in record:
+        if measured and sent and "usage" not in record:
+            _wire_fields(record, None, getattr(exc, "max_tokens", None), None)
+            if getattr(exc, "verified_receipt", False) is True:
+                receipt = exc.usage
+                if getattr(exc, "size_rejected", False) is True:
+                    record["size_rejected"] = True
+                record.update(verified_receipt=True, actual=exc.actual_model, response_id_hash=exc.response_id_hash,
+                              usage={key: receipt[key] for key in ("cost", "total_tokens")})
+                _wire_fields(record, exc.finish_reason, exc.max_tokens, receipt)
+                metrics["tokens"] += receipt["total_tokens"]
+                metrics["actual_reported_usd"] = round(metrics["actual_reported_usd"] + receipt["cost"], 10)
+        elif not measured and j["route"] == "cloud" and (receipt := getattr(exc, "usage", None)) and "usage" not in record:
             if (
                 type(receipt.get("cost")) in (int, float)
                 and math.isfinite(receipt["cost"])
@@ -969,6 +1078,11 @@ def _call(run, client, i, phase):
                 metrics["actual_reported_usd"] = round(
                     metrics["actual_reported_usd"] + receipt["cost"], 10
                 )
+        if j.get("loop_commercial") and sent and not record.get("verified_receipt"):
+            # No next dispatch on an unknown charge, even on the final ballot.
+            # Keep the attempt visible for reconciliation; never replay it.
+            record["unconfirmed"] = True
+            raise
         # A single missing response must not erase the other five seats.
         # This request stays charged at the reserved amount and is never replayed.
         # The writer cannot be substituted and a second unknown result stops us.
@@ -1048,7 +1162,7 @@ def _draft_issues(run, text, visible):
         from joint_review import audit, draft_coverage, line
         issues.extend(line(x) for x in audit(run, text, visible))
         issues.extend(draft_coverage(run, text, visible))
-    if len(text) < 45 or len(text) > 1600:
+    if len(text) < 45 or (run["joint"].get("seat_output_version") != 1 and len(text) > 1600):
         issues.append("正文长度不足或超过审议范围")
     if re.search(r"一致通过|已通过会签|已签发|全票通过", text):
         issues.append("正文自行宣称通过")
@@ -1448,7 +1562,7 @@ def _endorses_quoted_limit(reason, manuscript):
     return bool(re.search(r"(?m)^主笔观点[ 　]+「" + re.escape(quote) + r"。?」[ \t]*$", manuscript))
 
 
-def _parse(text, *, review=None, version=None, guard=None, draft="", quote_draft=""):
+def _parse(text, *, review=None, version=None, guard=None, draft="", quote_draft="", flexible=False):
     if version == 2:
         from joint_delivery import normalized_line
 
@@ -1457,7 +1571,8 @@ def _parse(text, *, review=None, version=None, guard=None, draft="", quote_draft
         from joint_delivery import main_line
 
         text = main_line(text)
-    match = _VOTE.fullmatch(text.strip())
+    match = (re.fullmatch(r"(同意|保留|退回)\s*[｜|：:]\s*(.{4,})", text.strip(), re.S)
+             if flexible else _VOTE.fullmatch(text.strip()))
     if not match or re.search(r"(?:\n|[｜|])\s*(同意|保留|退回)\s*[｜|：:]", text):
         return "无效" if text else "缺票", ""
     choice, reason = match.groups()
@@ -1531,7 +1646,7 @@ def _read_vote(text, j, *, review=None):
         edition = j if review else (j.get("review") or {}).get("first") or j
         quote_draft = edition.get("draft", "")
     choice, reason = _parse(text, review=review, version=j.get("delivery_version"), guard=guard,
-                            draft=draft, quote_draft=quote_draft)
+                            draft=draft, quote_draft=quote_draft, flexible=j.get("seat_output_version") == 1)
     if "vote_guard_version" in j and (type(guard) is not int or guard not in (1, 2)):
         return ("无效" if text else "缺票"), ""
     strict = guard in (1, 2)
@@ -1602,6 +1717,11 @@ def _move(j, run):
             begin(run)
         return
     run["stage"] = _LABEL[j["phase"]] + " · " + j["roster"][j["pos"]]["name"]
+    if j["phase"] == 4 and j.get("seat_intent_version") == 1:
+        from joint_reopen import _needs, PICK
+        owners, needed = _needs(run)
+        if owners and j["loop_slots"] >= needed:
+            run["stage"] = PICK + " · " + j["seat_traces"][owners[0]]["seat"]
 
 
 def _start(run, client):
@@ -1624,6 +1744,19 @@ def _regional_focus(run, i):
 
 
 def step(run, client, searcher):
+    """Do not dispatch a request that cannot fit the mandatory material."""
+    try:
+        return _step(run, client, searcher)
+    except ServiceError as exc:
+        j = run.get("joint", {})
+        if exc.code != "joint_input" or j.get("seat_output_version") != 1:
+            raise
+        stage = {2: "独立分析", 3: "交叉讨论", 4: "主笔撰写", 5: "终审"}.get(j.get("phase"), "研究")
+        run.update(status="failed", stage=stage + "所需材料超出接口容量",
+                   error="已有材料与意见已保存。本轮未能完整传递必要内容，未生成正式报告。")
+
+
+def _step(run, client, searcher):
     """Serial, deterministic progression. The caller checkpoints after each event."""
     if run.get("status") != "running":
         return
@@ -1641,6 +1774,12 @@ def step(run, client, searcher):
         run["revision"] += 1
         return
     i, phase = j["pos"], j["phase"]
+    if "seat_loop_version" in j:
+        from joint_reopen import advance, guard
+        guard(j, client)
+        if phase == 4 and advance(run, client, searcher):
+            run["revision"] += 1
+            return
     seat = j["roster"][i]["name"]
     if j.get("autonomous") == 1 and phase < 4:
         from joint_autonomous import step as autonomous_step
@@ -1720,7 +1859,7 @@ def step(run, client, searcher):
                 result["target"] = j["roster"][(i + 1) % 6]["name"]
             j["findings" if phase == 2 else "challenges"].append(result)
         elif phase == 4:
-            if not text or len(text) > 1600:
+            if not text or (j.get("seat_output_version") != 1 and len(text) > 1600):
                 run.update(
                     status="failed",
                     stage="主笔未返回完整稿件",
@@ -1728,6 +1867,18 @@ def step(run, client, searcher):
                 )
                 return
             _freeze(run, text, visible)
+            if j.get("seat_output_version") == 1 and j.get("publication"):
+                # Validate all six actual prompts before dispatching the first
+                # ballot. Never have only some reviewers see a shortened draft.
+                try:
+                    for position in range(6):
+                        _prompt(run, "表决", position)
+                except ServiceError as exc:
+                    if exc.code != "joint_input":
+                        raise
+                    run.update(status="failed", stage="完整稿件超出审议接口容量",
+                               error="无法把完整正文和必要原文发给所有席位。已保留主笔原稿和意见，未发起终审。")
+                    return
             from joint_opinions import active as opinion_review
 
             local_proof = (j["route"] == "local" and j.get("autonomous") == 1

@@ -348,7 +348,15 @@ def analyze(run, visible=None):
         source = dict(s, text=s.get("text", s.get("excerpt")))
         if not _eligible(source, counts):
             continue
-        if part := _read(source, names, years):
+        allowed = names
+        if "issuer_identity" in source:
+            from joint_seat_sources import verified
+            if not verified(source, target):
+                continue
+            # The alias belongs only to this checked document, never to a
+            # second filing or to the entire study.
+            allowed = [source["issuer_identity"]["issuer"]]
+        if part := _read(source, allowed, years):
             name, year, pub, data = part
             groups.setdefault((name, year), []).append((s["id"], pub, data))
     by_year = {}

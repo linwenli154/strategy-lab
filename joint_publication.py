@@ -181,6 +181,8 @@ def _credentials(j, c, name, model):
         return False
     if c["code"] != "ok":
         return True  # No identity or reply is credited for a failed attempt.
+    if j.get("seat_output_version") == 1 and c.get("finish_reason") not in (None, "stop"):
+        return False
     if not c.get("actual") or c.get("usage", {}).get("total_tokens", 0) < 1:
         return False
     if j["route"] == "cloud":
@@ -313,6 +315,16 @@ def _check(run, *, interrupted=False):
         or any(len(j[group]) != (0 if refresh else 6) for group in ("queries", "findings", "challenges", "search_log"))
     ):
         return None
+    if "seat_flow_version" in j and (
+        type(j["seat_flow_version"]) is not int or j["seat_flow_version"] != 1
+        or j.get("seat_output_version") != 1
+    ):
+        return None
+    if "seat_output_version" in j and (
+        type(j["seat_output_version"]) is not int or j["seat_output_version"] != 1
+        or j.get("seat_recovery_version") != 1
+    ):
+        return None
     if "seat_recovery_version" in j and (
         type(j["seat_recovery_version"]) is not int or j["seat_recovery_version"] != 1
         or j.get("seat_action_version") != 1
@@ -325,12 +337,14 @@ def _check(run, *, interrupted=False):
         return None
     if "seat_protocol" in j and (type(j["seat_protocol"]) is not int or j["seat_protocol"] != 2 or j.get("autonomous") != 1):
         return None
+    if any(k in j for k in ("seat_loop_version", "loop_calls", "loop_slots", "loop_commercial")) and j.get("autonomous") != 1:
+        return None
     if any(k in j for k in ("autonomous", "read_calls", "seat_traces")):
         from joint_autonomous import valid
         if not valid(run):
             return None
     if j["route"] == "cloud":
-        ids = [c.get("response_id_hash") for c in calls + j.get("read_calls", []) if c.get("code") == "ok"]
+        ids = [c.get("response_id_hash") for c in calls + j.get("read_calls", []) + j.get("loop_calls", []) if c.get("code") == "ok"]
         if len(set(ids)) != len(ids):
             return None
     if revised:
@@ -406,12 +420,17 @@ def _check(run, *, interrupted=False):
                     return None
             continue
         messages, refs = _prompt(run, phase, i)
+        if j.get("seat_output_version") == 1 and phase == "表决" and j["route"] == "cloud":
+            from joint_actions52 import response_format
+            if response_format(messages[1]["content"]) and "structured_vote" not in rec:
+                return None
         if "structured_vote" in rec or "structured_vote_hash" in rec:
             from joint_actions52 import ballot
             original = rec.get("structured_vote")
             if (j.get("seat_action_version") != 1 or not isinstance(original, str)
                     or rec.get("structured_vote_hash") != digest(original)
-                    or not vote["raw"] or ballot(original, messages[1]["content"]) != vote["raw"]):
+                    or not vote["raw"] or ballot(original, messages[1]["content"],
+                        bounded=j.get("seat_output_version") == 1) != vote["raw"]):
                 return None
         choice, reason = parse_vote(vote["raw"], receipt_panel(j, name), review=review)
         if (

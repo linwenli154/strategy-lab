@@ -16,6 +16,8 @@ import json
 import math
 import re
 
+from joint_public_terms import redact_bearer
+
 FONT_PATH = Path(__file__).parent / 'assets' / 'fonts' / 'NotoSansSC.ttf'
 SECRET_NAMES = re.compile(r'(api[_ -]?key|authorization|access[_ -]?token|password|secret|credential)', re.I)
 PRIVATE_QUERY = re.compile(r'(?:^|[-_])(?:key|token|sig|signature|auth|session|sessionid|email|phone|mobile)$', re.I)
@@ -39,7 +41,7 @@ def redact(value, secrets=()):
         if secret and len(str(secret)) >= 4:
             text = text.replace(str(secret), '[密钥已移除]')
     text = re.sub(r'\b(?:sk-(?:or-v1-)?|tvly-)[A-Za-z0-9_-]{8,}', '[密钥已移除]', text)
-    text = re.sub(r'(?i)bearer\s+\S+', 'Bearer [密钥已移除]', text)
+    text = redact_bearer(text)
     text = re.sub(r'(?i)((?:api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*)(?:\[已移除\]|[^\s,;\]}]+)', r'\1[已移除]', text)
     return text
 
@@ -434,7 +436,7 @@ def export_pdf(report):
                     text = f'<link href="{escape(paragraph.strip(),quote=True)}" color="#2563EB">{text}</link>'
                 flow.append(Paragraph(text, body))
         if section.get('table'):
-            t = section['table']; count = len(t['headers'])
+            t = section['table']
             width = A4[0] - 86
             widths = _column_widths(t, width)
             rows = [[Paragraph(escape(str(v)).replace('\n', '<br/>') if t.get('col_widths') else escape(str(v)), cell)
@@ -495,7 +497,7 @@ def export_docx(report):
         if section.get('table'):
             t=section['table'];table=doc.add_table(rows=1,cols=len(t['headers']));table.autofit=False
             table.style='Table Grid'
-            count=len(t['headers']);total=6.77
+            total=6.77
             widths=_column_widths(t,total)
             for i,width in enumerate(widths):
                 table.columns[i].width=Inches(width)

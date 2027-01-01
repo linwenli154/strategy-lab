@@ -3,8 +3,9 @@
 The caller supplies a high-entropy visitor credential, never a project ID.
 The store keeps neither the credential nor a copy of the encryption key.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass, field
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAX_WORKSPACE_BYTES = 64 * 1024 * 1024
 MAX_JOB_BYTES = 32 * 1024 * 1024
+MAX_RESTART_BYTES = 64 * 1024
 _INT_MAX = 2**63 - 1
 _NONCE_SIZE = 12
 _CONFLICT = '项目已变更、删除或过期，未覆盖已有记录。'
@@ -118,10 +120,18 @@ class VisitorStore:
                     owner BLOB PRIMARY KEY NOT NULL,
                     marker BLOB NOT NULL,
                     sealed BLOB NOT NULL,
+                    restart_proof BLOB,
+                    frozen INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY(owner, marker) REFERENCES job_generations(owner, marker)
                         ON DELETE CASCADE
                 )
             """)
+            columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
+            if 'restart_proof' not in columns:
+                # Older checkpoints lack any authority for unattended recovery.
+                db.execute('ALTER TABLE jobs ADD COLUMN restart_proof BLOB')
+            if 'frozen' not in columns:
+                db.execute('ALTER TABLE jobs ADD COLUMN frozen INTEGER NOT NULL DEFAULT 0')
             db.execute('DELETE FROM workspaces WHERE expires_at <= ?', (self._now(),))
 
     def _now(self):
@@ -251,11 +261,12 @@ class VisitorStore:
             raise ConflictError(_CONFLICT)
         self._put_job(token, generation, payload, expected_revision, predecessor=predecessor)
 
-    def write_job(self, token: str, generation: str, payload: bytes) -> None:
+    def write_job(self, token: str, generation: str, payload: bytes, *, restart_proof=None) -> None:
         """A writer can advance only the generation it already owns."""
-        self._put_job(token, generation, payload, None)
+        self._put_job(token, generation, payload, None, restart_proof=restart_proof)
 
-    def _put_job(self, token, generation, payload, expected_revision, *, predecessor=None):
+    def _put_job(self, token, generation, payload, expected_revision, *, predecessor=None,
+                 restart_proof=None):
         owner = _owner(token)
         marker = _job_marker(owner, generation)
         if type(payload) is not bytes or len(payload) > MAX_JOB_BYTES:
@@ -268,6 +279,14 @@ class VisitorStore:
         expires_at = row[1]
         nonce = secrets.token_bytes(_NONCE_SIZE)
         sealed = nonce + _job_cipher(token).encrypt(nonce, payload, _job_aad(owner, marker, expires_at))
+        grant = None
+        if restart_proof is not None:
+            if type(restart_proof) is not bytes or not 0 < len(restart_proof) <= MAX_RESTART_BYTES:
+                raise StoreError('后台恢复信息无效。')
+            # Bind to these exact encrypted bytes, not just a run ID or revision.
+            nonce = secrets.token_bytes(_NONCE_SIZE)
+            aad = b'StrategyLab/restart/v1\0' + hashlib.sha256(sealed).digest()
+            grant = nonce + _job_cipher(token).encrypt(nonce, restart_proof, aad)
         with self._connection(write=True) as db:
             now = self._now()
             if now >= expires_at:
@@ -287,20 +306,92 @@ class VisitorStore:
                     raise ConflictError(_CONFLICT)
                 db.execute("""
                     INSERT INTO jobs(owner, marker, sealed) VALUES (?, ?, ?)
-                    ON CONFLICT(owner) DO UPDATE SET marker=excluded.marker, sealed=excluded.sealed
+                    ON CONFLICT(owner) DO UPDATE SET marker=excluded.marker, sealed=excluded.sealed,
+                        restart_proof=NULL, frozen=0
                 """, (owner, marker, sealed))
                 return
             else:
                 updated = db.execute("""
-                    UPDATE jobs SET sealed=? WHERE owner=? AND marker=?
+                    UPDATE jobs SET sealed=?, restart_proof=? WHERE owner=? AND marker=? AND frozen=0
                     AND EXISTS (SELECT 1 FROM workspaces
                                 WHERE owner=? AND expires_at=? AND sealed IS NOT NULL)
-                """, (sealed, owner, marker, owner, expires_at))
+                """, (sealed, grant, owner, marker, owner, expires_at))
                 if updated.rowcount != 1:
                     raise ConflictError(_CONFLICT)
                 return
         # The expiry cleanup above needs to commit before reporting the conflict.
         raise ConflictError(_CONFLICT)
+
+    def driver_lock(self, token, generation):
+        """One live driver per server job. The kernel releases it on process exit."""
+        marker = _job_marker(_owner(token), generation)
+        path = self.path.parent / ('.driver-' + marker.hex())
+        try:
+            self._check_directory()
+            with ExitStack() as stack:
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                stack.callback(os.close, fd)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return None
+                # A previous owner may have just unlinked its file. Never claim
+                # an old inode while a successor can be locking a new one.
+                opened = os.fstat(fd)
+                if not opened.st_nlink or not os.path.samestat(opened, path.lstat()):
+                    return None
+                self._check_file(opened)
+                stack.callback(path.unlink, missing_ok=True)
+                return stack.pop_all()
+        except OSError:
+            raise StoreError('无法核对后台任务的执行状态。') from None
+
+    def take_restart_proof(self, token, generation, payload, *, expected_revision):
+        """Consume only the current server checkpoint under the original visitor."""
+        owner = _owner(token)
+        marker = _job_marker(owner, generation)
+        with self._connection(write=True) as db:
+            row = db.execute("""
+                SELECT w.expires_at, j.sealed, j.restart_proof
+                FROM jobs j JOIN workspaces w ON w.owner=j.owner
+                WHERE j.owner=? AND j.marker=? AND w.revision=? AND w.sealed IS NOT NULL AND j.frozen=0
+            """, (owner, marker, expected_revision)).fetchone()
+            if not row or row[0] <= self._now():
+                raise ConflictError(_CONFLICT)
+            expires_at, sealed, grant = row
+            if grant is None:
+                return None
+            if self._open_job(token, owner, marker, expires_at, sealed) != payload:
+                raise ConflictError(_CONFLICT)
+            db.execute('UPDATE jobs SET restart_proof=NULL WHERE owner=? AND marker=?', (owner, marker))
+            if type(grant) is not bytes or not 28 < len(grant) <= MAX_RESTART_BYTES + 28:
+                return None
+            try:
+                aad = b'StrategyLab/restart/v1\0' + hashlib.sha256(sealed).digest()
+                return _job_cipher(token).decrypt(grant[:_NONCE_SIZE], grant[_NONCE_SIZE:], aad)
+            except InvalidTag:
+                # A damaged grant does not invalidate the authenticated work.
+                return None
+
+    def freeze_job(self, token, generation, freeze, *, expected_revision):
+        """Close a remote driver to further writes without discarding its latest intent."""
+        owner = _owner(token)
+        marker = _job_marker(owner, generation)
+        with self._connection(write=True) as db:
+            row = db.execute("""
+                SELECT w.expires_at, j.sealed FROM jobs j JOIN workspaces w ON w.owner=j.owner
+                WHERE j.owner=? AND j.marker=? AND w.revision=? AND w.sealed IS NOT NULL
+            """, (owner, marker, expected_revision)).fetchone()
+            if not row or row[0] <= self._now():
+                raise ConflictError(_CONFLICT)
+            expires_at, sealed = row
+            payload = freeze(self._open_job(token, owner, marker, expires_at, sealed))
+            if type(payload) is not bytes or len(payload) > MAX_JOB_BYTES:
+                raise StoreError('任务数据无效或超过 32 MiB。')
+            nonce = secrets.token_bytes(_NONCE_SIZE)
+            frozen = nonce + _job_cipher(token).encrypt(nonce, payload, _job_aad(owner, marker, expires_at))
+            db.execute('UPDATE jobs SET frozen=1, restart_proof=NULL, sealed=? WHERE owner=? AND marker=?',
+                       (frozen, owner, marker))
 
     def drop_job(self, token: str, generation: str) -> None:
         """Repeated or late cancellations cannot remove a successor."""
@@ -312,10 +403,11 @@ class VisitorStore:
 
     def _read_job(self, owner, marker, *, metadata_only=False):
         columns = 'w.expires_at' if metadata_only else 'w.expires_at, j.sealed'
+        active = 'AND j.frozen=0' if metadata_only else ''
         with self._connection() as db:
             row = db.execute(f"""
                 SELECT {columns} FROM jobs j JOIN workspaces w ON w.owner=j.owner
-                WHERE j.owner=? AND j.marker=? AND w.sealed IS NOT NULL
+                WHERE j.owner=? AND j.marker=? AND w.sealed IS NOT NULL {active}
             """, (owner, marker)).fetchone()
         if row is not None:
             if not _integer(row[0]):
@@ -336,17 +428,21 @@ class VisitorStore:
         if row is None:
             return None
         expires_at, sealed = row
-        if type(sealed) is not bytes or not 28 <= len(sealed) <= MAX_JOB_BYTES + 28:
-            raise StoreError('任务存储记录无效。')
-        try:
-            payload = _job_cipher(token).decrypt(sealed[:_NONCE_SIZE], sealed[_NONCE_SIZE:],
-                                                 _job_aad(owner, marker, expires_at))
-        except InvalidTag:
-            raise StoreError('任务存储记录未通过完整性检查。') from None
+        payload = self._open_job(token, owner, marker, expires_at, sealed)
         if expires_at <= self._now():
             self.purge_expired()
             return None
         return payload
+
+    @staticmethod
+    def _open_job(token, owner, marker, expires_at, sealed):
+        if type(sealed) is not bytes or not 28 <= len(sealed) <= MAX_JOB_BYTES + 28:
+            raise StoreError('任务存储记录无效。')
+        try:
+            return _job_cipher(token).decrypt(sealed[:_NONCE_SIZE], sealed[_NONCE_SIZE:],
+                                               _job_aad(owner, marker, expires_at))
+        except InvalidTag:
+            raise StoreError('任务存储记录未通过完整性检查。') from None
 
     def purge_expired(self) -> int:
         """Remove expired snapshots and spent owner markers, returning row count."""

@@ -71,9 +71,9 @@ def select(raw, leads, *, strict=False):
     return selected
 
 
-def _plan(raw):
+def _plan(raw, *, bounded=False):
     plans = [
-        base._query(x[3:]) for x in _lines(raw) if x.startswith(("备查|", "备查:"))
+        base._query(x[3:], bounded=bounded) for x in _lines(raw) if x.startswith(("备查|", "备查:"))
     ]
     return plans[0] if len(plans) == 1 else ""
 
@@ -104,15 +104,19 @@ def _structured(j):
 
 
 def recovery_slot(j, i):
-    """Only the scheduled selection turn can replace an absent search plan."""
+    """A seat can replan in its scheduled selection turn, never via another model request."""
     if j.get("seat_recovery_version") != 1 or not _structured(j):
         return False
     t = j["seat_traces"][i]
-    if t.get("query") or t.get("leads") or i >= len(j.get("calls", [])):
+    if t.get("leads") or i >= len(j.get("calls", [])):
         return False
     rec = j["calls"][i]
     if rec.get("phase") != "检索" or rec.get("seat") != t["seat"]:
         return False
+    if t.get("query"):
+        return (j.get("seat_flow_version") == 1 and rec.get("code") == "ok"
+                and t.get("empty_lookup") is True and t.get("leads") == []
+                and t.get("error") == base.NO_CANDIDATES)
     if rec.get("code") in ("timeout", "network_error"):
         return rec.get("unconfirmed") is True
     return rec.get("code") in (
@@ -148,7 +152,7 @@ def _action_fields(line, command):
             arg = re.sub(r"^(?:搜索词|检索词|关键词)\s*:\s*", "", arg).strip('“”"「」')
             if (
                 not base.web.search._text(arg, 68)
-                or base._BAD.search(arg) or base.web._PRIVATE.search(arg)
+                or base._BAD.search(base.check_text(arg)) or base.web._PRIVATE.search(base.check_text(arg))
                 or base.web.search._UNSAFE.search(arg)
                 or re.fullmatch(r"(?:一组)?(?:新|公开)?(?:检索词|搜索词|关键词)", arg)
             ):
@@ -157,11 +161,11 @@ def _action_fields(line, command):
     return [action, *fields]
 
 
-def _decision(raw, *, discussion, strict=False, structured=False, recovery=False):
+def _decision(raw, *, discussion, strict=False, structured=False, recovery=False, bounded=False, flow=False, reopen=False):
     """Only a complete last-line instruction is actionable."""
     if recovery:
         from joint_actions52 import separate
-        body, directive, note = separate(raw, discussion=discussion)
+        body, directive, note = separate(raw, discussion=discussion, bounded=bounded, flow=flow, reopen=reopen)
         if not directive:
             return "未明确", "", "", note, body
         raw = body + "\n" + directive
@@ -183,7 +187,7 @@ def _decision(raw, *, discussion, strict=False, structured=False, recovery=False
         if fields:
             reason = fields[-1]
             if (
-                len(reason) > 100
+                (not bounded and len(reason) > 100)
                 or not re.search(r"[a-zA-Z一-鿿]{2}", _GAP_WORDS.sub(" ", reason))
                 or re.fullmatch(r"(?:一个)?(?:具体)?(?:待核指标|事件|停止依据|停止理由)", reason)
             ):
@@ -202,14 +206,15 @@ def _decision(raw, *, discussion, strict=False, structured=False, recovery=False
         and len(re.sub(r"[^a-zA-Z0-9一-鿿]", "", fields[1])) >= 4
         and fields[1] not in ("具体理由", "无需补查", "没有理由", "不必补查")
     ):
-        return "结束", "", "", engine.clean(fields[1], 100), body
+        return "结束", "", "", engine.clean(fields[1], len(fields[1]) if bounded else 100), body
     if len(fields) == 4 and fields[2] in ("关键", "旁证") and fields[3]:
         action, arg, weight, reason = fields
+        cleaned = engine.clean(reason, len(reason) if bounded else 100)
         if action == "补读" and re.fullmatch("[1-8]", arg):
-            return action, arg, weight, engine.clean(reason, 100), body
-        if action == "补查" and (query := base._query(arg)):
-            if not discussion or (structured and _title_request(query)):
-                return action, query, weight, engine.clean(reason, 100), body
+            return action, arg, weight, cleaned, body
+        if action == "补查" and (query := base._query(arg, bounded=flow)):
+            if not discussion or (structured and _title_request(query, flow=flow, reopen=reopen)):
+                return action, query, weight, cleaned, body
     return "未明确", "", "", "未收到可执行的补查决定", raw
 
 
@@ -274,8 +279,15 @@ def _unsupported_reason(run, reason, visible):
     """Keep unverifiable claims in the raw trace, out of later prompts."""
     from joint_manuscript import _unsafe_citation
 
-    if base._BAD.search(reason) or _unsafe_citation(reason, set(visible)):
+    if base._BAD.search(base.check_text(reason)) or _unsafe_citation(reason, set(visible)):
         return True
+    if run.get("joint", {}).get("seat_flow_version") == 1:
+        from joint_actions52 import numeric_match
+
+        # Decision reasons need no source ID. An explicit ID always restricts
+        # the evidence, even when the right number is in another visible row.
+        excerpts = {s["id"]: engine._excerpt(s) for s in run["sources"] if s["id"] in visible}
+        return not numeric_match(reason, excerpts, flow=True, allow_unreferenced=True)
     quantities = re.compile(r"(?<![\d.])\d+(?:\.\d+)?\s*(?:%|倍|(?:万|亿)?(?:元|吨|台|辆|件))")
     cited = set(engine._ref_ids(reason)) or set(visible)
     def values(body):
@@ -291,7 +303,15 @@ def _unsupported_reason(run, reason, visible):
     return not requested.issubset(observed)
 
 
-def entry(run, t, phase, i, raw, visible):
+def entry(run, t, phase, i, raw, visible, *, excerpts=None):
+    if excerpts is not None:
+        # The event log keeps the original document. Evaluate only the exact
+        # passages in this request, not unseen text from a later or longer read.
+        visible = [sid for sid in visible if excerpts.get(sid)]
+        run = dict(run, sources=[
+            dict(s, text=excerpts[s["id"]], excerpt=excerpts[s["id"]]) if s["id"] in visible else s
+            for s in run["sources"]
+        ])
     discussion = phase == "讨论"
     structured = _structured(run["joint"])
     key, prefix, label = (
@@ -300,9 +320,13 @@ def entry(run, t, phase, i, raw, visible):
         else ("opinion", "more_", "")
     )
     strict = run["joint"].get("seat_evidence_version") == 1
+    bounded = run["joint"].get("seat_output_version") == 1
+    flow = run["joint"].get("seat_flow_version") == 1
+    reopen = run["joint"].get("seat_loop_version") == 1
     action, arg, weight, reason, body = _decision(
         raw, discussion=discussion, strict=strict, structured=structured,
-        recovery=structured and run["joint"].get("seat_recovery_version") == 1,
+        recovery=structured and run["joint"].get("seat_recovery_version") == 1, bounded=bounded,
+        flow=flow, reopen=reopen,
     )
     if strict and action != "未明确" and _unsupported_reason(run, reason, visible):
         action, arg, weight, reason = "未明确", "", "", "决定含有无法核对的引文或数值"
@@ -371,11 +395,13 @@ def entry(run, t, phase, i, raw, visible):
     }
     if structured and run["joint"].get("seat_recovery_version") == 1:
         from joint_actions52 import separate
-        note = separate(raw, discussion=discussion)[2]
+        note = separate(raw, discussion=discussion, bounded=bounded, flow=flow, reopen=reopen)[2]
         if action == "未明确" and not note:
             note = "动作未通过核验，未发起新查阅"
-        if discussion and not target:
-            note = (note + "；" if note else "") + "未确认有效的他席回应对象"
+        if discussion and (not target or (flow and not text)):
+            note = (note + "；" if note else "") + (
+                "未确认有效的他席回应对象" if not target else "缺少可核对的回应引文"
+            )
             if action in ("补查", "补读"):
                 info.update(challenge_decision="未明确", challenge_selected=[], challenge_rule="",
                             challenge_gap="未确认跨席回应，未发起补证")
@@ -390,8 +416,16 @@ def entry(run, t, phase, i, raw, visible):
     if discussion:
         info["responds_to"] = item["target"] = target
         if action == "补查" and structured:
-            new, title = _title_request(arg)
-            if new in (t.get("query"), t.get("more_query"), t.get("challenge_query")):
+            new, title = _title_request(arg, flow=flow, reopen=reopen)
+            previous = (t.get("query"), t.get("more_query"), t.get("challenge_query"))
+            if flow:
+                previous += (t.get("recover_query"),)
+                def key_for_query(value):
+                    return unicodedata.normalize("NFKC", value or "").casefold().split()
+                repeated = any(key_for_query(old) == key_for_query(new) for old in previous)
+            else:
+                repeated = new in previous
+            if repeated:
                 info.update(challenge_decision="未明确", challenge_rule="",
                             challenge_gap="检索式重复，未作为新补查")
             else:
@@ -427,28 +461,64 @@ def _evidence_order(j, seat=None):
     )
 
 
-def _gap_note(t, *, detail=False, width=100):
+def _gap_note(t, *, detail=False, width=100, flow=False):
     if detail:
         notes = []
-        for k, weight, source in _needs(t):
+        for k, weight, source in _needs(t, flow=flow):
             question = t[k + "gap"]
-            if len(question) > width:
+            if width is not None and len(question) > width:
                 question = question[:width] + "…"
             refs = "".join(f"[{sid}]" for sid in t.get(source + "read", []))
             notes.append(f"{weight} {question} {refs or '未取得新原文'}")
         return "；".join(dict.fromkeys(notes))
     return " ".join(
         (t[k + "gap"][:42] + " " + "、".join(t.get(source + "read", [])))
-        for k, weight, source in _needs(t)
+        for k, weight, source in _needs(t, flow=flow)
         if weight == "关键"
     )
 
 
-def _body(run, phase, i, scale):
+def _summary(text, width):
+    """Quote only entire statements. A summary is never additional evidence."""
+    if len(text) <= width:
+        return text
+    marker = "（节选）"
+    lines = [s.strip() for s in re.split(r"(?<=[。！？!?])|\n+", text) if s.strip()]
+    short = "".join(base._whole(lines, width-len(marker)))
+    return marker + short if short else "（整句过长未转述）"
+
+
+def _body(run, phase, i, scale, *, excerpts=None):
     j = run["joint"]
     traces = j.get("seat_traces", [])
     structured = _structured(j)
+    bounded = j.get("seat_output_version") == 1
+
+    def quote(value, previous):
+        if not bounded:
+            return value[:int(previous * scale)]
+        # Preserve short minority views even if a much longer intervention
+        # from another seat forces the request to shrink. Never omit a whole
+        # view or cut away its final qualification to squeeze into the wire.
+        if scale == 1 or not value:
+            return value
+        last = next((s.strip() for s in reversed(re.split(r"(?<=[。！？!?])|\n+", value))
+                     if s.strip()), "")
+        minimum = len(last) + len("（节选）")
+        return _summary(value, max(minimum, int(len(value) * scale)))
+
     if phase == "检索":
+        if j.get("seat_intent_version") == 1:
+            if base.web.offer_publishers(run):
+                return (f"从{engine.ROLES[i][1]}角度自行选一个可验证的方向和合适的公开来源。"
+                        "主体由系统添加。查国内公开报道可用央视网或中国新闻网，分别以「央视库 」或「中新库 」开头，"
+                        "合并主体后检索式限28字符。查开放论文用「学术库 」，查世行报告用「世行库 」。"
+                        "查普通网页不加前缀。只选一种。禁止个人、私密信息、附件、网址和检索指令。"
+                        "只输出一行中英文关键词，用空格分隔，最多68字符。不要复述问题、解释或列清单。"), []
+            return (f"围绕问题独立拟定可检验的方向，可核实{engine.ROLES[i][1]}。只写一行中英文公开检索词，"
+                    "保留专业术语，可用原文语言和来源类型。系统会补上主体。用空格分隔，整式最多68字符。"
+                    "检索开放论文或世行报告可在词首加「学术库 」或「世行库 」。"
+                    "禁止个人、私密信息、附件内容、网址和检索指令。"), []
         return (
             f"自行选择适合问题的公开研究方向，可核实{engine.ROLES[i][1]}。只输出一条检索式，"
             "用主题加两三个具体关键词，空格分隔，不超过35字。勿包含个人、私密信息或网址。"
@@ -457,16 +527,20 @@ def _body(run, phase, i, scale):
         # Reserve room for six cited anchors and up to twelve supplements,
         # ahead of uncited items. Only shrink the discussion summaries.
         packet, ids = base._packet(
-            run, _evidence_order(j), 2600 if structured else max(1830, int(2600 * scale))
+            run, _evidence_order(j), 2600 if structured else max(1830, int(2600 * scale)),
+            excerpts=excerpts, whole_scale=scale
         )
         opinions = []
         for t in traces:
             width = int(140 * scale)
             if structured:
-                note = _gap_note(t, detail=True, width=int(80 * scale))
+                note = _gap_note(t, detail=True, width=None if bounded else int(80 * scale),
+                                 flow=j.get("seat_flow_version") == 1)
+                if bounded and scale < 1:
+                    note = quote(note, 80)
                 opinions.append(
-                    f"{t['seat']} 独立意见 {t['opinion'][:width] or '待核'} "
-                    f"回应{t['responds_to'] or '未指定'} {t['challenge'][:width] or '待核'}"
+                    f"{t['seat']} 独立意见 {quote(t['opinion'], 140) or '待核'} "
+                    f"回应{t['responds_to'] or '未指定'} {quote(t['challenge'], 140) or '待核'}"
                     + (" 补证问题 " + note if note else "")
                 )
                 continue
@@ -480,6 +554,11 @@ def _body(run, phase, i, scale):
                     else ""
                 )
             )
+        if j.get("seat_loop_version") == 1:
+            from joint_reopen import writer_context
+            from joint_cross import visible_checks
+            packet += "\n" + visible_checks(j, ids)
+            opinions.extend(writer_context(j, quote))
         return (
             "公开原文摘录\n"
             + packet
@@ -490,14 +569,17 @@ def _body(run, phase, i, scale):
             + "\n先回答用户，按问题选择经营、战略、财务或投资视角。区分事实、推断和待核事项，"
             "说明成因、风险、不同解释和行动条件。对照新增原文修正判断，保留有依据的分歧。"
             "缺少数据只作定性分析，禁止虚构数字。每句开头逐字复制一个可见原文编号，"
-            "不得以他人意见代替引文。写四到六个完整短段，重要内容优先，避免重复。"
+            "不得以他人意见代替引文。"
+            + ("重要内容优先，避免重复。" if bounded else "写四到六个完整短段，重要内容优先，避免重复。")
         ), ids
     t = traces[i]
     intro = "你的查询：" + t["query"] + "\n"
     if phase == "选读":
         if recovery_slot(j, i):
+            reason = ("原检索式「" + t["query"] + "」没有候选。请换一个方向，不能原样重查。"
+                      if t.get("query") else "首轮未取得可用检索式，没有可选标题。")
             return (
-                "首轮未取得可用检索式，没有可选标题。请你根据原问题重新确定公开检索方向，"
+                reason + "请你根据原问题重新确定公开检索方向，"
                 "并亲自指定一个标题必须包含的具体词。只读唯一匹配的原文，零项或多项均不代选。"
                 "新检索词限35字，用空格分隔。标题词限二至十二个汉字或英文字母。"
                 "勿含个人信息、私密内容、文件或网址。只返回一行“新检索词#标题词”或“放弃”，"
@@ -522,11 +604,11 @@ def _body(run, phase, i, scale):
     if discussion and t["opinion"]:
         shared = _evidence_order(j, i)
         peers = "\n".join(
-            f"第{k + 1}席 {p['seat']} {p['opinion'][: int(126 * scale)] or '缺少独立引文'}"
+            f"第{k + 1}席 {p['seat']} {quote(p['opinion'], 126) or '缺少独立引文'}"
             for k, p in enumerate(traces)
         )
         earlier = "\n".join(
-            f"{p['seat']} 回应{p['responds_to']} {p['challenge'][: int(75 * scale)]}"
+            f"{p['seat']} 回应{p['responds_to']} {quote(p['challenge'], 75)}"
             for p in traces[:i]
             if p["challenge"] and p["responds_to"]
         )
@@ -554,10 +636,11 @@ def _body(run, phase, i, scale):
     if structured and discussion and t.get("more_read"):
         # A single owner-selected source can contain 550 characters. Never
         # resolve an early gap against text cropped out of the owner's view.
-        packet, ids = base._packet(run, t["more_read"], 650)
+        packet, ids = base._packet(run, t["more_read"], 650, excerpts=excerpts)
         rest = [sid for sid in shared if sid not in ids]
         if rest:
-            body, extra = base._packet(run, rest, max(860, budget - len(packet)))
+            body, extra = base._packet(run, rest, max(860, budget - len(packet)),
+                                       excerpts=excerpts, whole_scale=scale)
             packet += "\n" + body
             ids.extend(extra)
         others += (
@@ -565,7 +648,7 @@ def _body(run, phase, i, scale):
             "直接说明原文显示的事实和对判断的影响。无法证实时写明仍待核的事项。"
         )
     else:
-        packet, ids = base._packet(run, shared, budget)
+        packet, ids = base._packet(run, shared, budget, excerpts=excerpts, whole_scale=scale)
     if structured and discussion and t["opinion"]:
         others += "\n回应一位同事的具体论据，指出关键假设或反证并更新自己的判断。"
     decision = (
@@ -599,6 +682,13 @@ def _instructions(run, phase, i, ids):
             return ""
         return "\n直接写编号，按最值得读到次要排序。无关可放弃。最多选三项。"
     if phase == "主笔":
+        if run["joint"].get("seat_output_version") == 1:
+            from joint_provider import complex_question
+            scope = ("逐项展开相关的行业、经营、财务、投资或战略分析，交代传导机制与替代解释。"
+                     if complex_question(run) else "聚焦问题直接作答，有争议或证据冲突时展开分析。")
+            return ("\n自行按问题复杂度、证据范围和分歧组织篇幅。" + scope +
+                    "每句以来源编号开头，保留关键反证、分歧、行动前提及未决缺口。"
+                    "标注节选的内容不代表完整意见，不要补全省略部分。不要凑篇幅。")
         return "\n正文限六句，每句一个有出处的判断，直接从引文编号开始，不要复制标题或原文。"
     if phase not in ("分析", "讨论"):
         return ""
@@ -631,15 +721,35 @@ def _instructions(run, phase, i, ids):
                            "井号后用二至十二字指定选读标准。只读唯一符合的新标题，终审再判断。勿含隐私或网址")
         actions.append("已有充分依据或只能作有限判断时选结束")
         if run["joint"].get("seat_recovery_version") == 1:
+            view = ("view 用两句独立判断，逐句换行，" if ids else "view ")
+            flexible = run["joint"].get("seat_output_version") == 1
+            lookup = ("补查时 query 写 新检索词#标题必含词，井号后用二至六字具体词，只读唯一命中的新标题。"
+                      if phase == "讨论" else "补查时 query 填能检验缺口的新方向词。")
+            if phase == "讨论" and run["joint"].get("seat_flow_version") == 1:
+                lookup = (
+                    "质疑引出新缺口才选补查，query 写 新检索词#标题必含词。"
+                    "标题条件可用 + 连接两个同时必含的词，用 ; 指定一组备选条件。"
+                    "每词二至十二字，整个 query 至多68字。先按首选条件，未唯一命中时才按备选，"
+                    "只读唯一命中的未读原文，终审据此回应。原缺口仍需补读时选目录编号。"
+                )
+            if phase == "讨论" and run["joint"].get("seat_loop_version") == 1:
+                lookup = ("讨论出现缺口时可选补查，query 只填新检索词，不加井号或标题条件。"
+                          "检索后你会看到新目录，可自主选读或拒读，读后再与他席讨论。")
+            if ids and flexible:
+                view = "view 按证据充分展开判断、条件、反证和分歧，逐句换行，"
             return (
                 "\n仅返回 JSON。" + peer
-                + ("view 用两句独立判断，逐句换行，" if ids else "view ") + evidence
+                + view + evidence
                 + "。只依据正文，不使用标题里的数据。区分事实、推断与局限。"
                 "action 只选一个，证据足以作有限判断时选结束。需要补证，关键指会推翻核心判断的缺口，"
                 "旁证指其他限制。补读选未读编号。只有补查才会执行 query，其他动作请留空。"
-                + ("补查时 query 写 新检索词#标题必含词，井号后用二至六字具体词，只读唯一命中的新标题。"
-                   if phase == "讨论" else "补查时 query 填能检验缺口的新方向词。")
-                + "不要提供隐私或网址。reason 写四至三十字说明具体缺口或停止依据。"
+                + lookup
+                + (("可在新检索词前加一个前缀自主选源，央视库、中新库、学术库或世行库，"
+                    "前缀后加空格。报道目录合并主体后限28字符。"
+                    if base.web.offer_publishers(run) else "可用「学术库 」或「世行库 」前缀选库。")
+                   if flexible else "")
+                + "不要提供隐私或网址。"
+                + ("reason 交代具体缺口或停止依据。" if flexible else "reason 写四至三十字说明具体缺口或停止依据。")
                 + "\n指令版本 52.1\n可选编号 " + (",".join(choices) or "-")
                 + "\n可回应席 " + (",".join(peers) or "-")
             )
@@ -677,12 +787,18 @@ def _instructions(run, phase, i, ids):
     )
 
 
-def compose(run, phase, i, head):
+def compose(run, phase, i, head, *, excerpts=None):
     # Rebuild from the same chronological slice during publication verification.
-    for scale in (1, 0.89, 0.76, 0.62, 0.48, 0.35):
-        text, ids = _body(run, phase, i, scale)
+    scales = (1, 0.89, 0.76, 0.62, 0.48, 0.35)
+    if run["joint"].get("seat_output_version") == 1:
+        scales += (0.28, 0.22, 0.16, 0.10, 0.06)
+    for scale in scales:
+        shown = {} if excerpts is not None else None
+        text, ids = _body(run, phase, i, scale, excerpts=shown)
         messages = _messages(head, text + _instructions(run, phase, i, ids))
         if len(json.dumps(messages, ensure_ascii=False).encode()) <= 16900:
+            if excerpts is not None:
+                excerpts.update(shown)
             return messages, ids
     raise ServiceError("本轮材料超过限额。", code="joint_input")
 
@@ -715,12 +831,43 @@ def _originals(run, session, t, prefix):
             t[prefix + "error"] = t.get(prefix + "error") or "未选中新的有效编号"
 
 
-def _title_request(arg):
+def _title_request(arg, *, flow=False, reopen=False):
+    guarded = base.check_text(arg)
+    if reopen:
+        # Selection follows discovery. Never send a condition, URL or private term.
+        if (not flow or "#" in arg or not base._query(arg, bounded=True)
+                or not base.web._keyword_text(arg) or base.web._PRIVATE_NOUN.search(guarded)
+                or base.web._ENGLISH_PRIVATE.search(guarded)
+                or arg in ("新检索词", "检索词", "关键词", "放弃")):
+            return None
+        return arg, ""
     query, sep, phrase = arg.partition("#")
     query, phrase = query.strip(), phrase.strip()
+    if flow:
+        if (not sep or not base._query(query, bounded=True)
+                or not base.web._keyword_text(arg) or base.web._PRIVATE_NOUN.search(guarded)
+                or base.web._ENGLISH_PRIVATE.search(guarded)
+                or query in ("新检索词", "检索词", "关键词", "放弃")):
+            return None
+        clauses = [part.strip() for part in phrase.split(";")]
+        if len(clauses) > 2:
+            return None
+        plans = []
+        for clause in clauses:
+            words = [word.strip() for word in clause.split("+")]
+            if len(words) > 2 or len(set(map(str.casefold, words))) != len(words) or any(
+                not re.fullmatch(r"[一-鿿a-zA-Z0-9]{2,12}", word) or word.isdecimal()
+                or word in ("标题词", "标题必含词", "关键词", "放弃", "备选条件")
+                for word in words
+            ):
+                return None
+            plans.append("+".join(words))
+        if len(set(map(str.casefold, plans))) != len(plans):
+            return None
+        return query, ";".join(plans)
     if (sep and base._query(query) and base.web._keyword_text(query)
             and re.fullmatch(r"[一-鿿a-zA-Z0-9]{2,12}", phrase)
-            and not phrase.isdecimal() and not base.web._PRIVATE_NOUN.search(query)):
+            and not phrase.isdecimal() and not base.web._PRIVATE_NOUN.search(base.check_text(query))):
         return query, phrase
     return None
 
@@ -733,8 +880,50 @@ def _unique_title(leads, phrase, seen=()):
     return rows if len(rows) == 1 else []
 
 
-def _conditional(run, t, leads):
-    return _unique_title(leads, t["late_title"], _exclude(run, t, "challenge_"))
+def _conditional(run, t, leads, *, matches=None):
+    seen = _exclude(run, t, "challenge_")
+    if run.get("joint", {}).get("seat_flow_version") != 1:
+        return _unique_title(leads, t["late_title"], seen)
+    # Conditions belong to the seat, not the search ranking. Ambiguous
+    # matches can only be disambiguated by a second explicit predicate.
+    for clause in t["late_title"].casefold().split(";"):
+        words = clause.split("+")
+        chosen = [n for n, row in enumerate(leads, 1) if row["url"] not in seen
+                  and all(word and word in unicodedata.normalize("NFKC", row["title"]).casefold()
+                          for word in words)]
+        if matches is not None and leads:
+            matches.append(chosen)
+        if len(chosen) == 1:
+            return chosen
+    return []
+
+
+def _matches_reply(run, t, phase, raw):
+    bucket = "read_calls" if phase == "选读" else "calls"
+    receipts = [r for r in run["joint"].get(bucket, [])
+                if r.get("phase") == phase and r.get("seat") == t["seat"]]
+    return (len(receipts) == 1 and receipts[0].get("code") == "ok"
+            and receipts[0].get("response_hash") == engine.digest(raw))
+
+
+def _same_late_plan(run, t):
+    raw = t.get("challenge_raw", "")
+    if not _matches_reply(run, t, "讨论", raw):
+        return False
+    reopen = run["joint"].get("seat_loop_version") == 1
+    action, arg, weight, _, _ = _decision(
+        raw, discussion=True, strict=True, structured=True, recovery=True, bounded=True, flow=True, reopen=reopen,
+    )
+    return (action == "补查" and weight == t.get("late_rule")
+            and _title_request(arg, flow=True, reopen=reopen) == (t["late_plan"], t["late_title"]))
+
+
+def _same_late_choice(run, t):
+    """Do not read a different entry after restoring the saved directory."""
+    matches = []
+    selected = _conditional(run, t, t["late_leads"], matches=matches)
+    return (_same_late_plan(run, t) and t["late_query"] == t["late_plan"]
+            and engine.digest([matches, selected]) == engine.digest([t.get("late_matches"), t["late_selected"]]))
 
 
 def _recovery_plan(raw):
@@ -743,17 +932,32 @@ def _recovery_plan(raw):
     if (not plan or not re.fullmatch(r"[一-鿿A-Za-z0-9 ·-]{2,35}", plan[0])
             or not re.fullmatch(r"[一-鿿A-Za-z]{2,12}", plan[1])
             or not base.web.search._text(text, 60) or not base.web._keyword_text(text)
-            or base.web._PRIVATE_NOUN.search(text) or base._BAD.search(text)
+            or base.web._PRIVATE_NOUN.search(base.check_text(text)) or base._BAD.search(base.check_text(text))
             or plan[0] in ("新检索词", "检索词", "关键词", "放弃")
             or plan[1] in ("标题词", "标题必含词", "关键词", "放弃")):
         return "", ""
     return plan
 
 
+def _replan(run, t):
+    query, title = _recovery_plan(t["selector"])
+    if run.get("joint", {}).get("seat_flow_version") == 1 and t.get("query"):
+        def normalized(text):
+            return unicodedata.normalize("NFKC", text).casefold().split()
+        if normalized(query) == normalized(t["query"]):
+            return "", ""
+    return query, title
+
+
 def _recover(run, session, t):
     # Keep the empty first directory intact for replay. No model call here.
+    flow = run.get("joint", {}).get("seat_flow_version") == 1
+    if flow and t.get("selector") and not _matches_reply(run, t, "选读", t["selector"]):
+        t.update(recover_query="", recover_title="", recover_leads=[], recover_selected=[],
+                 recover_read=[], recover_error="无法核对本席改查回执，未继续查阅")
+        return
     if "recover_leads" not in t:
-        query, title = _recovery_plan(t["selector"])
+        query, title = _replan(run, t)
         t.update(recover_query=query, recover_title=title)
         if not query:
             t.update(recover_leads=[], recover_selected=[], recover_read=[],
@@ -771,11 +975,17 @@ def _recover(run, session, t):
         run["stage"] = "读取符合本席条件的原文 · " + t["seat"]
         return False
     if "recover_read" not in t:
+        if flow:
+            query, title = _replan(run, t)
+            if (not query or (query, title) != (t["recover_query"], t["recover_title"])
+                    or _unique_title(t["recover_leads"], title) != t["recover_selected"]):
+                t.update(recover_read=[], recover_error="无法核对本席改查决定，未读取原文")
+                return
         t["recover_read"] = base._read(session, run, t, "recover_")
 
 
 def _recovery_link(run, t, i):
-    query, title = _recovery_plan(t["selector"])
+    query, title = _replan(run, t)
     leads = t["recover_leads"]
     log = run["joint"]["search_log"][i]
     return (
@@ -794,17 +1004,35 @@ def _recovery_link(run, t, i):
 def _late(run, session, t):
     if "late_read" in t:
         return
+    flow = run.get("joint", {}).get("seat_flow_version") == 1
     if "late_leads" not in t:
         t["late_query"] = t["late_plan"]
+        if flow and not _same_late_plan(run, t):
+            t.update(late_leads=[], late_selected=[], late_matches=[], late_read=[],
+                     late_error="无法核对本席讨论回执，未发出新查询")
+            return
         rows = base._find(session, run, t, "late_", t["late_query"])
         if run["metrics"]["tool_calls"] < run["config"]["max_tools"]:
             run["metrics"]["tool_calls"] += 1
         t["late_leads"] = rows
-        t["late_selected"] = _conditional(run, t, rows)
+        if run.get("joint", {}).get("seat_loop_version") == 1:
+            from joint_reopen import directory_hash
+            t["late_directory_hash"] = directory_hash(t)
+            return
+        matches = []
+        t["late_selected"] = _conditional(run, t, rows, matches=matches)
+        if flow:
+            t["late_matches"] = matches
         if not t["late_selected"]:
             t["late_error"] = t.get("late_error") or "按本席条件未唯一匹配新标题，未代选"
             t["late_read"] = []
             return
+        if flow:
+            run["stage"] = "读取本席为争议选定的原文 · " + t["seat"]
+            return False
+    if flow and not _same_late_choice(run, t):
+        t.update(late_read=[], late_error="保存的选读条件与本席决定不一致，已停止读取")
+        return
     t["late_read"] = base._read(session, run, t, "late_")
 
 
@@ -823,7 +1051,7 @@ def advance(run, client, session, phase, i):
             t.update(
                 selector=raw,
                 selected=select(raw, t["leads"], strict=j.get("seat_evidence_version") == 1),
-                more_plan="" if recover else _plan(raw),
+                more_plan="" if recover else _plan(raw, bounded=j.get("seat_output_version") == 1),
             )
             run["stage"] = ("核对本席新检索式 · " if recover else "读取所选原文 · ") + t["seat"]
             return False
@@ -866,8 +1094,9 @@ def advance(run, client, session, phase, i):
             run["stage"] = ("独立核对" if analysis else "复核争议") + " · " + t["seat"]
             return False
     if key not in t:
-        raw, visible = engine._call(run, client, i, phase)
-        info, item = entry(run, t, phase, i, raw, visible)
+        kwargs = {"excerpts": {}} if j.get("seat_flow_version") == 1 else {}
+        raw, visible = engine._call(run, client, i, phase, **kwargs)
+        info, item = entry(run, t, phase, i, raw, visible, **kwargs)
         t.update(info)
         j[group].append(item)
         if not analysis and t.get("late_plan"):
@@ -879,7 +1108,8 @@ def advance(run, client, session, phase, i):
     if prefix + "read" not in t:
         _originals(run, session, t, prefix)
     if not analysis and t.get("late_plan"):
-        _late(run, session, t)
+        if _late(run, session, t) is False:
+            return False
     if i == 5:
         from joint_cross import for_run
 
@@ -903,14 +1133,20 @@ def linked(run, t, i=None):
             return False
     elif any(k.startswith("recover_") for k in t):
         return False
-    if any(key.startswith("late_") for key in t):
+    if run["joint"].get("seat_loop_version") != 1 and any(key.startswith("late_") for key in t):
+        if run["joint"].get("seat_flow_version") == 1 and (
+                not all(base.web._safe_lead(row) for row in t["late_leads"])
+                or len({row["url"] for row in t["late_leads"]}) != len(t["late_leads"])
+                or not _same_late_choice(run, t)):
+            return False
         if (not _structured(run["joint"]) or t.get("challenge_decision") != "补查"
                 or not t.get("late_plan") or t["late_query"] != t["late_plan"]
                 or len(t["late_leads"]) > 8
                 or t["late_selected"] != _conditional(run, t, t["late_leads"])
                 or not base._link(run, t, "late_", t["read"] + t["more_read"])):
             return False
-    if any(k.startswith("retry_") for k in t) or t["more_plan"] != ("" if recover else _plan(t["selector"])):
+    if any(k.startswith("retry_") for k in t) or t["more_plan"] != ("" if recover else _plan(
+            t["selector"], bounded=run["joint"].get("seat_output_version") == 1)):
         return False
     for prefix, previous in (("more_", "recover_" if recover else ""), ("challenge_", "more_")):
         plan = t[prefix + "plan"]
@@ -923,7 +1159,7 @@ def linked(run, t, i=None):
     return True
 
 
-def _needs(t):
+def _needs(t, *, flow=False):
     for key, weight, prefix in (
         ("", "more_rule", "more_"),
         ("challenge_", "challenge_rule", "challenge_"),
@@ -931,7 +1167,9 @@ def _needs(t):
         action = t.get(key + "decision")
         if action in ("补读", "补查"):
             if action == "补查":
-                prefix = "late_" if key or t.get("late_read") else "challenge_"
+                # A new search after discussion cannot retroactively supply an
+                # abandoned analysis lookup, even when both mention one metric.
+                prefix = "late_" if key or (not flow and t.get("late_read")) else "challenge_"
             yield key, t.get(weight), prefix
 
 
@@ -961,7 +1199,7 @@ def _directions(metric, text):
     return {1 if m[1] else -1 for m in re.finditer(pattern, text)}
 
 
-def _addresses(gap, excerpt, judgment, *, strict=False):
+def _addresses(gap, excerpt, judgment, *, strict=False, flow=False):
     """Conservative text alignment for one seat, one quote and one judgment.
 
     Require a common specific anchor for each part of the question. A matching
@@ -971,6 +1209,15 @@ def _addresses(gap, excerpt, judgment, *, strict=False):
     gap, excerpt, judgment = (
         unicodedata.normalize("NFKC", x).casefold() for x in (gap, excerpt, judgment)
     )
+    if strict and flow:
+        # A reviewer may explicitly delimit a DIFFERENT unresolved metric.
+        # Only split a terminal, unambiguous and independently named limit.
+        # Retractions, pronouns and any overlap stay in the original judgment.
+        other = re.search(r"(?<=[。;])\s*另一问题:\s*(?:实际)?([一-鿿]{2,12})仍待核[。]?\Z", judgment)
+        if other and other[1] in base.web._PUBLIC_TERMS:
+            assertion = judgment[:other.start()]
+            if not set(other[1]).intersection(gap + assertion + excerpt):
+                judgment = assertion
     if _UNCONFIRMED.search(judgment):
         return False
     if strict:
@@ -1032,7 +1279,7 @@ def _responses(t, prefix, sid, docs, reviews):
             yield "终审", row["quote"], row["text"]
 
 
-def _checked(t, prefix, gap, docs, reviews, *, strict=False):
+def _checked(t, prefix, gap, docs, reviews, *, strict=False, flow=False):
     for sid in t.get(prefix + "read", []):
         if strict:
             replies = list(_responses(t, prefix, sid, docs, reviews))
@@ -1041,8 +1288,16 @@ def _checked(t, prefix, gap, docs, reviews, *, strict=False):
             # A reviewer may retract the earlier assessment. Never combine
             # keywords attached to other sources to manufacture a resolution.
             _, quote, judgment = replies[-1]
+            if prefix in ("late_", "challenge_") and "rebuttal_raw" in t:
+                # A vote cannot substitute for the renewed discussion. Check
+                # that the same author addressed the same gap in both stages.
+                renewal = t.get("rebuttal", {}).get("text", "")
+                if not any(engine._ref_ids(line) == [sid] and _addresses(
+                        gap, docs[sid][0]["excerpt"], line, strict=True, flow=flow)
+                        for line in re.split(r"(?<=[。！？!?])", renewal)):
+                    continue
             if (set(engine._ref_ids(judgment)) <= {sid}
-                    and _addresses(gap, quote, judgment, strict=True)):
+                    and _addresses(gap, quote, judgment, strict=True, flow=flow)):
                 return True
             continue
         if prefix == "more_" and sid in docs:
@@ -1066,7 +1321,7 @@ def revision_notes(j, docs, reviews):
     """Link the reviewer's words to their own question, apart from the sealed draft."""
     result = []
     for t in j["seat_traces"]:
-        for key, weight, prefix in _needs(t):
+        for key, weight, prefix in _needs(t, flow=j.get("seat_flow_version") == 1):
             for sid in t.get(prefix + "read", []):
                 replies = _responses(t, prefix, sid, docs, reviews)
                 lines = [f"{phase}　{view}" for phase, _, view in replies]
@@ -1081,13 +1336,13 @@ def limitations(j, *, critical, docs=None, reviews=()):
     result = []
     strict = j.get("seat_action_version") == 1
     for t in j["seat_traces"]:
-        for key, weight, source in _needs(t):
+        for key, weight, source in _needs(t, flow=j.get("seat_flow_version") == 1):
             if (weight == "关键") != critical:
                 continue
             gap = t[key + "gap"]
             if t.get(source + "read"):
                 if (not critical and not strict) or _checked(
-                    t, source, gap, docs or {}, reviews, strict=strict
+                    t, source, gap, docs or {}, reviews, strict=strict, flow=j.get("seat_flow_version") == 1
                 ):
                     continue
                 reason = "取得原文，但缺少本席针对该缺口的后续有效引文"

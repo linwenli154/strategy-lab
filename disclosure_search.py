@@ -114,6 +114,18 @@ def search_by_listing(issuer, year, *, transport=None, timeout=10):
             if row and re.fullmatch('[a-f0-9]{64}', digest):
                 records.append(dict(row, expected_sha256=digest))
         return records
+    listing = _stock_directory(transport, timeout)
+    candidates = [x for x in listing if isinstance(x, dict) and x.get("category") == "A股"
+                  and issuer == (x.get("code") if _CODE.fullmatch(issuer) else _compact(x.get("zwjc")))]
+    if len(candidates) != 1:
+        return []
+    selected = _listing_fields(candidates[0])
+    if not selected:
+        return []
+    return _lookup_listing(*selected, year, transport, timeout)
+
+
+def _stock_directory(transport, timeout):
     raw, _, final = (transport or official_request)(STOCK_DIRECTORY, timeout=timeout, max_bytes=2_000_000)
     if final != STOCK_DIRECTORY:
         raise ServiceError("证券目录地址发生变化。")
@@ -123,16 +135,52 @@ def search_by_listing(issuer, year, *, transport=None, timeout=10):
         listing = None
     if not isinstance(listing, list) or len(listing) > 30000:
         raise ServiceError("证券目录不可用。")
-    candidates = [x for x in listing if isinstance(x, dict) and x.get("category") == "A股"
-                  and issuer == (x.get("code") if _CODE.fullmatch(issuer) else _compact(x.get("zwjc")))]
-    if len(candidates) != 1:
-        return []
-    row = candidates[0]
+    return listing
+
+
+def _listing_fields(row):
     name, code, org = _compact(row.get("zwjc")), row.get("code"), row.get("orgId")
     if (not _NAME.fullmatch(name) or not isinstance(code, str) or not _CODE.fullmatch(code)
             or not isinstance(org, str) or not re.fullmatch("[A-Za-z0-9]{4,32}", org)):
-        return []
-    return _lookup_listing(code, name, org, year, transport, timeout)
+        return None
+    return code, name, org
+
+
+def legal_listing(legal, *, transport, timeout):
+    """Select a directory lead only. A label never establishes document ownership.
+
+    The directory request carries no user input. Do not create abbreviations
+    from fragments or province lists. A supplied full field must agree exactly.
+    """
+    from subject_labels import full_company_name
+    if not legal or full_company_name(legal) != legal or not legal.endswith("股份有限公司"):
+        return None
+    stem = legal.removesuffix("股份有限公司")
+    exact, same_stem, embedded = [], [], []
+    for item in _stock_directory(transport, timeout):
+        if not isinstance(item, dict) or item.get("category") != "A股":
+            continue
+        short = _compact(item.get("zwjc"))
+        # Some catalogs carry only the short form. Match the entire
+        # trading name literally for discovery, never for citation.
+        if item.get("zwqc") not in (None, ""):
+            if _compact(item.get("zwqc")) == legal:
+                exact.append(_listing_fields(item))
+        elif short == stem:
+            same_stem.append(_listing_fields(item))
+        elif len(short) >= 3 and short in stem:
+            embedded.append(_listing_fields(item))
+    matches = exact or same_stem or embedded
+    if len(matches) > 1:
+        raise ServiceError("多条证券记录可能对应此全称，请确认主体与代码。", code="issuer_mismatch")
+    return matches[0] if matches else None
+
+
+def listing_reports(listing, year, *, transport, timeout):
+    """Only a complete, single-issuer result can advance a provisional lookup."""
+    code, name, org = listing
+    return _reports(code, year, transport=transport, timeout=timeout, listing=code + "," + org,
+                    strict_name=name)
 
 
 def _lookup_listing(code, name, org, year, transport, timeout):
@@ -165,7 +213,7 @@ def search_interim(issuer, year, *, transport=None, timeout=10):
     return _reports(issuer, year, transport=transport, timeout=timeout, interim=True)
 
 
-def _reports(issuer, year, *, transport, timeout, listing="", interim=False):
+def _reports(issuer, year, *, transport, timeout, listing="", interim=False, strict_name=None):
     """Return matching full reports and summaries in preference order.
 
     One bounded index call per search. Do not silently use similarly named
@@ -193,11 +241,26 @@ def _reports(issuer, year, *, transport, timeout, listing="", interim=False):
     except (ValueError, RecursionError):
         result = None
     if not isinstance(result, dict) or not isinstance(result.get("announcements"), list):
-        if isinstance(result, dict) and result.get("totalAnnouncement") == 0:
+        if (isinstance(result, dict) and str(result.get("totalAnnouncement")) == "0"
+                and not result.get("hasMore") and result.get("announcements") is None):
             return []
+        if strict_name is not None and isinstance(result, dict):
+            raise ServiceError("无法确认当期目录是否完整。", code="issuer_mismatch")
         raise ServiceError("无法读取公告索引，请稍后补查。")
+    if strict_name is not None:
+        rows = result["announcements"]
+        total = result.get("totalAnnouncement", len(rows))
+        if (result.get("hasMore") or not str(total).isdecimal() or str(total) != str(len(rows))
+                or len(rows) > 30 or any(not isinstance(r, dict) or r.get("secCode") != issuer
+                    or _plain(r.get("secName")) != strict_name for r in rows)):
+            raise ServiceError("公告目录不完整或与所选证券不一致。", code="issuer_mismatch")
     candidates = [item for row in result["announcements"][:30]
                   if (item := _candidate(row, issuer, year, end, interim=interim))]
+    if strict_name is not None and result["announcements"]:
+        if not candidates or any(
+                re.search('更正|修订|更新|补充', _plain(r.get('announcementTitle')))
+                and not _candidate(r, issuer, year, end, interim=interim) for r in result["announcements"]):
+            raise ServiceError("未能核对当期公告，不能改用旧报告。", code="issuer_mismatch")
     if len({item["code"] for item in candidates}) > 1:
         raise ServiceError("该简称指向多只股票，请改用六位股票代码。")
     by_url = {}

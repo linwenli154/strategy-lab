@@ -13,7 +13,7 @@ from research_workspace import (ACTIVE, new_workspace_project, start_research, r
 from research_brief import LABELS, choose, pending, study_for
 from research_tasks import TASKS
 from background_jobs import JOBS, prepare_job
-from joint_trace_ui import ordered_calls
+from joint_trace_ui import loop_usage, ordered_calls
 from visitor_store import ConflictError, StoreError
 
 from project_library import MODES, VIEWS
@@ -249,7 +249,11 @@ def public_input():
     blocked = capacity_message() if joint else ''
     if joint and joint.get('joint_route') == 'cloud':
         from joint_provider import load_config
-        if getattr(load_config(), 'public_lifetime', False):
+        config = load_config()
+        if getattr(config, 'public_lifetime', False):
+            if getattr(config, 'evidence_loop', False) is True:
+                st.caption('公开首研计划 31 次基础请求。按需补查选读和再讨论，合计最多 43 次。'
+                           '每轮模型费上限 0.075 美元，按实际回执结算。可用额度不足时停止并保留进度。')
             st.caption('每位访客每天可发起 2 次完整研究，含重新研究。首次发送模型请求即计一次，即使未生成报告。'
                        '同一范围的短复审单独计费，不占完整研究次数。北京时间零点重置次数，平台总额度用完即停。')
     if blocked:
@@ -869,6 +873,16 @@ def _joint_usage(records, *, autonomous=False):
                 row.get('finish_reason') in ('length', 'max_tokens')):
             incomplete += 1
             outcome = '回复不完整'
+            if row.get('finish_reason') in ('length', 'max_tokens'):
+                outcome += '（达到输出长度上限）'
+            elif row.get('finish_reason') == 'content_filter':
+                outcome += '（服务商内容过滤）'
+        elif code == 'response_invalid' and row.get('size_rejected'):
+            incomplete += 1
+            outcome = '回复超出站内接收容量，未截取使用'
+        elif code == 'response_invalid' and row.get('format_error'):
+            incomplete += 1
+            outcome = '回复格式未通过核验'
         elif code == 'ok':
             complete += 1
             outcome = '完整回复'
@@ -888,7 +902,7 @@ def _joint_usage(records, *, autonomous=False):
         if not duplicate and type(count) is int and count > 0:
             tokens += count
         phase = row.get('phase')
-        phase = phase if phase in ('检索', '选读', '分析', '讨论', '主笔', '表决', '修订', '复审') else '模型请求'
+        phase = phase if phase in ('检索', '选读', '分析', '讨论', '补查选读', '再讨论', '主笔', '表决', '修订', '复审') else '模型请求'
         model = name or diagnostic_id(row.get('requested')) or '型号未确认'
         if phase == '检索':
             phase = '拟定检索词'
@@ -900,6 +914,20 @@ def _joint_usage(records, *, autonomous=False):
                 phase += ' · ' + public_text(seat)
             if not duplicate and type(count) is int and count > 0:
                 label += f' · {count:,} tokens'
+            if row.get("decision_invalid"):
+                label += " · 决定未通过核验，观点单独核对"
+            if row.get("context_excerpted"):
+                label += " · 输入含意见节选，完整意见见逐席记录"
+            maximum = row.get('max_tokens')
+            output = usage.get('completion_tokens')
+            if type(maximum) is int and maximum > 0:
+                if not duplicate and type(output) is int and 0 < output <= maximum:
+                    label += f" · 输出 {output}/{maximum} tokens"
+                else:
+                    label += f" · 输出上限 {maximum} tokens"
+            if row.get('finish_reason') in ('stop', 'length', 'max_tokens', 'content_filter',
+                                            'tool_calls', 'function_call', 'error', 'unknown'):
+                label += ' · 结束原因 ' + row['finish_reason']
             if isinstance(ref, str) and re.fullmatch('[0-9a-f]{64}', ref):
                 label += ' · 回执指纹 ' + ref[:12]
             visible = [sid for sid in row.get('available') or []
@@ -974,11 +1002,15 @@ def model_usage(p):
     from site_inference import MODEL as site_model
     if site_model in names:
         st.caption('站内开源模型 · 按程序核对结果解读。公开资料的引用编号由程序关联。')
-    st.caption('实际响应模型：' + ('、'.join(names) or ('型号未确认' if calls else '尚无模型响应')))
+    simulation = loop_usage(joint) if joint else ""
+    st.caption(('离线模拟席位：' if simulation and not joint.get('loop_commercial') else '实际响应模型：')
+               + ('、'.join(names) or ('型号未确认' if calls else '尚无模型响应')))
     limit = (run.get('resume_policy') or run.get('config') or {}).get('max_model_calls')
     if joint and autonomous:
         limit = min(limit, 31) if type(limit) is int else 31
     cap = f' · 本轮上限 {limit} 次' if limit is not None else ''
+    if simulation:
+        cap = ' · ' + simulation
     if joint:
         complete, partial = metrics['model_responses'], metrics['incomplete']
         request_line = (f"模型请求：{calls} 次{cap} · 完整回复 {complete} 次 · 回复不完整 {partial} 次"
@@ -1128,8 +1160,8 @@ def _launch(p, running):
     label = '重试研究' if run or p.get('workspace_error') else ('开始分析' if local else '开始研究')
     if run.get('panel_requested'):
         label = '改用单模型研究'
-    from joint_runtime import capacity_message
-    blocked = capacity_message() if joint else ''
+    from joint_runtime import capacity_message, followup_capacity
+    blocked = (followup_capacity() if run.get('full_followup') else capacity_message()) if joint else ''
     if blocked and not run.get('joint'):
         st.info(blocked)
     if st.button(label, key='retry_' + p['id'], type='primary', disabled=bool(blocked) or (local and not p['material_consent'])):
@@ -1155,7 +1187,7 @@ def _stage_full_followup(p, question):
 def _confirm_followup(p, key, blocked):
     """A preview is session-only, never a persisted job or permission to retry."""
     from joint_followup import begin
-    from joint_runtime import capacity_message
+    from joint_runtime import followup_capacity
     from joint_visitor_quota import _LIMIT
     from joint_search import LIMITS
     run = p['run']
@@ -1180,7 +1212,7 @@ def _confirm_followup(p, key, blocked):
         st.caption(terms + f"单轮上限 {preview['calls']} 次模型调用、{preview['price']:.2f} 美元，按实际用量扣平台额度。")
         if st.button('确认开始完整研究', key='confirm_full_' + token, type='primary', disabled=bool(blocked)):
             st.session_state.pop(key, None)
-            if notice := capacity_message():
+            if notice := followup_capacity():
                 st.warning('未发出请求。' + notice)
                 return
             try:
@@ -1200,9 +1232,9 @@ def _followup(p, running):
     local = p['workspace_kind'] == 'local'
     j=(p.get('run') or {}).get('joint') or {}
     reuse=False
-    from joint_runtime import capacity_message
+    from joint_runtime import capacity_message, followup_capacity
     cloud = not running and j.get('route') == 'cloud'
-    blocked = capacity_message() if cloud else ''
+    blocked = followup_capacity() if cloud else ''
     from joint_refresh import followup_base, start as start_review
     from joint_followup import intent
     preview_key = 'followup_preview_' + p['id']
@@ -1490,7 +1522,7 @@ def _project_dialog(current):
 def _topbar(p, kind, busy):
     with st.container(horizontal=True, vertical_alignment='center', key='topbar'):
         st.html('<div class="sl-brand"><span class="sl-mark" aria-hidden="true"><i></i><i></i><i></i></span>'
-                'Strategy Lab <small title="3.0 · 20261231.52.1">3.0</small></div>')
+                'Strategy Lab <small title="3.0 · 20270101.53.0">3.0</small></div>')
         projects = st.session_state.workspace_projects
         if projects and st.button(f'本次项目 · {len(projects)}', key='project_browser',
                                   icon=':material/folder_open:', disabled=busy):

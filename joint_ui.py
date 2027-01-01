@@ -4,7 +4,7 @@ import re
 from collections import Counter
 
 from joint_engine import ROLES, parse_vote, _selection, digest, signed
-from joint_trace_ui import ordered_calls
+from joint_trace_ui import loop_usage, ordered_calls
 from reporting import redact
 
 
@@ -453,7 +453,7 @@ def appendix(run):
     publication = j.get("publication_version") == 1
     report = delivery(run) if publication else None
     count = report["yes_count"] if report else _tally(j, j)
-    route = "六个本机模型" if j["route"] == "local" else "六家云端模型"
+    route = loop_usage(j) or ("六个本机模型" if j["route"] == "local" else "六家云端模型")
     requests = len(ordered_calls(j))
     rows = [
         status(run, report),
@@ -629,7 +629,11 @@ def progress(run):
         n += len(review["log"])
         total += len(review["tasks"]) + 7
     unit = "模型请求 " if autonomous else ""
-    st.progress(min(1, n / total), text=f"第 {j['version']} 版　{run['stage']}　·　{unit}{n}/{total}")
+    if simulation := loop_usage(j):
+        base = n - len(j.get("loop_calls") or [])
+        st.progress(min(1, base / total), text=f"第 {j['version']} 版　{run['stage']}　·　共 {n} 次　·　{simulation}")
+    else:
+        st.progress(min(1, n / total), text=f"第 {j['version']} 版　{run['stage']}　·　{unit}{n}/{total}")
     opinions = sum(bool(x["text"]) for x in j["findings"])
     reviews = sum(bool(x["text"]) for x in j["challenges"])
     ballots = _tally(j, j, valid=True)

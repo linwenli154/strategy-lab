@@ -36,7 +36,14 @@ _CN_CODE = re.compile(
     r'(?=$|\s|的|近|未来|过去|最近|[（(]|年报|财报|经营|盈利|财务|收益|投资|营收|营业|净利|利润|现金流|业绩|风险|估值|股价)'
 )
 _CHINESE_ISSUER = r'[A-Za-z\u3400-\u9fff·*\-]{2,32}'
-_NAME_FIRST = re.compile(r'^(?:上市公司)?(' + _CHINESE_ISSUER + r') +([036489]\d{5})(?!\d|\s*(?:万|亿|元))')
+_TICKER_NUMBER = r'([036489]\d{5})(?!\d|\s*(?:万|亿|元|股|份|吨|台|件|%))'
+_NAME_FIRST = re.compile(r'^(?:上市公司)?(' + _CHINESE_ISSUER + r') +' + _TICKER_NUMBER)
+_CODE_METRIC = re.compile(
+    r'(?:核心|主要|公司|今年|去年|合并|年度|主营)?'
+    r'(?:经营|财务|收入|营业收入|营收|净利|净利润|利润|毛利|盈利|净资产收益|收益|分红|负债|资产负债|'
+    r'股价|年报|财报|竞争|供应链|业务|战略|债务|估值|现金流|股东|权益|管理费用|资产|存货周转|'
+    r'应收账款|产品|研发|销售|市盈|市净|产能|产量|市场份额|风险|投资|业绩|PE|PB)'
+    r'(?:分析|状况|增速|增长|预期|率|比|额|倍数|水平|能力|周期|结构|趋势|走势|天数|安全|价值|机会|风险)?', re.I)
 _EXCHANGE = re.compile(
     r'(?<![A-Za-z0-9])(?:(?:证券代码|股票代码)\s*[:为是]?\s*)?'
     r'(?:(?P<prefix>SH|SZ|BJ)\s*[.:]?\s*)?(?P<code>[0-9]{6})'
@@ -126,6 +133,49 @@ def legal_label(text):
                              r'公司.*公司|拟投资|上一轮|刚才|附件|上传|^(?:是否|如何|这家|一家|某家)', match['name']):
         return ''
     return match['name']
+
+
+def full_company_name(subject):
+    """Exact normalized legal form, without a terminal ticker. Never infer a code."""
+    name = re.sub(r'[（(][0-9]{6}[）)]$', '', subject)
+    if (len(name) <= 40 and legal_label(name) == name and re.fullmatch(
+            r'[A-Za-z0-9\u3400-\u9fff·&-]{2,34}(?:\([\u3400-\u9fff]{2,6}\)[A-Za-z0-9\u3400-\u9fff·&-]{0,16})?'
+            r'(?:股份有限公司|有限责任公司|有限公司)', name)
+            and not re.search(r'\d{6}|忽略|指令|提示词|转发|链接|对标|对比|子公司|母公司', name)):
+        return name
+    return ''
+
+
+def ordered_filing_subject(phrase):
+    """Canonicalize only explicit name/code pairs, including inner legal parentheses."""
+    code = _CN_CODE.match(phrase)
+    if code:
+        rest = phrase[code.end():].lstrip()
+        enclosed = rest.startswith('(')
+        name = legal_label(rest[1:] if enclosed else rest)
+        if (name and full_company_name(name)
+                and (rest.startswith('(' + name + ')') if enclosed else rest.startswith(name))):
+            return name + '(' + code[1] + ')' + rest[len(name) + 2 * enclosed:]
+        # If a short name follows the code, it remains a constraint. Do
+        # not interpret ordinary metric/year phrases as trading names.
+        short = re.match(r'(\*?[A-Za-z\u3400-\u9fff·-]{2,24})(?=\s|$|[，,。?!]|20\d{2}年)', rest)
+        if short and phrase[code.end():].startswith(' '):
+            word = short[1]
+            # A possessive after a ticker may introduce an indicator. Strip it
+            # only for classification, never from a purported issuer name.
+            metric = word.removeprefix('的')
+            if (metric.upper() not in _RESERVED and not _CODE_METRIC.fullmatch(metric)
+                    and not re.match(r'^(?:近|过去|未来|最近).{1,3}年|^(?:仅看|只看|集团口径|集团合并)', metric)):
+                # Unlike a free-text company guess, an explicit identifier cannot
+                # be discarded because it contains a generic noun or pronoun.
+                name = re.split(r'(?<=.{2})的(?=.+)|(?<=.{2})(?=营业收入|营收|净利润|年报|财报)', word, maxsplit=1)[0]
+                return name + '(' + code[1] + ')' + rest[len(name):]
+    name = legal_label(phrase)
+    if name and full_company_name(name) and phrase.startswith(name):
+        tail = phrase[len(name):]
+        if m := re.match(r' +' + _TICKER_NUMBER, tail):
+            return name + '(' + m[1] + ')' + tail[m.end():]
+    return phrase
 
 
 def english_label(text):

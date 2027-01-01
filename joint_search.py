@@ -19,18 +19,19 @@ from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from disclosure_search import normalize_issuer, search_reports, search_by_listing
+from disclosure_search import legal_listing, listing_reports, normalize_issuer, search_reports, search_by_listing
 from evidence import JOINED_DECIMALS, SourceReader
 import joint_supplement
 import industry_sources
 import sec_sources
 import world_indicators
-from subject_labels import REGION, is_sector_label
-from official_transport import _OfficialDeadline, official_request, original_url
-from original_locator import locate_original
+from subject_labels import REGION, full_company_name, is_sector_label
+from official_transport import STOCK_DIRECTORY, _OfficialDeadline, official_request, original_url
+from original_locator import locate_original, filing_identity
 from providers import ServiceError, _DeadlineHTTPSConnection, _read_bounded, now
 from public_library import LIMITS, _identity, _industry_name
 from reporting import SECRET_NAMES, redact
+from joint_public_terms import check_text, credential_marker
 from service_usage import metered_request
 from stat_search import search_statistics
 from subject_scope import resolve_scope
@@ -80,7 +81,8 @@ def _text(value, maxlen):
     if not isinstance(value, str) or not 1 <= len(value) <= maxlen:
         return ''
     value = unicodedata.normalize('NFKC', value).strip()
-    return '' if (len(value) > maxlen or _BLOCK.search(value) or SECRET_NAMES.search(value)
+    checked = check_text(value)
+    return '' if (len(value) > maxlen or _BLOCK.search(checked) or credential_marker(checked) or SECRET_NAMES.search(value)
                   or redact(value) != value) else value
 
 
@@ -110,6 +112,29 @@ def _unlisted(text):
     return stem
 
 
+def legal_subject(question):
+    scope = resolve_scope(question)
+    if (scope.get('options') or scope.get('requires_pair') or scope['kind'] not in ('listed', 'company')
+            or len(scope['subjects']) != 1):
+        return ''
+    return full_company_name(scope['subjects'][0])
+
+
+def undated_filing(question, legal):
+    """An unqualified issuer alone permits a check of one earlier annual edition."""
+    name = unicodedata.normalize('NFKC', question).strip()
+    return (legal.endswith('股份有限公司') and
+            re.sub(r'\([0-9]{6}\)$', '', name) == legal)
+
+
+def directory_key(question, query, target, legal):
+    # A bare name, a legal form and an explicitly requested reporting
+    # period can have the same stem and default year. Never mix their leads.
+    if legal:
+        return ('directory', target, legal, undated_filing(question, legal) and not _YEAR.search(query))
+    return ('directory', target)
+
+
 def _target(question, query):
     """Return a single bounded public lookup. An unresolved ambiguity stops here."""
     scope = resolve_scope(question)
@@ -128,6 +153,11 @@ def _target(question, query):
                 selected = shorter
                 scope = resolve_scope(shorter)
     name, code = _identity(selected)
+    legal = full_company_name(selected)
+    if legal and '(' in legal:
+        # Keep the full qualifier, including its boundaries. Never promote
+        # arbitrary parenthesized query text to a company or search operator.
+        name = legal
     industry = not code and (scope['kind'] == 'industry' or is_industry(selected)
                              or name.endswith(('行业', '产业', '市场', '赛道', '制造业')))
     if industry:
@@ -142,11 +172,17 @@ def _target(question, query):
     if not code and re.match(r'^(?:股票|证券)?代码\s*[0-9]{6}$', name):
         code, name = name[-6:], ''
     if (not name and not code or name and not _NAME.fullmatch(name)
+            and not (legal and name == legal and _text(name, 40))
             and not (not industry and not code and sec_sources.candidate(name) and _text(name, 80))
             or code and not re.fullmatch(r'[0-9]{6}', code)):
         return None
     current = datetime.now(_CST).year
     years = _YEAR.findall(question)
+    if undated_filing(question, legal) and (requested := _YEAR.findall(query)):
+        # Stay within the same two annual editions as the undated lookup.
+        if len(set(requested)) != 1 or int(requested[0]) not in (current - 1, current - 2):
+            return None
+        years = requested
     if length := re.search(r'(?:近|过去)([1-5一二两三四五])年', question):
         n = int(length[1]) if length[1].isdigit() else '〇一二三四五'.index(length[1].replace('两', '二'))
         years.extend(str(current - j) for j in range(n, 0, -1))
@@ -423,6 +459,7 @@ def _official(row, source, query, *, topic=None):
     return dict(title=found['title'], url=found['url'], text=text,
                 kind='原文摘录', original_read=True, published=found['published_at'],
                 publisher=found['publisher'], page=page, location=location,
+                **({'issuer_identity': row['issuer_identity']} if row.get('issuer_identity') else {}),
                 content_hash=found['content_hash'], retrieved_at=found['retrieved_at'])
 
 
@@ -439,6 +476,7 @@ class SearchSession:
         self._media = {}
         self.index_events = []
         self._blocked_addresses = set()
+        self._filing_checks = {}
 
     def enable_public_search(self):
         """Only the authorized public joint route opts into external indexes."""
@@ -553,8 +591,13 @@ class SearchSession:
         if target is None:
             return []
         name, code, industry, year = target
+        legal = legal_subject(question) if not industry else ''
+        key_directory = directory_key(question, query, target, legal)
+        latest = undated_filing(question, legal) and not _YEAR.search(query)
         if not industry:
             query = joint_supplement.investment_focus(query)
+        by_name = not code and legal.endswith('股份有限公司') and year < datetime.now(_CST).year
+        period, identifier = year, code or name
         end = monotonic() + _MAX_SECONDS
         turn, calls, results = uuid4().hex, 0, []
         document_reads = set()
@@ -573,13 +616,26 @@ class SearchSession:
             calls += 1
             with metered_request('public-originals', self._visitor, turn, 'search', LIMITS):
                 if directory_only and call is official_request:
-                    label = '官方统计' if industry else '官方披露'
-                    self.index_events.append(f"检索 · {label} · {code or name} · {year} 年")
+                    if args[0] == STOCK_DIRECTORY:
+                        self.index_events.append("检索 · 证券目录 · 未发送企业名称")
+                    else:
+                        label = '官方统计' if industry else '官方披露'
+                        self.index_events.append(f"检索 · {label} · {identifier} · {period} 年")
                 return call(*args, **kwargs)
+
+        def lookup_failure(code):
+            if not scoped or getattr(self, 'seat_lookup_version', None) != 1:
+                return
+            if code == 'official_address':
+                self.seat_lookup_problem = '官方来源地址未通过公网校验'
+            elif code in ('network_error', 'official_http', 'official_incomplete',
+                          'request_deadline_exceeded', 'timeout'):
+                self.seat_lookup_problem = '官方来源未返回完整可读的响应'
 
         def transport(url, **kwargs):
             host = urlsplit(url).hostname
             if host in self._blocked_addresses:
+                lookup_failure('official_address')
                 if scoped:
                     self.index_events.append(f"地址未通过校验 · {host} · 本轮暂停")
                 raise ServiceError('官方来源地址不可用。', code='official_address')
@@ -594,6 +650,7 @@ class SearchSession:
                     document_reads.add(url)
                 return request(official_request, url, **kwargs)
             except ServiceError as exc:
+                lookup_failure(exc.code)
                 if exc.code == 'official_address':
                     self._blocked_addresses.add(host)
                     if scoped:
@@ -620,6 +677,7 @@ class SearchSession:
                     self._failures[key] = exc.code
                     raise
             if key in self._failures:
+                lookup_failure(self._failures[key])
                 raise ServiceError('本轮无法取得该来源。', code=self._failures[key])
             if key not in self._cache:
                 if len(self._cache) + len(self._failures) >= 16:
@@ -698,20 +756,46 @@ class SearchSession:
                 return [dict(r) for r in group.articles[:min(limit, 3)]]
 
         def official_rows():
+            nonlocal period, identifier
             if industry:
                 return search_statistics(capacity or name, year, transport=transport, timeout=remaining())
-            if normalize_issuer(code or name):
-                if year == datetime.now(_CST).year:
+            if by_name:
+                def resolve_listing():
+                    try:
+                        return legal_listing(legal, transport=transport, timeout=remaining())
+                    except ServiceError as exc:
+                        if exc.code != 'issuer_mismatch':
+                            raise
+                        self.index_events.append('证券目录出现同级冲突 · 须确认主体')
+                        return None
+                listing = cached(('issuer-directory', legal), resolve_listing)
+                if not listing:
+                    self.index_events.append('证券目录未找到唯一候选 · 不推测代码')
+                    return []
+                identifier = listing[0]
+                self.index_events.append(f'证券目录候选 · {listing[1]}（{listing[0]}） · 须核对原件全称')
+            else:
+                normalize_issuer(code or name)
+            for period in ([year, year - 1] if latest else [year]):
+                if period == datetime.now(_CST).year:
                     from disclosure_search import search_interim
-                    rows = search_interim(code or name, year, transport=transport, timeout=remaining())
-                    if code and name and any(r['issuer'] != name for r in rows):
-                        raise ServiceError('证券简称与代码未同时匹配。', code='issuer_mismatch')
-                    return rows
-                rows = search_reports(code or name, year, transport=transport, timeout=remaining())
+                    return search_interim(code or name, period, transport=transport, timeout=remaining())
+                if period != year:
+                    self.index_events.append(f'未指定年度 · {year} 年目录为空 · 查阅 {period} 年公告')
+                if by_name:
+                    try:
+                        rows = listing_reports(listing, period, transport=transport, timeout=remaining())
+                    except ServiceError as exc:
+                        if exc.code != 'issuer_mismatch':
+                            raise
+                        self.index_events.append('公告目录不完整或身份不符 · 未采用替代版本')
+                        return []
+                else:
+                    rows = search_reports(code or name, period, transport=transport, timeout=remaining())
+                    if not rows:
+                        rows = search_by_listing(code or name, period, transport=transport, timeout=remaining())
                 if not rows:
-                    rows = search_by_listing(code or name, year, transport=transport, timeout=remaining())
-                if code and name and any(r['issuer'] != name for r in rows):
-                    raise ServiceError('证券简称与代码未同时匹配。', code='issuer_mismatch')
+                    continue
                 # Prefer a small PDF summary only for the same, uncorrected edition.
                 if len(rows) == 2:
                     if rows[0]['published_at'] != rows[1]['published_at'] or any(
@@ -766,7 +850,33 @@ class SearchSession:
                 if sec and '(' in name and not results:
                     return []
             try:
-                rows = [] if foreign or sec else cached(('directory', target), official_rows)
+                rows = [] if foreign or sec else cached(key_directory, official_rows)
+                # Recheck each request, including cache hits. A legal name and
+                # a short name can have an identical stem but different proof requirements.
+                if (code or by_name) and rows:
+                    if (len({(r.get('issuer'),r.get('code'),r.get('year')) for r in rows}) != 1 or any(
+                            code and r.get('code') != code or not r.get('issuer')
+                            or r.get('year') not in ((year,year-1) if latest else (year,))
+                            or name and not legal and r['issuer'] != name
+                            or (scoped or legal) and not r['title'].startswith(r['issuer'] + ' ') for r in rows)):
+                        self.index_events.append('公告主体未通过 · 简称、代码或报告期冲突')
+                        return []
+                    if directory_only and legal and code:
+                        self.index_events.append('按证券代码取得候选 · 法定名称待选读原件核对')
+                    if by_name:
+                        # The public four-field choice omits ticker and edition.
+                        # Preserve only a veto across restarts. A fresh lookup
+                        # and the actual PDF must still pass every check.
+                        from joint_engine import digest
+                        for row in rows:
+                            ref = digest([legal, row['url']])
+                            identity = digest([row.get(k) for k in (
+                                'issuer', 'code', 'year', 'summary', 'expected_sha256',
+                                'title', 'publisher', 'published_at')])
+                            if ((ref not in self._filing_checks and len(self._filing_checks) >= 32)
+                                    or self._filing_checks.setdefault(ref, identity) != identity):
+                                self.index_events.append('公告身份或版本变化 · 未引用')
+                                return []
                 if directory_only:
                     return [dict(r) for r in rows[:2] if original_url(r['url'])]
                 if selected_url is not None:
@@ -790,10 +900,26 @@ class SearchSession:
                         continue
                     try:
                         source = cached(row['url'], lambda: read_official(row))
+                        if (legal or code) and row.get('issuer'):
+                            try:
+                                proof = filing_identity(row, source, legal)
+                            except ServiceError:
+                                self.index_events.append(f"原件主体未通过 · 未引用 · {row['url']}")
+                                continue
+                            self.index_events.append(
+                                f"原件主体核对 · {proof['issuer']}（{proof['code']}） · PDF 第 "
+                                + '、'.join(map(str, proof['pages'])) + ' 页')
+                            # Keep the shared URL cache unmodified. Only this
+                            # subject and this selected edition earned the proof.
+                            row = dict(row, issuer_identity=proof)
                         if row.get('issuer') and '半年度报告' in row['title']:
                             from interim_sources import passages as interim_passages
 
-                            results.extend(interim_passages(row, source, query, min(limit, 3)-len(results)))
+                            batch = interim_passages(row, source, query, min(limit, 3)-len(results))
+                            if row.get('issuer_identity'):
+                                for item in batch:
+                                    item['issuer_identity'] = row['issuer_identity']
+                            results.extend(batch)
                             break
                         if row.get('issuer') and row.get('summary') is False:
                             from joint_professional import directions
@@ -840,7 +966,12 @@ class SearchSession:
                     raise
                 if error.code.startswith(('usage_', 'free_', 'lookup_')) or error.code == 'issuer_mismatch':
                     return [dict(item) for item in results[:min(limit, 3)]]
-            if scoped:
+            if legal or code:
+                from joint_seat_sources import _binding
+                for item in results:
+                    if item.get('issuer_identity'):
+                        item['directory_binding'] = _binding(question, item)
+            if scoped or code and legal:
                 return [dict(item) for item in results[:min(limit, 3)]]
             if public and not results and query not in joint_supplement.EXACT_QUERIES:
                 return articles()

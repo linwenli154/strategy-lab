@@ -86,6 +86,13 @@ def verified(source, target):
     if not (match and scope and not scope[2] and len(resolve_scope(target).get('subjects') or [])==1):
         return False
     name,code,year = match.groups()
-    return (not scope[0] or name==scope[0]) and (not scope[1] or code==scope[1]) and (
+    if 'issuer_identity' in source:
+        from joint_seat_sources import verified as verified_excerpt
+        if not verified_excerpt(source, target):
+            return False
+        name_ok = name == source['issuer_identity']['issuer']
+    else:
+        name_ok = not scope[0] or name == scope[0]
+    return name_ok and (not scope[1] or code==scope[1]) and (
         scope[3]==int(year) and _period(source.get('url'),source.get('published_at'),int(year))
         and bool(_EVENT.search(source.get('excerpt',''))))

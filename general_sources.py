@@ -15,6 +15,7 @@ import general_finance_news as finance_news
 from official_transport import _OfficialDeadline
 from providers import ServiceError, _DeadlineHTTPSConnection, _read_bounded, now
 from reporting import redact
+from subject_labels import REGION
 
 _ROUTES = (
     ('中国新闻网', re.compile(r'https://www\.chinanews\.com\.cn/[a-z]{2,12}/(20[0-9]{2})/([0-9]{2})-([0-9]{2})/[0-9]{6,10}\.shtml')),
@@ -167,13 +168,21 @@ def _mentions(text, name):
     return bool(re.search(escaped, text, re.I))
 
 
-def _domestic(target, text):
+_GEOGRAPHY = re.compile(REGION + r'|国外')
+_LOCAL_AREA = frozenset('境内 华东 华西 华南 华北 华中 西南 西北 东北 长三角 珠三角 大湾区 香港 澳门 台湾'.split())
+
+
+def _domestic(target, text, *, regional=False):
     # Foreign peer examples in an otherwise domestic article cannot stand
     # alone as evidence for the domestic market.
     if not (re.search('中国|全国|国内', target) and re.search('行业|产业|市场|赛道', target)):
         return True
-    return (not re.search('美国|德国|韩国|法国|日本|英国|印度|海外|欧洲|全球|国外', text)
-            or bool(re.search('中国|我国|国内|全国|本土', text)))
+    if not regional:
+        return (not re.search('美国|德国|韩国|法国|日本|英国|印度|海外|欧洲|全球|国外', text)
+                or bool(re.search('中国|我国|国内|全国|本土', text)))
+    if re.search('中国|我国', text):
+        return True
+    return all(m[0] in _LOCAL_AREA or m[0] in ('国内', '全国') for m in _GEOGRAPHY.finditer(text))
 
 
 def _binding(name, url, title, published, location, excerpt, original):
@@ -181,7 +190,88 @@ def _binding(name, url, title, published, location, excerpt, original):
     return digest(['media-1', name, url, title, published, location, excerpt, original])
 
 
-def parse_article(url, html_bytes, target, focus='', *, seat=False):
+def _seat_original(target, name, url, title, publisher, day, paragraphs, raw, terms, *, regional=False):
+    """Apply the same body and reporting-period checks to fixed publisher fallbacks."""
+    import joint_public_article as public
+    import joint_public_period as period
+    from joint_search import _CST
+
+    today = datetime.now(_CST).date()
+    words = public._directions(terms, name)
+    limit = 118 if publisher == '每日经济新闻' else 210
+    best = None
+    for i, paragraph in enumerate(paragraphs[:240], 1):
+        if not words or len(paragraph) > 32_000 or not _plain(paragraph) or not public._plain(paragraph):
+            continue
+        options = [(paragraph, '')] if len(paragraph) <= limit else public._long(paragraph, name, limit=limit)
+        for part, span in options:
+            if not 24 <= len(part) <= limit or not _mentions(part, name):
+                continue
+            if regional and not _domestic(target, part, regional=True):
+                continue
+            hits = [w for w in words if public._relevant(part, name, w, target, single=bool(span))]
+            if not hits or best and best[0] >= len(hits):
+                continue
+            try:
+                ok, year = period.match(day.isoformat(), target, title, part, today)
+            except ValueError:
+                return None
+            if ok:
+                best = len(hits), part, hits[0], f'公开报道 · 正文第{i}段' + span, year
+    if not best:
+        return None
+    _, excerpt, term, location, year = best
+    if year:
+        location += f' · 报告期{year}年'
+    published, original = day.isoformat(), sha256(raw).hexdigest()
+    binding = _media_direction(target, name, url, title, published, location, excerpt, original, term)
+    return dict(title=title, url=url, text=excerpt, kind='原文摘录', original_read=True,
+                published=published, publisher=publisher, page=None, location=location,
+                content_hash=original, retrieved_at=now(), article_binding=binding)
+
+
+def _media_direction(target, name, url, title, published, location, excerpt, original, term):
+    from joint_engine import digest
+    return dict(version="publisher-v2", term=term, digest=digest([
+        "publisher-v2", target, term, _binding(name, url, title, published, location, excerpt, original)]))
+
+
+def _seat_media_name(target):
+    from joint_seat_sources import topic_for
+    from joint_search import _target
+    return '' if (_target(target, '') or ('', ''))[1] else topic_for(target)
+
+
+def _verified_direction(s, target, publisher, day):
+    import joint_public_article as public
+    import joint_public_period as period
+    from joint_search import _CST
+    from joint_engine import digest
+
+    try:
+        name, term = _seat_media_name(target), s['article_binding']['term']
+        excerpt, title, location = s['excerpt'], s['title'], s['location']
+        if not (name and public._word(term) and _plain(title) and 0 < len(title) <= 100
+                and _plain(excerpt) and public._plain(excerpt) and _mentions(excerpt, name)
+                and 24 <= len(excerpt) <= (118 if publisher == '每日经济新闻' else 210)
+                and public._relevant(excerpt, name, term, target, single="句" in location)):
+            return False
+        ok, year = period.match(day.isoformat(), target, title, excerpt, datetime.now(_CST).date())
+        suffix = f' · 报告期{year}年' if year else ''
+        return bool(ok and s['original_read'] is True and s['kind'] == '原文摘录'
+                    and s['text'] == excerpt and s['publisher'] == publisher and s['retrieved_at']
+                    and not s.get('directory_binding') and s['published_at'] == day.isoformat()
+                    and re.fullmatch(r'公开报道 · 正文第[1-9]\d{0,2}段(?:第[1-9]\d{0,3}(?:–[1-9]\d{0,3})?句)?'
+                                     + suffix, location)
+                    and re.fullmatch('[a-f0-9]{64}', s['original_hash'])
+                    and s['content_hash'] == digest([s['url'], excerpt])
+                    and s['article_binding'] == _media_direction(
+                        target, name, s['url'], title, s['published_at'], location, excerpt, s['original_hash'], term))
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def parse_article(url, html_bytes, target, focus='', *, seat=False, grounded=(), directional=False, regional=False):
     from html import unescape
     from joint_engine import clean
 
@@ -189,7 +279,10 @@ def parse_article(url, html_bytes, target, focus='', *, seat=False):
     if not route or not isinstance(html_bytes, bytes) or len(html_bytes) > _LIMIT:
         return None
     publisher, day = route
-    name = seat_scope(target, day) if seat else _scope(target, day)
+    if directional:
+        name = _seat_media_name(target) if seat and grounded else ''
+    else:
+        name = seat_scope(target, day) if seat else _scope(target, day)
     if not name:
         return None
     try:
@@ -206,6 +299,11 @@ def parse_article(url, html_bytes, target, focus='', *, seat=False):
         return None
     if not title or not _plain(title):
         return None
+    if directional:
+        if len(unescape(title_tag[1]).split('_新闻频道')[0].removesuffix('-中新网').strip()) > 100:
+            return None
+        return _seat_original(target, name, url, title, publisher, day, reader.paragraphs, html_bytes, grounded,
+                              regional=regional)
     words = set(re.findall(r'研发|技术|风险|销售|产量|客户|海外|价格|订单|市场|应用|成本|出口|竞争|投资|规模|产品|政策|利润|业务|商业化', focus))
     if seat:
         from joint_seat_sources import _focus
@@ -233,6 +331,11 @@ def parse_article(url, html_bytes, target, focus='', *, seat=False):
         if not _domestic(target, part) or len(part) < 24 or not _mentions(title + ' ' + part, name):
             continue
         score = 5*hit + sum(w in part for w in words) + min(2, len(part) // 45)
+        if seat and grounded:
+            # Among paragraphs that mention the subject, prefer the seat's
+            # actual direction to a longer but generic paragraph. A title
+            # match alone is never allowed to overrule an in-body subject.
+            score = (hit, sum(w in part for w in grounded), score)
         hits.append((score, -i, part))
     if not hits:
         return None
@@ -254,8 +357,11 @@ def verified(s, target):
     url = s.get('url')
     route = _route(url)
     if not route:
-        return False
+        from joint_public_article import verified as public_verified
+        return public_verified(s, target)
     publisher, published = route
+    if isinstance(s.get('article_binding'), dict):
+        return _verified_direction(s, target, publisher, published)
     name = _scope(target, published)
     text, title = s.get('excerpt'), s.get('title')
     original, location = s.get('original_hash'), s.get('location')

@@ -6,7 +6,12 @@ Only public index data and unmodified original bytes are cached for this turn.
 """
 from hashlib import sha256
 import re
+import socket
+from queue import Empty, Queue
+from threading import BoundedSemaphore, Thread
 from time import monotonic
+from typing import NamedTuple
+from unicodedata import normalize
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -14,6 +19,12 @@ import general_discovery as media
 import general_finance_news as finance
 import general_sources as originals
 import joint_search as search
+import joint_public_index as public_index
+import joint_public_reports as public_reports
+import joint_public_scholar as public_scholar
+import joint_public_article as article
+import joint_query_intent as intent
+from original_locator import filing_time_valid
 from providers import ServiceError
 from subject_labels import _SECTORS
 
@@ -161,27 +172,66 @@ def normalized_question(text):
 def topic_for(question):
     """Return a short public entity or noun phrase, never an unconstrained query."""
     text = search._text(question, 2048)
-    if not text or _PRIVATE.search(text) or search._UNSAFE.search(text):
+    if not text or _PRIVATE.search(intent.check_text(text)) or search._UNSAFE.search(text):
         return ''
     text = normalized_question(text)
     scope = search.resolve_scope(text)
     if (scope.get('options') or scope.get('requires_pair') or scope['kind'] == 'materials'
             or len(scope.get('subjects') or []) > 1):
         return ''
+    legal = search.legal_subject(text)
+    if legal and '(' in legal:
+        # Preserve the parentheses in the subject and in original matching.
+        # Only the separated words are allowed into a public text query.
+        flat = legal.replace('(', '').replace(')', '')
+        if (not media._public_name(flat) or not intent.terms(flat) or _UNRESOLVED.search(flat)
+                or _PRIVATE.search(flat) or _PRIVATE_NOUN.search(flat) or search._UNSAFE.search(flat)):
+            return ''
+        lookup = search._target(text, '')
+        if lookup and lookup[0] == legal and (lookup[1] or not re.search(r'\d{6}', text)):
+            return legal
+        return ''
     # A legal stock code can be a public lookup by itself. It may only be
     # used with the official directory, with exact name matching if supplied.
     if re.search(r'(?<!\d)\d{6}(?!\d)', text):
         ticker = search._target(text, '')
         if ticker and ticker[1]:
+            if (re.fullmatch(r'\*ST[A-Za-z\u3400-\u9fff·-]{1,9}', ticker[0])
+                    and media._public_name(ticker[0][1:]) and intent.terms(ticker[0][1:])):
+                return ticker[0]
             return media._public_name(ticker[0]) if ticker[0] else ticker[1]
         return ''
+    guarded = intent.check_text(text)
+    if legal.endswith('股份有限公司'):
+        # An explicit legal name may contain words like 开发. Do not let
+        # the conversational "open a shop" rule below extract a fragment.
+        lookup = search._target(text, '')
+        if (not lookup or _UNRESOLVED.search(legal) or _PRIVATE_NOUN.search(guarded)
+                or _ENGLISH_PRIVATE.search(guarded) or not intent.terms(lookup[0])):
+            return ''
+        return media._public_name(lookup[0])
+    if (not _ENGLISH_PRIVATE.search(guarded) and not _PRIVATE_NOUN.search(guarded)
+            and (subject := intent.english_subject(text))):
+        return subject
     shop = re.search(r'(?:开办|开设|开|经营)(?:[一二两三四五六七八九十\d]+家)?'
                      r'([\u3400-\u9fff]{1,8}?(?:店|馆|餐厅|超市|工厂|公司))(?=[,，。?？!！\s]|$)', text)
     stem = shop[1] if shop else _END.split(_INTRO.sub('', text), 1)[0].strip()
+    # Strip only an explicit question frame and keep the analytical dimension
+    # in the original model prompt, separate from the public subject anchor.
+    measured = re.fullmatch(r"(?:如何|怎样|怎么)(?:衡量|测量|测算|估算|评价|评估)(.{2,24})", stem)
+    if measured:
+        stem = measured[1].partition("的")[0].strip()
+    if "的" in stem and intent.english_name(stem.partition("的")[0].strip()):
+        stem = stem.partition("的")[0].strip()
     if not stem or _UNRESOLVED.search(stem):
         return ''
     # Use the same canonical issuer/industry that the public original verifier
     # expects. A general question can have a broad topic but no legal issuer.
+    if not _ENGLISH_PRIVATE.search(guarded) and not _PRIVATE_NOUN.search(guarded):
+        if intent.special_subject(stem) and intent.terms(stem):
+            return stem
+        if organization := intent.english_name(stem):
+            return organization
     resolved = search._target(stem, '')
     if not resolved or resolved[1]:
         return ''
@@ -195,15 +245,26 @@ def topic_for(question):
 def _keyword_text(keywords, *, searcher=None):
     if isinstance(keywords, (tuple, list)):
         keywords = ' '.join(t[:120] for t in keywords[:8] if isinstance(t, str))
-    if (not isinstance(keywords, str) or _PRIVATE.search(keywords)
-            or search._UNSAFE.search(keywords)
-            or getattr(searcher, 'seat_recovery_version', None) == 1 and _ENGLISH_PRIVATE.search(keywords)
-            or re.search(r'(?i)机密|保密|密码|密钥|令牌|api.?key|sk-|bearer|\d{7,}',keywords)):
+    if not isinstance(keywords, str):
+        return ''
+    guarded = intent.check_text(keywords)
+    if (_PRIVATE.search(guarded) or search._UNSAFE.search(keywords)
+            or getattr(searcher, 'seat_recovery_version', None) == 1 and _ENGLISH_PRIVATE.search(guarded)
+            or re.search(r'(?i)机密|保密|密码|密钥|令牌|api.?key|sk-|bearer|\d{7,}',guarded)):
         return ''
     return keywords[:500]
 
 
 def _focus(keywords, *, searcher=None, events=None):
+    if getattr(searcher, "seat_public_intent", False) is True:
+        words = intent.terms(keywords)
+        text = intent.check_text(" ".join(words))
+        if not words or any(p.search(text) for p in (_PRIVATE, _PRIVATE_NOUN, _ENGLISH_PRIVATE,
+                                                     search._UNSAFE)):
+            if events is not None:
+                events.append("拦截检索式 · 涉及敏感内容、长度或格式不合规 · 未外发")
+            return ()
+        return words
     text = re.sub(r'替代(?:解释|假设|论证)', ' ', _keyword_text(keywords, searcher=searcher))
     if _PRIVATE_NOUN.search(text):
         return ()
@@ -298,7 +359,7 @@ def _requester(searcher):
     turn = uuid4().hex
     end, calls = monotonic() + search._MAX_SECONDS, 0
 
-    def request(func, *args, event=''):
+    def metered(func, args, event):
         nonlocal calls
         left = end - monotonic()
         if left < 0.05 or calls >= search.LIMITS['max_search_calls']:
@@ -309,6 +370,22 @@ def _requester(searcher):
                 searcher.index_events.append(event)
             return func(*args, timeout=min(8, left))
 
+    def request(func, *args, event=''):
+        if (not getattr(searcher, "seat_read_recovery", False)
+                or func not in (originals.read_article, media._index, public_index.fetch, public_reports.lookup,
+                                 public_scholar.lookup, article.read)):
+            return metered(func, args, event)
+        from joint_recovery import read_public
+
+        # Retry only this idempotent public GET, inside the same time window.
+        # Each actual dispatch (including a retry) uses the original meter.
+        attempts = 0
+        def once():
+            nonlocal attempts
+            attempts += 1
+            return metered(func, args, event if attempts == 1 else "自动重读 · " + event)
+        return read_public(once)
+
     return request
 
 
@@ -316,27 +393,46 @@ def _key(target, keywords, leads):
     # Different reviewers can share a normalized topic while receiving
     # different editions or orderings during a live index update.
     from joint_engine import digest
+    raw = keywords if type(keywords) is str else _keyword_text(keywords)
     return (sha256(target.encode('utf-8')).hexdigest(),
-            sha256(_keyword_text(keywords).encode('utf-8')).hexdigest(), digest(leads))
+            sha256(raw.encode('utf-8')).hexdigest(), digest(leads))
 
 
-def _directory(searcher, target, name, focus):
-    """Reuse the trusted directory. Never forward a hypothetical as an issuer."""
-    scope = search._target(target, '')
+def _official_route(target, name, focus, cache):
+    """Decide eligibility once for both anonymous admission and directory use."""
+    scope = search._target(target, focus)
     if not scope:
-        return []
+        return None
     company, ticker, industry, _ = scope
     if name != (company or ticker):
-        return []
+        return None
+    legal = search.legal_subject(target) if not industry else ''
+    key = search.directory_key(target, focus, scope, legal)
+    if not ticker and not industry and not legal.endswith('股份有限公司'):
+        try:
+            search.normalize_issuer(company)
+        except ServiceError:
+            # A legal name can still use the public index. An inapplicable
+            # issuer directory is not a failed transport or a restart hazard.
+            return None
     parsed = search.resolve_scope(target)
     explicit = (parsed['kind'] == 'company' and parsed['origin'] == 'explicit'
                 or industry and (re.search('行业|产业|赛道|统计公报|产量', target)
                                  or search.industry_sources.nbs_topic(name)))
-    if not ticker and not explicit and ('directory', scope) not in searcher._cache:
+    if not ticker and not explicit and key not in cache:
+        return None
+    return scope, key
+
+
+def _directory(searcher, target, name, focus):
+    """Reuse the trusted directory. Never forward a hypothetical as an issuer."""
+    chosen = _official_route(target, name, focus, searcher._cache)
+    if not chosen:
         return []
-    if (company, target) in searcher._media and ('directory', scope) not in searcher._cache:
+    (company, _, _, _), key = chosen
+    if (company, target) in searcher._media and key not in searcher._cache:
         return []
-    if ('directory', scope) in searcher._cache:
+    if key in searcher._cache:
         searcher.index_events.append(f"本轮索引复用 · 官方目录 · {name}")
     rows = searcher(target, focus or '主营业务', directory_only=True)
     return [dict(title=r['title'], url=r['url'], publisher=r['publisher'], published=r['published_at'])
@@ -345,30 +441,201 @@ def _directory(searcher, target, name, focus):
 
 def _binding(target, row):
     from joint_engine import digest, clean
-    return digest(['public-directory-v1', search._target(target, ''), row['url'],
-                   clean(row['title'], 100), clean(row['publisher'], 60),
-                   row.get('published_at') or row.get('published'), clean(row['location'], 90),
-                   clean(row['text'], 550), row.get('original_hash') or row['content_hash']])
+    values = [search._target(target, ''), row['url'],
+              clean(row['title'], 100), clean(row['publisher'], 60),
+              row.get('published_at') or row.get('published'), clean(row['location'], 90),
+              clean(row['text'], 550), row.get('original_hash') or row['content_hash']]
+    if 'issuer_identity' in row:
+        return digest(['public-filing-v2', search.legal_subject(target), *values,
+                       row['issuer_identity'], row['retrieved_at']])
+    return digest(['public-directory-v1', *values])
 
 
-def verified(row, target):
+def _filing_bound(row, target, subject):
+    """Only a document-level proof may bridge a legal name and a different stock name."""
+    proof = row.get('issuer_identity')
+    legal = search.legal_subject(target)
+    if (row.get('publisher') != '巨潮资讯网'
+            or not row['url'].startswith('https://static.cninfo.com.cn/finalpage/' + row['published_at'] + '/')):
+        return False
+    if not filing_time_valid(row['published_at'], row['retrieved_at']):
+        return False
+    if 'issuer_identity' not in row:
+        return not legal
+    if not isinstance(proof, dict) or set(proof) != {'legal', 'issuer', 'code', 'year', 'title', 'pages'}:
+        return False
+    issuer, code, pages = (proof.get(k) for k in ('issuer', 'code', 'pages'))
+    if (not isinstance(issuer, str) or not re.fullmatch(r'\*?[A-Za-z0-9\u3400-\u9fff·-]{2,12}', issuer)
+            or not isinstance(code, str) or not re.fullmatch(r'[0-9]{6}', code)
+            or not isinstance(pages, list) or not 1 <= len(pages) <= 3 or pages[0] != 1
+            or not all(type(n) is int and 1 <= n <= 12 for n in pages) or pages != sorted(set(pages))):
+        return False
+    title = row['title'].replace(f'{issuer}（{code}） ', issuer + ' ', 1)
+    year = proof.get('year')
+    if (not isinstance(proof.get('legal'), str) or type(year) is not int
+            or not re.match(re.escape(issuer) + rf' +{year} *年', title)):
+        return False
+    selected = search._target(target, str(year))
+    if not selected or selected[3] != year or proof.get('title') != title:
+        return False
+    if legal and proof.get('legal') != legal:
+        return False
+    if subject[1]:
+        return code == subject[1] and (bool(legal) or not subject[0] or issuer == subject[0])
+    return issuer == subject[0] or legal.endswith('股份有限公司')
+
+
+class _IssuerScope(NamedTuple):
+    target: str
+    issuer: str
+    reason: str
+    offline: bool = False
+
+
+# Source instructions are vetoes, not a list of allowed subjects or directions.
+_OFFLINE = re.compile(
+    r'(?:无需|不(?:要|得|准|用|允许|能|可|需|必)?|禁止|严禁|勿)(?:再|主动)?'
+    r'(?:使用|进行|接入|访问|搜索|查询|检索)?(?:联网|上网|互联网|外部网站|在线检索|在线搜索|网络检索|网络搜索)'
+    r'|(?:只|仅|限).{0,10}(?:离线|本地|上传资料|已有资料)|offline.only|(?:do.not|never|don.t).(?:browse|search.online)'
+    r'|(?:no|without).(?:internet|network|web.search)', re.I)
+_FILING_SOURCE = r'(?:公告|披露|年报|财报|季报|中报|(?:年度|季度|财务|中期|定期|临时)报告|报告原文|交易所|巨潮|法定文件|官方)'
+_DISCLOSURES_ONLY = re.compile(
+    r'(?:只|仅|限于|限用|限查|限定|唯一|不得超出|不超出|来源限|资料限|数据源限|范围限).{0,18}' + _FILING_SOURCE
+    + r'|' + _FILING_SOURCE + r'.{0,8}(?:为限|为唯一|以外.{0,8}(?:禁用|不|勿|禁止))'
+    r'|(?:不要|不准|禁止|不用|不使用|不得|排除|勿|不查|不采|不引).{0,12}(?:联网|搜索|新闻|媒体|第三方|网页|外部|其他(?:来源|资料|信息))'
+    r'|(?:only|exclusively).{0,24}(?:filings?|annual reports?|disclosures?|official)'
+    r'|(?:filings?|annual reports?|disclosures?).{0,12}(?:only|exclusively)'
+    r'|(?:no|without|avoid|do not).{0,12}(?:web|news|media|third.party|external)', re.I)
+_FINANCIAL = re.compile(
+    r'公告|披露|年报|半年报|中报|季报|财报|财务|报表|营收|收入|利润|盈利|毛利|净利|现金流|负债|净资产|'
+    r'资产总计|总资产|权益合计|每股收益|应收|应付|存货|周转率|周转天数|研发投入|资本开支|折旧|摊销|'
+    r'营业成本|营业总成本|费用|资本支出|归母|扣非|净额|股东权益|市盈率|分红|'
+    r'(?<![a-z])(?:financials?|earnings|revenues?|profits?|margins?|ebit(?:da)?|eps|roe|roa|roic|debt|assets?|'
+    r'cash\s*flows?|balance sheets?|annual reports?|capex|filings?)(?![a-z])', re.I)
+
+
+def _only(text):
+    text = re.sub(r'\s+', ' ', normalize('NFKC', text))
+    return _DISCLOSURES_ONLY.search(text) or _DISCLOSURES_ONLY.search(text.replace(' ', ''))
+
+
+def issuer_scope(run):
+    """Derive a non-transferable gate locally. No question or source text goes into the session."""
+    j = run['joint']
+    if not all(type(j.get(k)) is int and j[k] == 1 for k in
+               ('seat_issuer_version', 'seat_loop_version', 'seat_intent_version', 'loop_commercial')):
+        return None
+    target = j.get('target', '')
+    question = normalize('NFKC', run.get('question') or '')
+    if _OFFLINE.search(question) or _OFFLINE.search(re.sub(r'\s+', '', question)):
+        return _IssuerScope(target, '', '用户要求离线处理', offline=True)
+    if _only(question):
+        return _IssuerScope(target, '', '用户限定披露来源')
+    if not re.search(r'[0-9]{6}', target):
+        return None
+    subject = search._target(target, '')
+    if not subject or not subject[1]:
+        return None
+    name, code = subject[:2]
+    legal = search.legal_subject(target)
+    if not name or (legal or name) not in question or name.isdigit():
+        return _IssuerScope(target, '', '未提供可确认的企业名称')
+    if (intent.protected(question) or _PRIVATE.search(intent.check_text(question))
+            or _PRIVATE_NOUN.search(intent.check_text(question)) or _ENGLISH_PRIVATE.search(intent.check_text(question))
+            or _UNRESOLVED.search(name) or set(re.findall(r'\d{6}', question)) - {code}):
+        return _IssuerScope(target, '', '研究主体或资料范围待核对')
+    if not legal:
+        # A short name must also match the in-scope, code-checked announcement below.
+        return _IssuerScope(target, name, '')
+    issuers = {s['issuer_identity']['issuer'] for s in run.get('sources', ())
+               if isinstance(s, dict) and s.get('issuer_identity') and s.get('directory_binding')
+               and verified(s, target)}
+    if len(issuers) != 1:
+        return _IssuerScope(target, '', '法定全称须先由选读的披露原件核实')
+    return _IssuerScope(target, issuers.pop(), '')
+
+
+def _issuer_limit(scope, target, terms, leads):
+    """A fresh official match and the original direction are necessary on every lookup."""
+    if not scope or scope.target != target:
+        return '未开通本轮公开扩查'
+    if scope.reason:
+        return scope.reason
+    text = ' '.join(terms)
+    if (not text or _only(text) or _OFFLINE.search(text) or _FINANCIAL.search(text)
+            or _FINANCIAL.search(text.replace(' ', '')) or re.search(_FILING_SOURCE, text)):
+        return '披露或财务方向'
+    exact, facets = intent.scoped(topic_for(target).removeprefix('*'), terms)
+    if not exact or not facets or re.search(r'\d{6}', re.sub(r'[\W_]+', '', exact)):
+        return '检索式含代码或未取得独立方向'
+    # _directory only emits a lead after validating its code and year.
+    # Recheck the public metadata when the selected row is linked back to that packet.
+    official = [r for r in leads if _safe_lead(r) and search.original_url(r['url'])]
+    if not official or any(r['publisher'] != '巨潮资讯网' or not r['title'].startswith(scope.issuer + ' ')
+                           or not r['url'].startswith('https://static.cninfo.com.cn/finalpage/' + r['published'] + '/')
+                           for r in official):
+        return '本次公告目录未确认证券与名称'
+    return ''
+
+
+def _issuer_article(row, target, scope, leads, query):
+    """A public excerpt is qualitative context. It cannot establish an issuer or a filing."""
+    _, terms = _route_terms(intent.terms(query))
+    if _issuer_limit(scope, target, terms, leads):
+        return False
+    name, code = topic_for(target), search._target(target, '')[1]
+    _, facets = intent.scoped(name.removeprefix('*'), terms)
+    binding = row.get('article_binding')
+    if (not isinstance(binding, dict) or binding.get('version') not in (2, 3)
+            or not any(_safe_lead(r) and article._candidate(r) and r['url'] == row['url'] for r in leads)):
+        return False
+    # Two seats may cite the very same bytes for different questions. The
+    # original binding remains immutable. Verify this seat's term in place.
+    text, split = row['excerpt'], binding['split']
+    single = binding['page'] is not None or '句' in row['location']
+    if not any(article._relevant(text, name, word, target, single=single)
+               and (not split or article._bridge(text[:split], text[split+1:], name, word))
+               for word in article._directions(facets, name)):
+        return False
+    legal = search.legal_subject(target)
+    for raw in (row['excerpt'], binding.get('full_title', row['title'])):
+        ref = re.sub(r'\s+', '', normalize('NFKC', raw))
+        if set(re.findall(r'(?<!\d)[036489]\d{5}(?!\d)', ref)) - {code}:
+            return False
+        # Treat the verified legal form as a whole before checking suffixes.
+        if legal:
+            ref = ref.replace(legal, name)
+        if re.search(re.escape(name) + r'(?:的?\(?(?:下属|旗下|控股|全资|参股|合资)?'
+                     r'(?:子公司|母公司|关联方|关联公司|分公司)|[\u3400-\u9fff]{0,10}有限公司)', ref):
+            return False
+    return True
+
+
+def verified(row, target, *, issuer=None, leads=(), query=''):
     """Check stored media and official excerpts after engine._source."""
     from joint_professional import _sources
     if not topic_for(target) or not isinstance(row, dict):
         return False
     if not next(_sources({'joint':{'target':target}, 'sources':[row]}), None):
         return False
-    if originals.accepts_url(row.get('url')):
-        return originals.verified(row, target)
+    subject = search._target(target, '')
+    if row.get("article_binding") or originals.accepts_url(row.get('url')):
+        return bool('issuer_identity' not in row and not (issuer and issuer.reason)
+                    and originals.verified(row, target)
+                    and (not (subject and subject[1]) or _issuer_article(row, target, issuer, leads, query)))
     if (not search.original_url(row.get('url')) or not row.get('retrieved_at')
             or not all(isinstance(row.get(k), str) and row[k] for k in
                        ('published_at', 'location', 'title', 'publisher', 'text'))):
         return False
-    subject = search._target(target, '')
     if not subject:
         return False
     if 'directory_binding' in row:
+        if ((subject[1] or 'issuer_identity' in row or search.legal_subject(target))
+                and not _filing_bound(row, target, subject)):
+            return False
         return bool(row['directory_binding'] == _binding(target, row))
+    if 'issuer_identity' in row:
+        return False
     # Earlier verified runs predate the marker. Only reuse their originals
     # when issuer/period or industry metric can be checked in the excerpt.
     from joint_factcheck import _source
@@ -393,18 +660,315 @@ def _restore_channel(selected, common):
     return ''
 
 
-def discover(searcher, target, keywords, *, _restore=()):
+def _remember(searcher, target, keywords, found):
+    key = _key(target, keywords, found)
+    if key not in searcher._seat_choices and len(searcher._seat_choices) >= 32:
+        searcher._seat_choices.pop(next(iter(searcher._seat_choices)))
+    searcher._seat_choices[key] = [dict(r) for r in found]
+    return found
+
+
+_SOURCES = {"学术库": "scholar", "世行库": "worldbank"}
+_DIRECT = {"央视库": "cctv", "中新库": "cns"}
+_REDIRECTS = (301, 302, 303, 307, 308)
+_LABELS = {"bing": "公开网页索引", "scholar": "开放论文目录", "worldbank": "世行报告目录"}
+_UNREACHABLE = object()
+_DNS_SLOTS = BoundedSemaphore(16)
+
+
+def _directory_resolve(host):
+    return socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+
+
+def _publisher_subject(target):
+    # The name-only publisher readers cannot establish a ticker binding.
+    if re.search(r'(?<!\d)\d{6}(?!\d)', target) or (search._target(target, '') or ('', ''))[1]:
+        return False
+    name = topic_for(target)
+    return bool(name and media._public_name(name) and len(name) <= 25)
+
+
+def offer_publishers(run):
+    j = run["joint"]
+    question = run.get("question") or ""
+    return (j.get("seat_direct_version") == 1 and j.get("seat_lookup_version") == 1
+            and not _only(question) and not _OFFLINE.search(question)
+            and _publisher_subject(j.get("target", "")))
+
+
+def _initial_hosts(target, restricted):
+    """Fixed directory hosts only. No prompt, term, document URL or credential."""
+    from stat_search import _ANNUAL, POSTAL_INDEX, POSTAL_METRICS
+
+    route = _official_route(target, topic_for(target), '', ())
+    subject = route[0] if route else None
+    if re.search(r'(?<!\d)\d{6}(?!\d)', target):
+        # A code-bound study always needs the disclosure directory first.
+        return (urlsplit(search.STOCK_DIRECTORY).hostname,) if subject and subject[1] else ()
+    hosts = [] if restricted else [public_index._HOST, public_reports._HOST, public_scholar._HOST]
+    if not restricted and _publisher_subject(target):
+        hosts.extend(media._INDEXES[key][0] for key in _DIRECT.values())
+    if subject and subject[2] and not search.world_indicators.regional(subject[0]):
+        hosts.append(urlsplit(_ANNUAL).hostname)
+        if subject[0] in POSTAL_METRICS:
+            hosts.append(urlsplit(POSTAL_INDEX).hostname)
+    elif subject and not subject[2]:
+        hosts.append(urlsplit(search.STOCK_DIRECTORY).hostname)
+    return tuple(hosts)
+
+
+def directory_notice(run, *, timeout=3):
+    """Cheap negative check *before* buying six planning calls.
+
+    A clean lookup grants no network access. The transport must resolve again,
+    check every address and its peer, verify TLS and meter the actual request.
+    Bound outstanding resolver work even if the OS resolver hangs.
+    """
+    question = normalize('NFKC', run.get('question') or '')
+    if _OFFLINE.search(question) or _OFFLINE.search(re.sub(r'\s+', '', question)):
+        return '问题要求离线处理，未联网或调用模型。可使用本地研究。'
+    hosts = _initial_hosts(run['joint']['target'], bool(_only(question)))
+    if not hosts:
+        return '当前资料范围没有适用的公开目录，未调用模型。'
+    busy = '暂时无法完成公开目录地址检查，未调用模型。请稍后重试。'
+    results = Queue()
+    deadline = monotonic() + timeout
+
+    def probe(host):
+        valid = False
+        try:
+            rows = _directory_resolve(host)
+            valid = bool(rows) and all(
+                family in (socket.AF_INET, socket.AF_INET6) and kind == socket.SOCK_STREAM
+                and article._checked_ip(address) for family, kind, _, _, address in rows
+            )
+        except (OSError, ServiceError):
+            pass
+        finally:
+            _DNS_SLOTS.release()
+            results.put(valid)
+
+    # One stalled resolver must not hide a usable independent directory.
+    started = 0
+    for host in hosts:
+        if not _DNS_SLOTS.acquire(blocking=False):
+            break
+        try:
+            Thread(target=probe, args=(host,), daemon=True, name="public-directory-check").start()
+            started += 1
+        except RuntimeError:
+            _DNS_SLOTS.release()
+            break
+    try:
+        for _ in range(started):
+            if results.get(timeout=max(0, deadline - monotonic())):
+                return ''
+    except Empty:
+        return busy
+    if started != len(hosts):
+        return busy
+    return '研究服务器未能为可用目录核实公网地址。未调用模型，请稍后重试。'
+
+
+def _route_terms(terms, searcher=None):
+    # A separate leading control token is never part of the evidence test.
+    if terms and getattr(searcher, 'seat_direct_version', None) == 1:
+        if any(t in _DIRECT or t in _SOURCES for t in terms[1:]):
+            return "bing", ()
+        if terms[0] in _DIRECT:
+            return _DIRECT[terms[0]], terms[1:]
+    if terms and terms[0] in _SOURCES:
+        return _SOURCES[terms[0]], terms[1:]
+    return "bing", terms
+
+
+def _public_query(searcher, target, name, terms):
+    """Keep the research jurisdiction on the wire, outside the evidence facets.
+
+    The domestic statistical directory uses a shorter noun. Only recover the
+    exact jurisdiction stripped from a single industry by _industry_name.
+    Reopening an older study must still recheck its original query.
+    """
+    anchor = name.removeprefix('*')
+    if getattr(searcher, "seat_lookup_version", None) == 1:
+        scope = search.resolve_scope(target)
+        subjects = scope.get('subjects') or []
+        if scope['kind'] == 'industry' and len(subjects) == 1:
+            label = subjects[0]
+            region = next((p for p in ('中国', '全国', '国内') if label.startswith(p)), '')
+            local = search._industry_name(label.removesuffix('市场').removesuffix('赛道').removesuffix('产业链'))
+            if not label.startswith(region + name) and search._ALIASES.get(local) != name:
+                region = ''
+            if region:
+                anchor = region + name
+                if search._ALIASES.get(local) != name:
+                    local = name
+                # Ignore repeated whole subject labels, including the model's
+                # spaced version. Never strip a qualifier from a direction.
+                parts = tuple(t for t in terms if t not in (region, name, anchor, label, local, region + local))
+                if parts and parts[0].startswith(name):
+                    parts = (parts[0][len(name):], *parts[1:])
+                if not parts:
+                    return anchor, ()
+                terms = parts
+    return intent.scoped(anchor, terms)
+
+
+def _lookup_issue(searcher, reason):
+    if getattr(searcher, "seat_lookup_version", None) == 1:
+        searcher.seat_lookup_problem = reason
+
+
+def _lookup_source(searcher, request, name, scoped, facets, restore, source):
+    """Only pre-response transport failures allow a separate directory attempt."""
+    events = searcher.index_events
+    channel = _LABELS[source]
+    module = {"bing": public_index, "scholar": public_scholar, "worldbank": public_reports}[source]
+    fetch = public_index.fetch if source == "bing" else module.lookup
+    if channel in searcher._seat_denials:
+        _lookup_issue(searcher, "目录限制访问或响应异常，本轮已暂停查阅")
+        events.append("本轮该目录暂停查阅 · " + channel)
+        return None
+    if module._HOST in searcher._blocked_addresses:
+        _lookup_issue(searcher, "检索地址未通过公网校验，未取得目录")
+        events.append("地址未通过校验 · " + channel + " · 本轮暂停")
+        return _UNREACHABLE
+    key = (fetch, (scoped,))
+    pages = searcher._seat_indexes
+    expression = public_scholar.search_expression(scoped) if source == "scholar" else scoped
+    if key not in pages or restore:
+        mode = "恢复核对定向检索" if restore else "定向检索"
+        event = f"{mode} · {channel} · {expression}"
+        start = len(events)
+        try:
+            raw = request(fetch, scoped, event=event)
+        except ServiceError as exc:
+            if exc.code not in ("network_error", "joint_search_http", "official_address",
+                                "joint_search_partial", "timeout", "service_error"):
+                raise
+            if exc.code == "official_address":
+                searcher._blocked_addresses.add(module._HOST)
+                _lookup_issue(searcher, "检索地址未通过公网校验，未取得目录")
+                if getattr(searcher, "seat_lookup_version", None) == 1:
+                    events[start:] = [f"地址未通过校验 · {channel} · 拟查 {expression}"]
+            elif exc.http_status in _REDIRECTS and getattr(searcher, 'seat_direct_version', None) == 1:
+                searcher._seat_denials.add(channel)
+                _lookup_issue(searcher, "目录要求跳转，未跟随，本轮已暂停查阅该目录")
+            elif exc.http_status in (401, 403, 429, 451):
+                _lookup_issue(searcher, "目录限制访问，本轮已暂停查阅")
+            elif exc.http_status is not None or exc.code == "joint_search_partial":
+                _lookup_issue(searcher, "目录未返回可核验的完整响应")
+            else:
+                _lookup_issue(searcher, "检索连接未完成，未取得目录")
+            if exc.http_status in (401, 403, 429, 451) or exc.code == "joint_search_partial":
+                searcher._seat_denials.add(channel)
+            events.append(f"未取得目录 · {channel} · {exc.http_status or exc.code}")
+            if exc.http_status is None and exc.code in ("official_address", "network_error", "timeout"):
+                events.append("未确认外发或响应 · " + channel)
+                return _UNREACHABLE
+            return None
+        events.append("取得目录响应 · " + channel)
+        if key not in pages and len(pages) >= 12:
+            lookups = (public_index.fetch, public_scholar.lookup, public_reports.lookup)
+            oldest = next((k for k in pages if k[0] in lookups), next(iter(pages)))
+            pages.pop(oldest)
+        pages[key] = raw
+    else:
+        events.append(f"本轮索引复用 · {channel} · {expression}")
+    # A successful independent directory (including a genuine empty result)
+    # supersedes the first transport error. The per-source trace retains both.
+    _lookup_issue(searcher, "")
+    hits = module.parse(pages[key], name, facets)
+    rows = [r for r in hits if article._candidate(r) and _safe_lead(r)]
+    events.append(f"定向目录匹配 · {channel} · {len(rows)} 条")
+    return rows
+
+
+def _open_leads(searcher, request, name, scoped, facets, restore, source):
+    rows = _lookup_source(searcher, request, name, scoped, facets, restore, source)
+    if rows is _UNREACHABLE and not restore:
+        # One independent directory at most, charged against the original
+        # deadline and meter. Never re-route a denial or a bad response.
+        source = "worldbank" if source == "bing" else "bing"
+        searcher.index_events.append("程序换源 · 连接未完成 · " + _LABELS[source])
+        rows = _lookup_source(searcher, request, name, scoped, facets, restore, source)
+        if not rows:
+            return None, source
+    return (None if rows is _UNREACHABLE else rows), source
+
+
+def _route_key(target, keywords, found):
+    from joint_engine import digest
+    return digest(_key(target, keywords, found))
+
+
+def _visible(searcher, rows, official, facets):
+    # Diversify by publisher while retaining the original relative rank.
+    # These are choices, never a list of pages automatically read.
+    representatives = {}
+    for r in rows:
+        representatives.setdefault(r["publisher"], r)
+    ranked = list(representatives.values())
+    ranked.extend(r for r in rows if r not in ranked)
+    found = []
+    for item in [*ranked[:1], *official[:2], *ranked[1:], *official[2:]]:
+        if not any(r["url"] == item["url"] for r in found):
+            found.append(item)
+        if len(found) == 8:
+            break
+    hits = [w for w in facets if any(w.casefold() in r["title"].casefold() for r in found)]
+    if found or getattr(searcher, "seat_lookup_version", None) != 1:
+        searcher.index_events.append("候选标题方向词 · " + ("、".join(hits) or "未命中"))
+    return found
+
+
+def discover(searcher, target, keywords, *, _restore=(), _resume_source=None):
     """A fresh topic-specific index search plus reusable general index pages."""
     if not isinstance(searcher, search.SearchSession) or not searcher._public_search:
         return []
     searcher.index_events = []
+    if getattr(getattr(searcher, 'seat_issuer_scope', None), 'offline', False):
+        searcher.index_events.append('用户要求离线处理 · 未发送目录或网页请求')
+        return []
     name = topic_for(target)
-    if not name:
+    flexible = getattr(searcher, "seat_public_intent", False) is True
+    ticker_period = name.isdigit() and re.fullmatch(
+        r'[036489][0-9]{5} +(?:19|20)[0-9]{2}年(?:、(?:19|20)[0-9]{2}年){0,9}', target)
+    if not name or flexible and (_PRIVATE_NOUN.search(intent.check_text(target))
+                                  or _ENGLISH_PRIVATE.search(intent.check_text(target))
+                                  or not ticker_period and intent.protected(target)):
+        if flexible:
+            searcher.index_events.append("拦截检索主体 · 未能安全确定公开对象 · 未外发")
         return []
     terms = _focus(keywords, searcher=searcher, events=searcher.index_events)
+    direct = ''
+    if flexible:
+        source, terms = _route_terms(terms, searcher)
+        if not terms:
+            searcher.index_events.append("未取得安全方向词 · 未外发")
+            return []
+        if source in _DIRECT.values():
+            direct = source
+            searcher.index_events.append("本席指定目录 · " + _CHANNELS[direct] + " · 移除目录标记")
+        elif _restore and _resume_source in _LABELS:
+            source = _resume_source
+            searcher.index_events.append("复核原候选所在目录 · " + _LABELS[source])
+        elif source != "bing":
+            searcher.index_events.append("本席指定目录 · " + _LABELS[source] + " · 移除目录标记")
+        # Code-only studies never go to a general search service. The exact
+        # ticker remains usable solely in the approved disclosure directory.
+        exact, facets = (name, ()) if name.isdigit() else _public_query(searcher, target, name, terms)
+        if not exact:
+            searcher.index_events.append("拦截检索式 · 合并主体后不符合公开查询要求 · 未外发")
+            return []
+        if exact != " ".join(terms):
+            searcher.index_events.append("按研究主体合并检索式，保留方向词 · " + exact)
     recovery = getattr(searcher, 'seat_recovery_version', None) == 1
     expanded = recovery or getattr(searcher, 'seat_action_version', None) == 1
     pages, specific_pages = [], []
+    if flexible and not facets and not re.search(r"(?<!\d)\d{6}(?!\d)", target):
+        searcher.index_events.append("缺少独立方向词 · 未外发 · 由本席决定改查")
+        return []
     focus = ' '.join(terms)
     official = _directory(searcher, target, name, focus)
     if official:
@@ -421,13 +985,59 @@ def discover(searcher, target, keywords, *, _restore=()):
             searcher._seat_index_errors = {}
             searcher._seat_denials = set()
 
+        # Recovery may recheck exactly one legacy publisher by its fixed
+        # directory. No saved path is used for the request. This also avoids
+        # repeating unrelated web searches at the expense of the remaining seats.
+        recheck = (_restore_channel(_restore, []) if flexible and _restore
+                   and all(originals._route(url) for url in _restore) else "")
+        scope = getattr(searcher, 'seat_issuer_scope', None) if flexible else None
+        if _restore and all(search.original_url(url) for url in _restore):
+            searcher.index_events.append("恢复选读 · 仅复查所选官方目录")
+            return _remember(searcher, target, keywords, official[:8])
+        if scope and scope.reason and not code:
+            searcher.index_events.append(scope.reason + " · 仅采用官方目录")
+            return _remember(searcher, target, keywords, official[:8])
+        if code:
+            if direct:
+                searcher.index_events.append("带代码主体仅从可核实证券身份的目录选读 · 未向报道目录外发")
+                return _remember(searcher, target, keywords, official[:8])
+            reason = _issuer_limit(scope, target, terms, official)
+            if _restore and (_resume_source not in _LABELS or recheck):
+                reason = "不恢复未知的公开渠道"
+            if reason:
+                searcher.index_events.append(reason + " · 仅采用官方目录")
+                return _remember(searcher, target, keywords, official[:8])
+            searcher.index_events.append("已核对证券主体 · 按企业名称查阅公开背景资料")
+        if direct and (not _publisher_subject(target) or recheck and direct != recheck or not media._public_name(exact)):
+            searcher.index_events.append("指定目录无法核实该主体或完整检索式 · 未向该目录外发")
+            return _remember(searcher, target, keywords, official[:8])
+        if flexible and not recheck and not direct:
+            opened, used = _open_leads(searcher, request, name, exact, facets, _restore, source)
+            if code or opened is None or opened or source != "bing" or _restore or not media._public_name(name):
+                found = _visible(searcher, opened or [], official, facets)
+                if opened:
+                    # Persist only a digest and the fixed adapter name. After
+                    # restart no stored URL, text or permission is trusted.
+                    routes = getattr(searcher, "_seat_routes", {})
+                    key = _route_key(target, keywords, found)
+                    if key not in routes and len(routes) >= 32:
+                        routes.pop(next(iter(routes)))
+                    routes[key] = used
+                    searcher._seat_routes = routes
+                return _remember(searcher, target, keywords, found)
+            searcher.index_events.append("公开索引未返回可选网页 · 程序回退到出版机构目录")
+
         def query(func, *args, mode):
             channel = _CHANNELS['finance' if len(args)==1 else args[0]]
             host = finance._HOST if len(args)==1 else media._INDEXES[args[0]][0]
             if host in searcher._blocked_addresses:
+                if direct:
+                    _lookup_issue(searcher, "指定目录地址未通过校验，本轮已暂停查阅")
                 searcher.index_events.append(f"地址未通过校验 · {channel} · 本轮暂停")
                 raise ServiceError('目录地址不可用。',code='network_error')
             if channel in searcher._seat_denials:
+                if direct:
+                    _lookup_issue(searcher, "指定目录限制访问或响应异常，本轮已暂停查阅")
                 searcher.index_events.append(f"本轮该目录暂停查阅 · {channel}")
                 raise ServiceError('本轮该公共目录暂不可用。', code='network_error')
             event = f"{mode} · {channel} · {args[-1]}"
@@ -436,6 +1046,8 @@ def discover(searcher, target, keywords, *, _restore=()):
                 return request(func, *args, event=event)
             except ServiceError as exc:
                 if exc.code == 'official_address':
+                    if direct:
+                        _lookup_issue(searcher, "指定目录地址未通过校验，本轮已暂停查阅")
                     searcher._blocked_addresses.add(host)
                     searcher.index_events[start:] = [f"地址未通过校验 · {channel} · 本轮暂停"]
                     # Treat this provider as unavailable, not the whole
@@ -443,8 +1055,11 @@ def discover(searcher, target, keywords, *, _restore=()):
                     raise ServiceError('目录地址不可用。',code='network_error') from exc
                 if len(searcher.index_events) > start and searcher.index_events[start] == event:
                     searcher.index_events[start] = event + ' · 未取得目录'
-                if exc.http_status in (401,403,429,451):
+                if exc.http_status in (401,403,429,451) or direct and exc.http_status in _REDIRECTS:
                     searcher._seat_denials.add(channel)
+                if direct:
+                    _lookup_issue(searcher, '指定目录未返回可核验响应')
+                    searcher.index_events.append(f"未取得目录 · {channel} · {exc.http_status or exc.code}")
                 raise
 
         def common(func, *args):
@@ -476,7 +1091,18 @@ def discover(searcher, target, keywords, *, _restore=()):
         def specific(func, *args):
             # The index must see this reviewer's actual intent. Parse its
             # response against the subject, not an exact multi-word title.
-            raw = query(func, *args[:-1], scoped, mode=mode)
+            full_args = (*args[:-1], scoped)
+            key = (func, full_args)
+            cached = searcher._seat_indexes
+            if direct and not _restore and key in cached:
+                raw = cached[key]
+                searcher.index_events.append(f"本轮索引复用 · {_CHANNELS[direct]} · {scoped}")
+            else:
+                raw = query(func, *full_args, mode=mode)
+                if direct:
+                    if key not in cached and len(cached) >= 12:
+                        cached.pop(next(iter(cached)))
+                    cached[key] = raw
             if expanded and func is media._index:
                 specific_pages.append((args[0], raw))
             return raw
@@ -491,14 +1117,22 @@ def discover(searcher, target, keywords, *, _restore=()):
             # Ground a possible extra term only in public, same-subject titles
             # resolved by this turn's authorized publisher requests. Reuse the
             # original dispatch budget even if none of the static terms match.
-            basic = media.discover(name, focus, request=common, limit=10)
-            _, preset = _direction(name, terms, expanded=expanded)
-            if preset or (finance._index, (qualified,)) in searcher._seat_indexes:
+            if not recheck and not direct:
+                basic = media.discover(name, focus, request=common, limit=10)
+            preset = exact if flexible else _direction(name, terms, expanded=expanded)[1]
+            if not direct and not recheck and (preset or (finance._index, (qualified,)) in searcher._seat_indexes):
                 other = finance.discover(qualified, focus, request=common, limit=8)
-            extra, publisher = _title_term(target, name, keywords, basic + other, searcher=searcher)
+            extra, publisher = ("", "") if flexible else _title_term(
+                target, name, keywords, basic + other, searcher=searcher)
             if extra:
                 searcher.index_events.append(f"题名核对 · {publisher} · {extra}")
-            channel, scoped = _direction(name, terms, title_term=extra, expanded=expanded)
+            channel, scoped = (direct, exact) if direct else _direction(name, terms, title_term=extra, expanded=expanded)
+            if flexible:
+                # The legacy routing hints choose a form only. They must never
+                # shorten, translate, or silently substitute a seat's query.
+                scoped = media._public_name(exact)
+                if not scoped:
+                    searcher.index_events.append("出版机构目录不支持完整检索式 · 未截短或发送定向请求")
             mode = '定向检索'
             # Reuse the single index slot only when a subsequent independent
             # query would repeat a known-empty search. A refusal, timeout or
@@ -508,7 +1142,12 @@ def discover(searcher, target, keywords, *, _restore=()):
                 searcher._seat_empty_directions = empty = {}
             tried = empty.get(scoped, set())
             previous = _restore_channel(_restore, basic + other) if _restore else ''
-            if scoped and previous and previous != channel:
+            if direct:
+                # A publisher selected by the seat is not a fallback. Never
+                # replace it on a miss or reconstruct a broader search on restart.
+                if _restore:
+                    mode = '恢复核对定向检索'
+            elif scoped and previous and (recheck or previous != channel):
                 channel = previous
                 mode = '恢复核对定向检索'
             elif scoped and channel in tried:
@@ -538,7 +1177,16 @@ def discover(searcher, target, keywords, *, _restore=()):
                 other = finance.discover(qualified, focus, request=common, limit=8)
         else:
             extra = ''
-        ranking_terms = (*terms,extra) if extra else terms
+        if recheck and not direct and (completed or not scoped) and any(
+                url not in {r['url'] for r in targeted} for url in _restore):
+            # A background headline may have come from this publisher's
+            # generic directory, rather than the seat-specific result page.
+            if recheck == "finance":
+                other = finance.discover(qualified, focus, request=common, limit=8)
+            else:
+                basic = media.discover(name, focus, request=common, limit=10, channel=recheck)
+        ranking_terms = (facets if flexible and getattr(searcher, "seat_lookup_version", None) == 1
+                         else (*terms, extra) if extra else terms)
         directions = [t for t in ranking_terms if t not in name]
         additional = []
         if expanded and directions:
@@ -587,7 +1235,8 @@ def discover(searcher, target, keywords, *, _restore=()):
             # Count the actual directional response, including deeper title
             # matches, but never attribute a different title from a shared
             # index to this request just because its URL happens to match.
-            facets = scoped[len(name):].split()
+            if not flexible or getattr(searcher, "seat_lookup_version", None) != 1:
+                facets = scoped[len(name):].split()
             initial = {(r['url'], r['title']) for r in targeted + additional
                        if any(t in r['title'] for t in facets)}
             legal = initial.intersection((r['url'], r['title']) for r in ranked)
@@ -595,7 +1244,7 @@ def discover(searcher, target, keywords, *, _restore=()):
             searcher.index_events.append(
                 f"定向候选标题含方向词 {len(visible)} 条 · 初筛 {len(initial)} 条 · 合规 {len(legal)} 条")
             missed = not visible
-        if missed:
+        if missed and not direct:
             if len(empty) >= 32 and scoped not in empty:
                 empty.pop(next(iter(empty)))
             empty.setdefault(scoped, set()).add(channel)
@@ -605,11 +1254,7 @@ def discover(searcher, target, keywords, *, _restore=()):
             if expanded:
                 hits = [t for t in directions if any(t in item['title'] for item in found)]
                 searcher.index_events.append("候选标题方向词 · " + ("、".join(hits) or "未命中"))
-        key = _key(target, keywords, found)
-        if len(searcher._seat_choices) >= 32:
-            searcher._seat_choices.pop(next(iter(searcher._seat_choices)))
-        searcher._seat_choices[key] = [dict(r) for r in found]
-        return found
+        return _remember(searcher, target, keywords, found)
     finally:
         searcher._lock.release()
 
@@ -618,7 +1263,7 @@ def discover(searcher, target, keywords, *, _restore=()):
 def _safe_lead(row):
     return (type(row) is dict and set(row)=={'title','url','publisher','published'}
             and all(type(text) is str and 1 <= len(text) <= 250 for text in row.values())
-            and (originals.accepts_url(row['url']) or search.original_url(row['url']))
+            and (originals.accepts_url(row['url']) or search.original_url(row['url']) or article._candidate(row))
             and originals._plain(row['title']))
 
 
@@ -626,14 +1271,18 @@ def _chosen(searcher, target, keywords, leads, indices):
     key = _key(target, keywords, leads)
     choices = getattr(searcher, '_seat_choices', {})
     current = choices.get(key)
-    if current is None:
-        if not getattr(searcher, '_seat_restored', False) and (
+    expired = current == leads and any(article._candidate(leads[n-1])
+        and not public_index.approved(leads[n-1]) for n in indices)
+    if current is None or expired:
+        if not expired and not getattr(searcher, '_seat_restored', False) and (
                 any(k[:2] == key[:2] for k in choices) or leads in choices.values()):
             return []
         # After a restart, repeat only the bounded public directory lookup.
         # Even an in-domain saved URL is never fetched on its own authority.
+        hint = getattr(searcher, "_seat_routes", {}).get(_route_key(target, keywords, leads))
         current = discover(searcher, target, keywords,
-                           _restore=tuple(leads[i-1]['url'] for i in indices))
+                           _restore=tuple(leads[i-1]['url'] for i in indices),
+                           **({"_resume_source": hint} if hint else {}))
         searcher._seat_restored = True
     elif current != leads:
         return []
@@ -641,31 +1290,49 @@ def _chosen(searcher, target, keywords, leads, indices):
     return [r for i in indices for r in current if r == leads[i-1]]
 
 
-def _article(searcher, request, target, focus, url):
+def _article(searcher, request, target, focus, url, *, grounded=(), public=None):
     if not searcher._lock.acquire(timeout=search._MAX_SECONDS):
         return None
     try:
         cache = searcher._seat_originals
         if url not in cache:
             host = urlsplit(url).hostname
+            if host in getattr(searcher, "_seat_article_denials", ()):
+                _lookup_issue(searcher, "原文来源限制访问，本轮已暂停查阅")
+                searcher.index_events.append(f"来源限制访问 · {host} · 本轮暂停")
+                return None
             if host in searcher._blocked_addresses:
+                _lookup_issue(searcher, "原文地址未通过公网校验，未取得正文")
                 searcher.index_events.append(f"地址未通过校验 · {host} · 本轮暂停")
                 return None
             start = len(searcher.index_events)
             try:
-                raw = request(originals.read_article, url, event=f"选读原文 · {url}")
+                if public is not None:
+                    raw = request(article.read, public, event=f"选读原文 · {url}")
+                else:
+                    raw = request(originals.read_article, url, event=f"选读原文 · {url}")
             except ServiceError as exc:
+                if getattr(searcher, "seat_flow_version", None) == 1 and exc.http_status in (401, 403, 429, 451):
+                    searcher._seat_article_denials = getattr(searcher, "_seat_article_denials", set()) | {host}
                 if exc.code != 'official_address':
                     raise
                 searcher._blocked_addresses.add(host)
+                _lookup_issue(searcher, "原文地址未通过公网校验，未取得正文")
                 searcher.index_events[start:] = [f"地址未通过校验 · {host} · 本轮暂停"]
                 return None
-            if len(cache) >= 18:
+            while cache and (len(cache) >= 18 or sum(map(len, cache.values())) + len(raw) > 20 * 1024 * 1024):
                 cache.pop(next(iter(cache)))
             cache[url] = raw
         else:
             searcher.index_events.append(f"本轮原文复用 · {url}")
-        return originals.parse_article(url, cache[url], target, focus, seat=True)
+        options = {"regional": True} if getattr(searcher, "seat_lookup_version", None) == 1 else {}
+        if public is not None:
+            return article.parse(public, cache[url], target, topic_for(target), grounded, **options)
+        if grounded:
+            options["grounded"] = grounded
+        if getattr(searcher, 'seat_public_intent', False) is True:
+            options["directional"] = True
+        return originals.parse_article(url, cache[url], target, focus, seat=True, **options)
     finally:
         searcher._lock.release()
 
@@ -683,11 +1350,32 @@ def read(searcher, target, keywords, leads, indices, *, max_choices=2):
             or not all(_safe_lead(r) for r in leads)
             or len({r['url'] for r in leads}) != len(leads)):
         return []
-    selected = _chosen(searcher,target,keywords,leads,indices)
+    flow = getattr(searcher, "seat_flow_version", None) == 1
+    flexible = getattr(searcher, "seat_public_intent", False) is True
+    if not flexible and any(article._candidate(row) for row in leads):
+        return []
     terms = _focus(keywords, searcher=searcher)
+    if flexible:
+        _, terms = _route_terms(terms, searcher)
+    scope = getattr(searcher, 'seat_issuer_scope', None) if flexible else None
+    if scope and scope.offline:
+        return []
+    if any(not search.original_url(leads[i-1]['url']) for i in indices):
+        if scope and scope.reason:
+            return []
+        if (search._target(target, '') or ('', ''))[1]:
+            routes = getattr(searcher, '_seat_routes', {})
+            if (_issuer_limit(scope, target, terms, leads)
+                    or routes.get(_route_key(target, keywords, leads)) not in _LABELS
+                    or any(not (article._candidate(leads[i-1]) or search.original_url(leads[i-1]['url']))
+                           for i in indices)):
+                return []
+    selected = _chosen(searcher,target,keywords,leads,indices)
     focus = ' '.join(terms)
     directions = []
-    if selected and (getattr(searcher, 'seat_action_version', None) == 1
+    if flexible:
+        _, directions = _public_query(searcher, target, topic_for(target), terms)
+    elif selected and (getattr(searcher, 'seat_action_version', None) == 1
                      or getattr(searcher, 'seat_recovery_version', None) == 1):
         name = topic_for(target)
         extra, _ = _title_term(target, name, keywords, selected, searcher=searcher)
@@ -697,7 +1385,12 @@ def read(searcher, target, keywords, leads, indices, *, max_choices=2):
     for lead in selected:
         url = lead['url']
         try:
-            if search.original_url(url):
+            if flexible and article._candidate(lead):
+                if not directions or not public_index.approved(lead):
+                    searcher.index_events.append("未取得本轮目录许可或独立方向词 · 跳过该原文")
+                    continue
+                row = _article(searcher, request, target, focus, url, grounded=directions, public=lead)
+            elif search.original_url(url):
                 cached = url in searcher._cache
                 row = next(iter(searcher(target, focus or '主营业务', limit=1, selected_url=url)), None)
                 if row and row['url'] == url:
@@ -705,13 +1398,31 @@ def read(searcher, target, keywords, leads, indices, *, max_choices=2):
                     searcher.index_events.append(f"{mode} · {url}")
                     row['directory_binding'] = _binding(target,row)
             else:
-                row = _article(searcher,request,target,focus,url)
+                # These are local ranking hints only, derived from approved
+                # facets and selected public titles. Never transmit them to a URL.
+                row = _article(searcher, request, target, focus, url,
+                               grounded=tuple(directions) if flow else ())
         except ServiceError as exc:
+            if flow and exc.code in ("free_rate_limit", "free_request_limit", "lookup_limit"):
+                if exc.code == "free_rate_limit":
+                    searcher.public_ceiling = True
+                searcher.seat_read_limit = (
+                    "今日公开查阅已达上限" if exc.code == "free_rate_limit" else "本次公开查阅已达上限"
+                )
+                searcher.index_events.append(f"原文读取停止 · {exc.code} · {url}")
+                break
             if exc.code not in ('network_error', 'official_http', 'official_incomplete',
                                 'request_deadline_exceeded', 'timeout', 'joint_search_http',
                                 'joint_search_partial'):
                 raise
+            _lookup_issue(searcher, "原文来源限制访问，本轮已暂停查阅" if exc.http_status in (401, 403, 429, 451)
+                          else "未取得完整原文，请核查读取记录")
             searcher.index_events.append(f"原文读取失败 · {exc.code} · {url}")
+            continue
+        except (TimeoutError, OSError, ValueError) as exc:
+            if not flow:
+                raise
+            searcher.index_events.append(f"原文读取失败 · {type(exc).__name__} · {url}")
             continue
         if not row and url in searcher._seat_originals:
             searcher.index_events.append(f"原文未通过核验 · {url}")
@@ -720,7 +1431,7 @@ def read(searcher, target, keywords, leads, indices, *, max_choices=2):
             results.append(row)
             if directions:
                 excerpt = _excerpt(row)
-                hits = [t for t in directions if t in excerpt]
+                hits = [t for t in directions if t.casefold() in excerpt.casefold()]
                 searcher.index_events.append(
                     f"原文摘录方向词 · {'、'.join(hits) or '未命中'} · {url}")
     return results

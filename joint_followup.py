@@ -99,9 +99,14 @@ def public_context(base):
         raise ValueError("上版公开报告无法核对，未发送请求。")
     result = report.get("synthesis") or {}
     views, concerns = [], []
+    flexible = j.get("seat_output_version") == 1
 
     def add(items, value, name=""):
-        text = _note(value, 38)
+        text = _note(value, len(value or "") if flexible else 38)
+        if flexible:
+            if text and (name, text) not in items:
+                items.append((name, text))
+            return
         if text and not any(item.endswith(text) for item in items):
             items.append((name + " " + text).strip())
 
@@ -123,6 +128,29 @@ def public_context(base):
             add(concerns, entry)
         for entry in prev.get("seat_issues", "").split(" / "):
             add(concerns, entry)
+    if flexible:
+        # Retain the public-context allowance. A final qualification beats a
+        # dangling prefix. Never convey a partial ID, private file or raw vote.
+        from joint_seat_rounds import _summary
+        parts = ["上轮节选，未列出全部意见"]
+        candidates = [("前问", base["question"]), ("上轮摘要", report["summary"])]
+        # Alternate views and unresolved issues. Attribution belongs to the
+        # label, so selecting a later complete sentence never drops a seat.
+        from itertools import zip_longest
+        for view, concern in zip_longest(views, concerns):
+            if view:
+                candidates.append((("关键意见 " + view[0]).strip(), view[1]))
+            if concern:
+                candidates.append((("请重核上轮质疑和缺口 " + concern[0]).strip(), concern[1]))
+        for label, value in candidates:
+            remaining = 330 - len("　".join(parts)) - len(label) - 2
+            text = _note(value, len(value or ""))
+            if not text or remaining <= 0:
+                continue
+            piece = _summary(text, min(remaining, max(1, 330 // min(4, len(candidates)))))
+            if piece != "（整句过长未转述）":
+                parts.append(label + " " + piece)
+        return "　".join(parts)
     parts = ["前问 " + _note(base["question"], 33), "上轮摘要 " + _note(report["summary"], 71)]
     if views:
         parts.append("关键意见 " + engine.clean(" / ".join(views), 95))

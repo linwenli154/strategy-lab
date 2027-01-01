@@ -544,7 +544,7 @@ def ballot_lines(raw, panel):
     """
     from joint_opinions import active, split
     if active(panel):
-        raw, _ = split(raw)
+        raw, _ = split(raw, bounded=panel.get("seat_output_version") == 1)
     if panel.get("ballot_reader_version") != 2:
         return raw
     reader = panel.get("publication", {}).get("section_reader")

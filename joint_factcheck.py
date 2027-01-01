@@ -100,9 +100,15 @@ def _source(record, target):
             return
         years = re.findall(r"(?<!\d)(20\d\d)\s*年", target)
         issuer = name.split()[0]
-        if (years and str(year) not in years) or (
-            target and not re.match(re.escape(issuer) + r"(?=\s|\(|20\d\d年|$)", target)
-        ):
+        if years and str(year) not in years:
+            return
+        if 'issuer_identity' in record or 'directory_binding' in record:
+            # Use the same directory and document binding as the seat that
+            # selected this filing. Equal issuer text alone cannot verify a ticker.
+            from joint_seat_sources import verified
+            if not verified(record, target):
+                return
+        elif target and not re.match(re.escape(issuer) + r"(?=\s|\(|20\d\d年|$)", target):
             return
         span = re.fullmatch(r"第 *([1-9]\d{0,3})(?:–([1-9]\d{0,3}))? *页(（节选）)?", page)
         if not span or (span[2] and (not span[3] or int(span[2]) != int(span[1]) + 1)):

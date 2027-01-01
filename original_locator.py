@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import re
+from unicodedata import normalize
 from urllib.parse import urlsplit
 
 from evidence import JOINED_DECIMALS, METRICS
@@ -59,6 +60,134 @@ def _metadata(candidate, source):
         raise ServiceError('原文链接、发布日期或研究年份与检索记录不符。') from None
 
 
+_DECLARED_CODE = re.compile(r'(?:公司|证券|股票)\s*代码\s*:?\s*(\d+)')
+_SHORT_NAME = r'(\*?[A-Za-z0-9\u3400-\u9fff·-]{2,12}?)'
+_STOCK_FIELDS = re.compile(r'(?:A股)?(?:股票|证券)简称:?' + _SHORT_NAME
+                           + r'(?:A股)?(?:股票|证券)代码:?(\d{6})(?:\(A股\).*)?')
+_COVER_FIELDS = re.compile(r'(?:公司|证券|股票)代码:?(\d{6})(?:公司|证券|股票)简称:?'
+                           + _SHORT_NAME + r'(?:公告编号:?.+)?')
+_LISTING = re.compile(r'A股(上海|深圳|北京)证券交易所' + _SHORT_NAME + r'(\d{6})(?!\d).*')
+_LEGAL_FIELD = re.compile(r'公司(?:的)?(?:法定)?中文(?:名称|全称):?(.+)')
+_PERIOD = re.compile(r'(\d{4})年(半年度报告|年?度报告|报)(摘要|全文)?')
+_COVER_NAME = re.compile(r'([\u3400-\u9fffA-Za-z0-9()·&-]{2,52}?(?:有限公司|有限责任公司))'
+                         r'(?=(?:19|20)\d{2}年|$)')
+
+
+def _issuer_error():
+    raise ServiceError('原件的主体、报告期或证券标识未通过核对。', code='issuer_mismatch')
+
+
+def _fields(pages, code):
+    """Read only the cover and labelled current A-share fields, not mentions in prose."""
+    if not pages or pages[0].get('page') != 1:
+        _issuer_error()
+    legal, pairs, declared = {}, {}, set()
+    for page in pages[:12]:
+        n = page['page']
+        if type(n) is not int or not 1 <= n <= 12:
+            break
+        previous = ''
+        related = False
+        for raw in page['text'][:6000].splitlines():
+            line = _compact(normalize('NFKC', raw))
+            if not line:
+                continue
+            if re.match(r'(?:主要|控股|参股|重要)?(?:子公司|母公司|关联方|被投资单位)', line):
+                related = True
+            if related or line.startswith(('H股', 'B股')):
+                continue
+            if n == 1 or re.match(r'^(?:A股)?(?:公司|证券|股票)(?:代码|简称)', line):
+                declared.update(_DECLARED_CODE.findall(normalize('NFKC', raw)))
+            if code and declared - {code}:
+                _issuer_error()
+            if m := _LEGAL_FIELD.fullmatch(line):
+                legal[m[1]] = n
+            if n == 1 and (m := _COVER_FIELDS.fullmatch(line)):
+                pairs.setdefault((m[2], m[1]), n)
+            elif m := _STOCK_FIELDS.fullmatch(line):
+                pairs.setdefault((m[1], m[2]), n)
+            elif '股票简称股票代码' in previous and (m := _LISTING.fullmatch(line)):
+                if not m[3].startswith({'上海': '6', '深圳': ('0', '3'), '北京': ('4', '8', '9')}[m[1]]):
+                    _issuer_error()
+                pairs.setdefault((m[2], m[3]), n)
+            previous = line
+    return legal, pairs, declared
+
+
+def _cover_identity(candidate, pages, legal, names, pairs, declared):
+    """Require the document heading and the current share class to agree."""
+    code, issuer = candidate['code'], candidate['issuer']
+    lines = [_compact(normalize('NFKC', line)) for line in pages[0]['text'][:1200].splitlines() if line.strip()]
+    headings, printed = [], set()
+    for line in lines[:8]:
+        if re.match(r'(?:一、|第一节|重要提示)', line):
+            break
+        if match := _COVER_NAME.match(line):
+            printed.add(match[1])
+        if m := re.fullmatch(r'(?:证券|股票|公司)简称:?' + _SHORT_NAME, line):
+            if m[1] != issuer:
+                _issuer_error()
+        period = _PERIOD.search(line)
+        if period:
+            headings.append(period)
+            if line[period.end():] and not re.fullmatch(
+                    r'(?:(?:公司|证券|股票)代码:?\d{6}|\((?:更正后?|修订[版稿后]?|更新[版后]?|补充后)\))',
+                    line[period.end():]):
+                _issuer_error()
+    interim = '半年度报告' in candidate['title']
+    if not headings or any(int(p[1]) != candidate['year'] or (p[2] == '半年度报告') != interim
+                           or (p[3] == '摘要') != candidate['summary'] for p in headings):
+        _issuer_error()
+    if len(printed) > 1 or (legal and printed != {legal}) or names and set(names) != printed:
+        _issuer_error()
+    if pairs:
+        # A bare stock row outside the issuer's own company profile could
+        # describe an affiliate. Require the cover, legal field or listing table.
+        if set(pairs) != {(issuer, code)} or not printed:
+            _issuer_error()
+        # A short profile can omit the repeated legal-name field. Accept
+        # the explicit stock pair only when the cover literally names that
+        # issuer plus the legal suffix. Never drop regions or group qualifiers.
+        if (not names and 1 not in pairs.values() and printed != {issuer + '股份有限公司'}
+                and not any('股票简称股票代码' in _compact(p['text'])
+                            for p in pages[:12] if p['page'] in pairs.values())):
+            _issuer_error()
+    elif (legal or declared != {code} or not lines or not re.fullmatch(
+            re.escape(issuer) + r'(?:(?:证券|股票|公司)代码:?\d{6})?' + re.escape(headings[0][0])
+            + r'(?:(?:证券|股票|公司)代码:?\d{6})?', lines[0])):
+        _issuer_error()
+    return next(iter(printed), '')
+
+
+def filing_time_valid(published_at, retrieved_at):
+    """Compare the disclosure day in China and the actual fetch instant on replay."""
+    try:
+        published = date.fromisoformat(published_at)
+        fetched = datetime.fromisoformat(retrieved_at)
+        return (published.isoformat() == published_at and fetched.tzinfo is not None
+                and fetched <= datetime.now(timezone.utc)
+                and published <= fetched.astimezone(timezone(timedelta(hours=8))).date())
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def filing_identity(candidate, source, legal):
+    """Bind a differing legal name to the current stock identifier in this PDF alone."""
+    _metadata(candidate, source)
+    pages = source.get('pages')
+    code, issuer = candidate.get('code'), candidate.get('issuer')
+    if (not filing_time_valid(candidate['published_at'], source['retrieved_at'])
+            or not pages or source.get('kind') != 'PDF' or source.get('url') != candidate['url']
+            or not re.fullmatch(r'[0-9]{6}', code or '') or not issuer
+            or not all(isinstance(p, dict) and isinstance(p.get('text'), str) and
+                       type(p.get('page')) is int for p in pages[:12])):
+        _issuer_error()
+    names, pairs, declared = _fields(pages, code)
+    printed = _cover_identity(candidate, pages, legal, names, pairs, declared)
+    return dict(legal=printed, issuer=issuer, code=code, year=candidate['year'], title=candidate['title'],
+                pages=sorted({1, *names.values(), *pairs.values()}))
+
+
 def _check_report(candidate, pages):
     cover = _compact(pages[0]['text'])[:1200]
     period = re.search(r'(\d{4})年(?:年?度报告|报)(摘要)?', cover)
@@ -68,10 +197,32 @@ def _check_report(candidate, pages):
         raise ServiceError('原文的年报全文或摘要类型与目录不符。')
     name = _compact(candidate['issuer'])
     code = candidate.get('code') or (name if re.fullmatch(r'\d{6}', name) else '')
-    front = _compact(''.join(p['text'] for p in pages[:10]))[:24000]
-    declared = re.search(r'(?:证券|股票)代码[：:]?(\d{6})', front)
-    if (declared and code and declared[1] != code) or not (name in cover or code and code in front):
+    _, pairs, declared = _fields(pages, code)
+    if ((pairs and code and not name.isdigit() and set(pairs) != {(name, code)})
+            or not (name in cover if not code else code in declared or any(c == code for _, c in pairs))):
         raise ServiceError('原文封面或公司信息无法确认当前企业。')
+
+
+_NBS_LINKS = re.compile(r'(?m)^[^\S\r\n]*(?:相关链接|政府机构网站)[：:]?[^\S\r\n]*\r?$')
+_NBS_CREDITS = re.compile(r'(?m)^[^\S\r\n]*资[^\S\r\n]*料[^\S\r\n]*来[^\S\r\n]*源[^\S\r\n]*[：:][^\S\r\n]*\r?$')
+
+
+def _nbs_body_hit(line, topic):
+    """A contributor's name alone does not identify the subject of the data."""
+    compact = _compact(line).lower()
+    if re.match(r'^(?:注[：:]?)?(?:\[\d+\])?(?:资料|数据)?来源[：:]', compact):
+        return False
+    for clause in re.split(r'[。；;，,]', compact):
+        if topic.lower() not in clause:
+            continue
+        if re.search(r'(?:资料|数据)(?:来自|来源|由.{1,80}(?:提供|报送|汇总))', clause):
+            continue
+        if re.fullmatch(r'(?:根据|据|由)?[\u3400-\u9fff·a-z]{1,48}'
+                        r'(?:协会|联合会|委员会|研究院|研究所|监测中心|局|办公室|总署)'
+                        r'(?:(?:统计|发布|提供|测算|公布)(?:的数据|数据)?(?:显示)?)?', clause):
+            continue
+        return True
+    return False
 
 
 def _article_blocks(candidate, source):
@@ -91,8 +242,18 @@ def _article_blocks(candidate, source):
         stamp = re.search(r'(\d{4})[/-](\d{2})[/-](\d{2})\s+\d{1,2}:\d{2}', source['text'][:600])
     if stamp and '-'.join(stamp.groups()) != candidate['published_at']:
         raise ServiceError('统计原文发布日期与检索目录不符。')
+    text = source['text']
+    nbs = candidate['publisher'] == '国家统计局'
+    if nbs:
+        # The annual bulletin's final contributor list precedes a mobile copy
+        # and site navigation. Bound table lookahead too, preserving raw lines.
+        annual = candidate['title'] == f"中华人民共和国{candidate['year']}年国民经济和社会发展统计公报"
+        for marker in (_NBS_LINKS, _NBS_CREDITS) if annual else (_NBS_LINKS,):
+            boundary = marker.search(text, stamp.end() if stamp else 0)
+            if boundary:
+                text = text[:boundary.start()]
     heading, n = '', 0
-    for row in re.finditer(r'[^\n\r]+', source['text']):
+    for row in re.finditer(r'[^\n\r]+', text):
         line = row[0].strip()
         if not line:
             continue
@@ -102,13 +263,15 @@ def _article_blocks(candidate, source):
         if re.fullmatch(r'[一二三四五六七八九十]+、.{1,36}', line):
             heading = '' if _UNSAFE.search(line) else line + ' · '
         if topic.lower() in _compact(line).lower() and _compact(candidate['title']) not in _compact(line):
+            if nbs and not _nbs_body_hit(line, topic):
+                continue
             # The HTML reader puts some table columns on separate lines. Preserve
             # the contiguous original, including column names and following values.
             table = re.match(r'^表\s*\d+', line)
             if table:
                 heading = table[0] + ' · '
             if table or len(line) < 12:
-                line = source['text'][row.start():row.start()+_MAX_QUOTE+2].lstrip()
+                line = text[row.start():row.start()+_MAX_QUOTE+2].lstrip()
             yield None, f'网页 · {heading}提取文本第 {n} 行', line
 
 
@@ -248,6 +411,10 @@ def locate_original(candidate, source, focus=''):
     best = None
     for page, location, block in blocks:
         hit = _quote(block, pattern, topic)
+        # A line can mix genuine data with a credit. Check the selected quote
+        # as well, since scoring may prefer digits in a different sentence.
+        if hit and topic and candidate['publisher'] == '国家统计局' and not _nbs_body_hit(hit[1], topic):
+            continue
         if hit and (best is None or hit[0] > best[0]):
             best = hit[0], page, location, hit[1]
     if best is None:

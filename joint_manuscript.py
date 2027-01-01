@@ -58,7 +58,9 @@ def _matches(j, call, text):
         # Verify the original receipt above, then recover exactly the same
         # model-written lines that were available during this seat's turn.
         body = _decision(raw, discussion=key == "challenge", structured=_structured(j),
-                         recovery=_structured(j) and j.get("seat_recovery_version") == 1)[-1]
+                         recovery=_structured(j) and j.get("seat_recovery_version") == 1,
+                         bounded=j.get("seat_output_version") == 1,
+                         flow=j.get("seat_flow_version") == 1, reopen=j.get("seat_loop_version") == 1)[-1]
     else:
         from joint_autonomous import _decision
         body = _decision(raw)[-1]
@@ -257,7 +259,7 @@ def _signed_extracts(run, sources):
             call = j["calls"][offset + idx]
             text = item.get("text", "")
             refs = set(_ref_ids(text))
-            if (not refs or item.get("issue") or text in seen or len(text) > (280 if _seat_v2(j) else 145)
+            if (not refs or item.get("issue") or text in seen or (not j.get("seat_output_version") and len(text) > (280 if _seat_v2(j) else 145))
                     or item.get("seat") != seat["name"] or call.get("code") != "ok"
                     or call.get("phase") != ("讨论" if phase == "质询" else "分析")
                     or not _credentials(j, call, seat["name"], seat["model"])
@@ -304,8 +306,19 @@ def grounded_memo(run, memo, visible):
     protected = j.get("seat_recovery_version") == 1
     excerpts = {sid: doc["excerpt"] for sid, doc in sources.items()} if protected else {}
 
+    flow = j.get("seat_flow_version") == 1
+    if flow:
+        from joint_autonomous import prompt
+        # Reconstruct the writer's exact packet on both assembly and replay.
+        # Verify the unmodified articles first, then constrain claims to what
+        # the writer could actually see. Never use later discussion as proof.
+        seen = {}
+        _, ids = prompt(run, "主笔", 0, excerpts=seen)
+        allowed.intersection_update(ids)
+        excerpts = {sid: seen[sid] for sid in sources if sid in seen}
+
     def admissible(line, legacy):
-        if protected and not numeric_match(line, excerpts):
+        if protected and not numeric_match(line, excerpts, flow=flow):
             return False
         if _ref_ids(line):
             return bool(re.search(r"[\u3400-\u9fffA-Za-z]{2}", SOURCE_REF.sub("", line)))
@@ -317,7 +330,9 @@ def grounded_memo(run, memo, visible):
     def assemble(*, legacy):
         parts = re.split(r"(?<=[。！？!?])|\n+", text) if legacy else _SENTENCE.split(text)
         lines = [part.strip() for part in parts if part.strip()]
-        if (minimum <= len(text) <= _MEMO_LIMIT and set(_ref_ids(text)) & set(sources)
+        flexible = j.get("seat_output_version") == 1 and not legacy
+        if (minimum <= len(text) and (flexible or len(text) <= _MEMO_LIMIT)
+                and set(_ref_ids(text)) & set(sources)
                 and not _unsafe_citation(text, allowed) and not text.startswith(_ASSEMBLY)
                 and (legacy or all(admissible(line, False) for line in lines))):
             return text
@@ -334,14 +349,14 @@ def grounded_memo(run, memo, visible):
                 if legacy or not j.get("refresh") or not _verification_action(line):
                     continue
                 item = _CHECK_LABEL + line
-            if item in retained or len("\n".join([*retained, item])) > _MEMO_LIMIT:
+            if item in retained or (not flexible and len("\n".join([*retained, item])) > _MEMO_LIMIT):
                 continue
             unlabelled_length += len(line) + bool(retained)
             retained.append(item)
         body = "\n".join(retained)
         if unlabelled_length >= minimum and set(_ref_ids(body)) & set(sources):
             return body
-        return _signed_extracts(run, sources)
+        return "" if flexible else _signed_extracts(run, sources)
 
     current = assemble(legacy=False)
     # Never rewrite a pre-change ballot. Only accept the old interpretation
@@ -382,7 +397,7 @@ def intervention_groups(run, visible):
             seat, text = item["seat"], item.get("text", "")
             call = calls.get(seat)
             refs = set(_ref_ids(text))
-            if (not call or seat not in roster or not refs or item.get("issue") or len(text) > 280
+            if (not call or seat not in roster or not refs or item.get("issue") or (not j.get("seat_output_version") and len(text) > 280)
                     or not _credentials(j, call, seat, roster[seat]) or not _matches(j, call, text)
                     or _unsafe_citation(text, set(visible).intersection(call["available"]))
                     or ballot_problem(text) or unsupported(run, text, refs) or audit(run, text, refs)
@@ -408,16 +423,21 @@ def intervention_groups(run, visible):
     return sorted(groups.values(), key=priority, reverse=True)
 
 
-def _ballot_dialogue(run, ids, sections):
+def _ballot_dialogue(run, ids, sections, choices=None):
     """Budget the final serialized ballot, including headings and spacing."""
     from joint_publication import body
 
     panel = dict(title="独立判断与交叉回应", text="")
+    flexible = run["joint"].get("seat_output_version") == 1
+    if flexible:
+        from joint_autonomous import review_room, encoded_size
+        room = review_room(run, choices)
     # Unselected groups are rejoined, uncut, after review. Do not send an
     # isolated counterpoint when the view it addresses is just over budget.
     for lines in intervention_groups(run, ids):
         candidate = dict(panel, text="\n\n".join(filter(None, (panel["text"], "\n".join(lines)))))
-        if len(body([*sections, candidate])) <= 1550:
+        proposed = body([*sections, candidate])
+        if (encoded_size(proposed) <= room if flexible else len(proposed) <= 1550):
             panel = candidate
     if panel["text"]:
         sections.insert(-1, panel)
@@ -444,7 +464,10 @@ def web_sections(run, memo, visible, choices):
     heading = "追问答复与判断依据" if j.get("refresh") else "核心判断与依据"
     sections = [dict(title="署名意见汇编" if assembled else heading, text=memo)]
     if not assembled and memo != review_text(run, raw):
-        sections.append(dict(title="送审范围", text="仅保留本轮可核对来源且篇幅允许的完整语句。其余内容未送审，主笔原始回复另存。"))
+        notice = ("仅保留本轮能核对出处的完整语句，未通过核验的表述未送审，主笔原始回复另存。"
+                  if j.get("seat_output_version") == 1 else
+                  "仅保留本轮可核对来源且篇幅允许的完整语句。其余内容未送审，主笔原始回复另存。")
+        sections.append(dict(title="送审范围", text=notice))
     reused = j.get("refresh", {}).get("reused", {})
     selected = {c["sid"] for c in choices.values()}
     scope = []
@@ -501,12 +524,23 @@ def web_sections(run, memo, visible, choices):
         limits += "本轮未获得新增可核对的报道，上版原文不能证明后续进展。"
     sections.append(dict(title="判断边界与待核事项", text=limits))
     if seat_v2 and not assembled:
-        _ballot_dialogue(run, ids, sections)
+        _ballot_dialogue(run, ids, sections, choices)
     return sections
 
 
 def compose(run, author_text, visible):
-    """Construct the exact common text to circulate, before any votes are read."""
+    """Keep the verified revision distinct from automatic professional sections."""
+    sections = _professional_sections(run, author_text, visible)
+    j = run.get("joint") or {}
+    if sections and j.get("seat_loop_version") == 1 and any(
+            t.get("late_read") or t.get("challenge_read") for t in j["seat_traces"]):
+        revision = grounded_memo(run, author_text, visible)
+        if revision and not revision.startswith(_ASSEMBLY):
+            sections.insert(0, dict(title="补证后的主笔判断", text=revision))
+    return sections
+
+
+def _professional_sections(run, author_text, visible):
     j = run.get("joint") or {}
     if (
         not visible

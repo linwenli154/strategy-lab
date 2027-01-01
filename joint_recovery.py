@@ -5,6 +5,7 @@ runs under the original cancellation/deadline and uses the live client's ledger.
 """
 
 from contextvars import ContextVar
+import re
 from time import sleep
 
 from cloud_transport import CloudError
@@ -34,7 +35,8 @@ def _check(run, validate):
     remaining_request_seconds()
     cfg = run.get("config") or {}
     if (run.get("status") != "running" or run.get("data_stale")
-            or run.get("async_request_outcome_unknown") or cfg.get("authorized") is not True
+            or run.get("async_request_outcome_unknown") or run.get("pending_model_request")
+            or cfg.get("authorized") is not True
             or cfg.get("provider") != "JointCloud"
             or run.get("joint", {}).get("route") != "cloud"):
         _reject()
@@ -108,9 +110,16 @@ class _RecoveringClient:
 
         def dispatch():
             nonlocal sent
+            from joint_engine import digest
+            from research_tasks import checkpoint_model_intent
+
             if sent:
                 raise CloudError("duplicate")
             sent = True
+            _check(self.run, self.validate)
+            if _scope(self.run) != scope:
+                _reject()
+            checkpoint_model_intent(family, digest(messages))
             _check(self.run, self.validate)
             if _scope(self.run) != scope:
                 _reject()
@@ -129,6 +138,76 @@ def recovering_client(run, client, *, validate=None):
 def preflight(run, create, *, validate=None):
     """Repeat only a preflight connection failure. Never retry denied access."""
     return _attempt(run, validate, create, "preflight")
+
+
+def collect_late_receipt(run, result):
+    """Reconcile a finished worker's one billed request, never its late answer.
+
+    The caller already owns the worker token and revision. Only copy accounting
+    from the in-process engine, never from a file, progress event or old tab.
+    """
+    from joint_engine import _wire_fields
+    from joint_provider import matches_model
+
+    try:
+        marker = run["pending_model_request"]
+        late = result["run"]
+        before, after = run["joint"], late["joint"]
+        if (before["route"] != "cloud" or after["route"] != "cloud"
+                or marker["revision"] != run.get("revision", 0)
+                or any(run[key] != late[key] for key in ("id", "job_generation", "input_version"))):
+            return False
+        buckets = ("calls", "read_calls", "loop_calls")
+        changed = [k for k in buckets if before.get(k, []) != after.get(k, [])]
+        if len(changed) != 1:
+            return False
+        bucket = changed[0]
+        if not after[bucket] or after[bucket][:-1] != before[bucket]:
+            return False
+        previous = before["calls"] + before.get("read_calls", []) + before.get("loop_calls", [])
+        row = after[bucket][-1]
+        metrics = run["metrics"]
+        if any(k in j for j in (before, after) for k in ("loop_commercial", "loop_calls", "seat_loop_version")):
+            from joint_reopen import _protocol, commercial_order, _verified_usage
+            if (not all(_protocol(j) and j.get("loop_commercial") == 1 for j in (before, after))
+                    or commercial_order(run)[len(previous)] != (row["phase"], row["seat"])
+                    or not _verified_usage(run) or not _verified_usage(late)):
+                return False
+        usage = row["usage"]
+        cost, tokens = usage["cost"], usage["total_tokens"]
+        ref = row["response_id_hash"]
+        # Rejection of the answer never grants billing authority. Only the
+        # provider's separately verified debit can survive that rejection.
+        rejected = row["code"] in ("incomplete", "response_invalid") and row.get("verified_receipt") is True
+        if (row["seat"] != marker["seat"] or row["prompt_hash"] != marker["prompt_hash"]
+                or (row["code"] != "ok" and not rejected) or not re.fullmatch("[a-f0-9]{64}", ref)
+                or any(c.get("response_id_hash") == ref for c in previous)
+                or not matches_model(row["seat"], row["actual"])
+                or not matches_model(row["seat"], row["requested"])
+                or row["phase"] not in ("检索", "选读", "分析", "讨论", "主笔", "表决", "修订", "复审", "补查选读", "再讨论")
+                or (row["phase"] in ("补查选读", "再讨论")) != (bucket == "loop_calls")
+                or (row["phase"] == "选读") != (bucket == "read_calls")
+                or type(tokens) is not int or tokens < 1 or type(cost) not in (int, float)
+                or not 0 <= cost <= run["config"]["max_cost_usd"]
+                or metrics["model_calls"] != len(previous)
+                or late["metrics"]["model_calls"] != len(previous) + 1
+                or late["metrics"]["tokens"] != metrics["tokens"] + tokens
+                or late["metrics"]["actual_reported_usd"] != round(metrics["actual_reported_usd"] + cost, 10)):
+            return False
+        record = {key: row[key] for key in ("phase", "seat", "prompt_hash", "requested", "actual")}
+        record.update(at=marker["at"], code="background_timeout", response_id_hash=ref,
+                      usage=dict(total_tokens=tokens, cost=cost))
+        if rejected:
+            record.update(receipt_code=row["code"], verified_receipt=True)
+            _wire_fields(record, row.get("finish_reason"), row.get("max_tokens"), usage)
+        before[bucket].append(record)
+        metrics.update(model_calls=len(previous) + 1, tokens=metrics["tokens"] + tokens,
+                       actual_reported_usd=late["metrics"]["actual_reported_usd"])
+        run.pop("pending_model_request")
+        run["step_open"] = False
+        return True
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError, ArithmeticError):
+        return False
 
 
 def advance_step(run, client, searcher, *, validate=None, model_retry=True):

@@ -32,7 +32,17 @@ _REVIEW_COUNTS = {name: count + (2 if name == 'GPT' else 1) for name, count in _
 _AUTONOMOUS_PHASES = ('检索', '选读', '分析', '讨论', '主笔', '表决')
 _AUTONOMOUS_ORDER = tuple((phase, family) for phase in _AUTONOMOUS_PHASES
                           for family in (('GPT',) if phase == '主笔' else _COUNTS))
+_LOOP_PHASES = {'补查选读': '选读', '再讨论': '讨论'}
+_LOOP_ORDER = (_AUTONOMOUS_ORDER[:24]
+               + tuple((phase, family) for phase in _LOOP_PHASES for family in _COUNTS)
+               + _AUTONOMOUS_ORDER[24:])
+# Only the three directory/query requests have smaller envelopes in this
+# opt-in protocol. Leave all evidence, writing and review stages at 20,000.
+# The bound includes schema/template overhead and is also checked on receipt.
+_LOOP_INPUTS = {'检索': 6144, '选读': 9216, '补查选读': 12288}
 _AUTONOMOUS_OUTPUT = {'选读': 200, '分析': 480, '讨论': 480}
+_SHORT_QUERY_SEATS = frozenset(('GPT', 'Claude', 'Gemini', 'DeepSeek'))
+_FINISH_REASONS = ('stop', 'length', 'max_tokens', 'content_filter', 'tool_calls', 'function_call', 'error')
 _INIT_LOCK = threading.Lock()
 _MAX_BYTES = 17_000
 _OVERHEAD = 1_000
@@ -55,17 +65,22 @@ _SENSITIVE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]')
 
 class _Config:
     """Do not put the backend config into a project, widget or serialized job."""
-    __slots__ = ('_key', 'budget_usd', 'allow_public', 'auto_review', 'public_lifetime')
+    __slots__ = ('_key', 'budget_usd', 'allow_public', 'auto_review', 'public_lifetime', 'evidence_loop')
     enabled = True
 
-    def __init__(self, key, limit, public, *, auto_review=False, public_lifetime=False):
+    def __init__(self, key, limit, public, *, auto_review=False, public_lifetime=False, evidence_loop=False):
         if type(auto_review) is not bool:
             raise ValueError('Invalid review setting')
+        if type(evidence_loop) is not bool or (evidence_loop and (
+                public_lifetime is not True or public is not True or not auto_review
+                or limit != float(joint_public_budget.LIMIT))):
+            raise ValueError('Invalid evidence loop setting')
         object.__setattr__(self, '_key', key)
         object.__setattr__(self, 'budget_usd', limit)
         object.__setattr__(self, 'allow_public', public)
         object.__setattr__(self, 'auto_review', auto_review)
         object.__setattr__(self, 'public_lifetime', public_lifetime)
+        object.__setattr__(self, 'evidence_loop', evidence_loop)
 
     def __setattr__(self, name, value):
         raise AttributeError('Read-only server configuration')
@@ -94,6 +109,12 @@ def load_config():
         limit = settings['budget_usd']
         public = settings.get('allow_public', False)
         public_lifetime = settings.get('public_lifetime', False)
+        # Release 53: the dedicated lifetime service opts in by default.
+        # An explicit False wins. Legacy, private and resettable services
+        # cannot inherit the extended plan. Validate all limits below.
+        evidence_loop = settings.get('evidence_loop', standalone)
+        if evidence_loop and not standalone:
+            return None
         if standalone and public_lifetime is not True:
             return None
         if type(public_lifetime) is not bool or settings.get('budget_reset','lifetime') != 'lifetime':
@@ -107,7 +128,8 @@ def load_config():
                 return None
         elif not 0 < limit <= float(TOTAL):
             return None
-        return _Config(key, limit, public, auto_review=settings.get('auto_review', False), public_lifetime=public_lifetime)
+        return _Config(key, limit, public, auto_review=settings.get('auto_review', False),
+                       public_lifetime=public_lifetime, evidence_loop=evidence_loop)
     except Exception:
         return None
 
@@ -167,19 +189,32 @@ def _review_reservation(rows):
     return _turn_cost(rows, _REVIEW_INPUT, MAX_OUTPUT, True, reserve=True)
 
 
-def _phase_output(row, phase, auto_review, autonomous):
+def _phase_output(row, phase, auto_review, autonomous, *, profile=None):
+    if autonomous:
+        phase = _LOOP_PHASES.get(phase, phase)
+    if (autonomous and auto_review and profile in ('compact', 'balanced', 'long_discussion')
+            and row['family'] in _SHORT_QUERY_SEATS):
+        if phase == '检索':
+            return 200
+        if profile != 'compact' and phase in ('分析', '讨论'):
+            if profile == 'long_discussion' and phase == '讨论' and row['family'] == 'Gemini':
+                return catalog.phase_output(row)
+            return MAX_OUTPUT
     if autonomous and phase in _AUTONOMOUS_OUTPUT:
         return _AUTONOMOUS_OUTPUT[phase]
     extended, extra = _extension(row, auto_review, autonomous=autonomous)
     return extra if f'任务：{phase}\n' in extended else MAX_OUTPUT
 
 
-def _autonomous_reservation(rows):
-    """Worst case, rounded up for each individual dispatch, including all six reads."""
+def _autonomous_reservation(rows, *, profile=None, evidence_loop=False):
+    """Sum the input/output ceilings, rounding up for each possible dispatch."""
     seats = {row['family']: row for row in rows}
     micro = Decimal('0.000001')
-    return sum(token_cost(seats[family], _REVIEW_INPUT, _phase_output(seats[family], phase, True, True))
-               .quantize(micro, rounding=ROUND_CEILING) for phase, family in _AUTONOMOUS_ORDER)
+    bounds = _LOOP_INPUTS if evidence_loop else {}
+    order = _LOOP_ORDER if evidence_loop else _AUTONOMOUS_ORDER
+    return sum(token_cost(seats[family], bounds.get(phase, _REVIEW_INPUT),
+                          _phase_output(seats[family], phase, True, True, profile=profile))
+               .quantize(micro, rounding=ROUND_CEILING) for phase, family in order)
 
 
 def estimate(input_tokens=_MAX_BYTES + _OVERHEAD, output_tokens=MAX_OUTPUT, *, auto_review=False):
@@ -381,15 +416,21 @@ def _ledger(config, account):
     return ledger, scope
 
 
-def _plan(rows, auto_review, refresh, *, autonomous=False):
+def _plan(rows, auto_review, refresh, *, autonomous=False, profile=None, evidence_loop=False):
     """Reserve peak simultaneous liability, not 32 simultaneous dispatches.
 
     The engine runs one call at a time. Include earlier expected receipts
     (with full output caps) plus the *entire* next per-call reservation.
     Unusually large prior bills still meet the hard checks on every send.
     """
-    if (refresh and not auto_review) or (autonomous and (refresh or not auto_review)):
+    if ((refresh and not auto_review) or (autonomous and (refresh or not auto_review))
+            or (evidence_loop and not autonomous)):
         raise CloudError('service_changed')
+    if evidence_loop:
+        # No historical distribution for the two new stages. Hold the entire
+        # non-resetting turn allowance until unused slots are released. This
+        # is not a promise that every possible high-cost response will fit.
+        return len(_LOOP_ORDER), _Client._AUTONOMOUS_TURN_LIMIT
     seats = {r['family']: r for r in rows}
     phases = [] if refresh else ['检索', '分析', '讨论', '主笔', '表决']
     if autonomous:
@@ -403,7 +444,7 @@ def _plan(rows, auto_review, refresh, *, autonomous=False):
     for phase in phases:
         for family in (('GPT',) if phase in ('主笔', '修订') else _COUNTS):
             row = seats[family]
-            output = _phase_output(row, phase, auto_review, autonomous)
+            output = _phase_output(row, phase, auto_review, autonomous, profile=profile)
             inputs = _PLAN_INPUTS[phase][family in ('Claude', 'Gemini')]
             reserve = token_cost(row, bound, output).quantize(micro, rounding=ROUND_CEILING)
             peak = max(peak, settled + reserve)
@@ -412,7 +453,39 @@ def _plan(rows, auto_review, refresh, *, autonomous=False):
     return count, peak
 
 
-def _cache_plans(scope, rows, auto_review):
+def complex_question(run):
+    """Use the existing brief and explicit analytical needs, never question length."""
+    from joint_followup import _CONFLICT
+
+    study = run.get('study') or {}
+    scope = study.get('scope') or {}
+    focus = (study.get('brief') or {}).get('focus', '')
+    question = run.get('question', '')
+    return bool(scope.get('kind') in ('comparison', 'benchmark')
+                or len(scope.get('subjects') or ()) > 1
+                or '与' in focus or '、' in focus
+                or _CONFLICT.search(question)
+                or re.search(r'对比|比较|对标|情景|敏感性|权衡|反事实', question))
+
+
+def _output_plan(seats, old_peak, run):
+    """Use a fresh, fully priced directory. Neither cost bound may increase."""
+    rows = seats.values()
+    loop = run.get('joint', {}).get('loop_commercial') == 1
+    if all(r.get('max_cost_usd') == float(token_cost(r, MAX_INPUT, MAX_OUTPUT)) for r in rows):
+        previous = _autonomous_reservation(rows, evidence_loop=loop)
+        profiles = ('long_discussion', 'balanced') if complex_question(run) else ('compact',)
+        for profile in profiles:
+            if profile == 'long_discussion' and catalog.phase_output(seats['Gemini']) != 1024:
+                continue
+            _, peak = _plan(rows, True, False, autonomous=True, profile=profile, evidence_loop=loop)
+            if peak <= old_peak and _autonomous_reservation(rows, profile=profile, evidence_loop=loop) <= previous:
+                return profile, peak
+    # The new receipt format is still useful when only the old limits qualify.
+    return 'measured', old_peak
+
+
+def _cache_plans(scope, rows, auto_review, *, evidence_loop=False):
     """Cache only an expiring local price hint. Never authorize with it."""
     global _RECENT_PLAN
     amounts = {}
@@ -422,7 +495,68 @@ def _cache_plans(scope, rows, auto_review):
     if auto_review:
         count, peak = _plan(rows, True, False, autonomous=True)
         amounts[count] = float(peak)
+        if evidence_loop:
+            count, peak = _plan(rows, True, False, autonomous=True, evidence_loop=True)
+            amounts[count] = float(peak)
     _RECENT_PLAN = (scope, monotonic() + 300, amounts)
+
+
+def _loop_requested(run):
+    """A saved marker alone never opts a server or a follow-up into a larger turn."""
+    j = run['joint']
+    if not any(key in j for key in ('seat_loop_version', 'loop_commercial', 'loop_slots', 'loop_calls')):
+        return False
+    from joint_reopen import _protocol
+    versions = ('loop_commercial', 'autonomous', 'seat_flow_version', 'seat_output_version',
+                'seat_action_version', 'seat_recovery_version', 'seat_evidence_version')
+    if (not _protocol(j) or any(type(j.get(k)) is not int or j[k] != 1 for k in versions)
+            or j['loop_slots'] != 12 or j.get('auto_review') is not True
+            or j.get('private') or j.get('parent') or 'full_followup' in run or 'ballot_continuation' in run
+            or any(s.get('joint_upload') for s in run.get('sources', ()))
+            or type(run['config'].get('max_model_calls')) is not int
+            or run['config']['max_model_calls'] != len(_LOOP_ORDER)
+            or type(run['config'].get('max_tools')) is not int or run['config']['max_tools'] != 18
+            or run['config'].get('max_cost_usd') != float(TOTAL)):
+        raise CloudError('service_changed')
+    return True
+
+
+def sync_loop(client, run):
+    """Prune optional steps only. A checkpoint cannot add or replay a paid slot."""
+    if not isinstance(client, _Client):
+        return
+    with client._lock:
+        client._loop_ready = False
+        if client._loop and client._stopped:
+            raise ServiceError('本轮已停止。请先核对已发请求和费用，未继续调用。', code='joint_usage')
+        try:
+            if _loop_requested(run) != client._loop:
+                raise ValueError
+            if not client._loop:
+                return
+            from joint_reopen import commercial_order
+            order = commercial_order(run)
+            j = run['joint']
+            calls = j['calls']
+            records = calls[:6] + j['read_calls'] + calls[6:18] + j['loop_calls'] + calls[18:]
+            sent = [(c['phase'], c['seat']) for c in records]
+            n = len(sent)
+            remaining = order[n:]
+            # Require the unchanged six-seat opening and final review. Within
+            # the optional block only whole picks and the whole debate may go.
+            debates = [item for item in order if item[0] == '再讨论']
+            if (not client._hold or not client._config.evidence_loop or not client._autonomous
+                    or n != len(client._sent_tickets) or n != run['metrics']['model_calls']
+                    or n != len(client._responses) + len(client._prior_receipts)
+                    or sent != client._loop_sent or sent != order[:n]
+                    or order[:24] != list(_LOOP_ORDER[:24]) or order[-7:] != list(_LOOP_ORDER[-7:])
+                    or len(debates) not in (0, 6)
+                    or remaining != [slot for slot in client._order if slot in remaining]):
+                raise ValueError
+            client._order = remaining
+            client._loop_ready = bool(remaining and (n < 24 or j['phase'] >= 4))
+        except (ValueError, AttributeError, IndexError, KeyError, TypeError):
+            raise ServiceError('补查复议顺序与已发回执不符，已停止后续请求。', code='service_changed') from None
 
 
 def admit_turn(client, run, *, visitor=None):
@@ -436,10 +570,29 @@ def admit_turn(client, run, *, visitor=None):
         autonomous = j.get('autonomous') == 1
         if autonomous != client._autonomous:
             raise CloudError('service_changed')
-        count, planned = _plan(client._rows.values(), client._config.auto_review, 'refresh' in j,
-                               autonomous=autonomous)
-        if run['config'].get('max_model_calls') != (32 if autonomous else count):
+        loop = _loop_requested(run)
+        if loop and (not client._config.evidence_loop or not autonomous
+                     or any(type(obj.get(key)) is not int or obj[key] != 0
+                            for obj, key in ((j, 'phase'), (j, 'pos'), (run['metrics'], 'tool_calls'),
+                                             (run['metrics'], 'model_calls')))
+                     or any(j.get(key) != [] for key in ('calls', 'read_calls', 'loop_calls'))):
             raise CloudError('service_changed')
+        count, planned = _plan(client._rows.values(), client._config.auto_review, 'refresh' in j,
+                               autonomous=autonomous, evidence_loop=loop)
+        profile = None
+        if 'seat_flow_version' in j and (
+            type(j['seat_flow_version']) is not int or j['seat_flow_version'] != 1
+            or j.get('seat_output_version') != 1
+        ):
+            raise CloudError('service_changed')
+        if 'seat_output_version' in j:
+            if not autonomous or type(j['seat_output_version']) is not int or j['seat_output_version'] != 1:
+                raise CloudError('service_changed')
+            profile, planned = _output_plan(client._rows, planned, run)
+        if run['config'].get('max_model_calls') != (32 if autonomous and not loop else count):
+            raise CloudError('service_changed')
+        if loop and _autonomous_reservation(client._rows.values(), profile=profile, evidence_loop=True) > TOTAL:
+            raise CloudError('joint_limit')
         if autonomous and (j.get('private') or run['metrics']['model_calls'] != 0
                            or run['config']['max_cost_usd'] != float(TOTAL)
                            or run['config']['max_tools'] != 18):
@@ -453,6 +606,11 @@ def admit_turn(client, run, *, visitor=None):
             client._hold = client._ledger.hold_model_turn(
                 client._scope, 'server', 'lifetime', _limits(client._config),
                 calls=count, planned_usd=float(planned))
+            client._output_profile = profile
+            client._loop = loop
+            if loop:
+                client._order = list(_LOOP_ORDER)
+                client._remaining = {family: count + 3 for family, count in _COUNTS.items()}
         except ServiceError as exc:
             raise CloudError(_capacity_code(exc)) from None
         finally:
@@ -567,7 +725,7 @@ def make_client(config, *, operator=False, autonomous=False):
         ledger, scope = _ledger(config, account)
         if _eligible(rows, config._key) != frozenset(_COUNTS):
             raise CloudError('model_access')
-        _cache_plans(scope, rows, config.auto_review)
+        _cache_plans(scope, rows, config.auto_review, evidence_loop=config.evidence_loop)
         return _Client(config, rows, ledger, scope, autonomous=autonomous)
     except CloudError:
         raise
@@ -575,7 +733,7 @@ def make_client(config, *, operator=False, autonomous=False):
         raise CloudError('preflight_unavailable') from None
 
 
-def _request(spec, messages, key, *, auto_review=False, autonomous=False):
+def _request(spec, messages, key, *, auto_review=False, autonomous=False, profile=None, evidence_loop=False):
     if (type(messages) is not list or len(messages) != 2
             or any(type(m) is not dict or set(m) != {'role', 'content'}
                    or m['role'] != role or type(m['content']) is not str
@@ -587,19 +745,25 @@ def _request(spec, messages, key, *, auto_review=False, autonomous=False):
         raise CloudError('input_invalid')
     payload = wire._text_payload(spec, messages, key)
     header, newline, _ = messages[1]['content'].partition('\n')
-    if newline and header.startswith('任务：'):
-        payload['max_tokens'] = _phase_output(spec, header[3:], auto_review, autonomous)
+    phase = header[3:] if newline and header.startswith('任务：') else ''
+    if phase in _LOOP_PHASES and not (autonomous and evidence_loop):
+        raise CloudError('service_changed')
+    if phase:
+        payload['max_tokens'] = _phase_output(spec, phase, auto_review, autonomous, profile=profile)
     extra = 0
     if autonomous:
         from joint_actions52 import response_format
         fmt = response_format(messages[1]["content"])
+        if phase in _LOOP_PHASES and not fmt:
+            raise CloudError('input_invalid')
         if fmt:
             payload["response_format"] = fmt
             extra = len(wire._encode(fmt))
     body = wire._encode(payload)
     estimate_tokens = min(MAX_INPUT, len(wire._encode(messages)) + _OVERHEAD + extra)
-    if auto_review and estimate_tokens > _REVIEW_INPUT:
-        raise CloudError('input_invalid')
+    bound = _LOOP_INPUTS.get(phase, _REVIEW_INPUT) if evidence_loop else _REVIEW_INPUT
+    if auto_review and estimate_tokens > bound:
+        raise CloudError('input_limit' if evidence_loop else 'input_invalid')
     reserve = token_cost(spec, estimate_tokens, payload['max_tokens'])
     return body, reserve
 
@@ -617,12 +781,20 @@ class _Client:
         self._scope = scope
         self._hold = None
         self._visitor_hold = None
+        # Server only. The digest cannot redeem a guest start. These are
+        # historical usage tickets, never an unspent model reservation.
+        self._committed_start = None
+        self._sent_tickets = []
         self._lock = threading.Lock()
         self._responses = set()
         self._ballots = None
         self._prior_receipts = set()
         self._dispatched_phases = set()
         self._autonomous = autonomous
+        self._loop = bool(autonomous and config.evidence_loop)
+        self._loop_sent = []
+        self._loop_ready = False
+        self._output_profile = None
         # This live client owns one turn, including pauses. Never take a
         # remaining allowance from a project or a browser checkpoint.
         self._turn_liability = Decimal(0)
@@ -643,20 +815,22 @@ class _Client:
             raise CloudError('joint_unavailable') from None
 
     def _chat(self, family, messages, on_send):
+        from joint_engine import digest
         from research_tasks import publish_request_progress
         if self._config.public_lifetime:
             if not self._hold:
                 raise CloudError('joint_disabled')
         if self._stopped or not self._remaining.get(family):
             raise CloudError('joint_limit')
+        if self._loop and not self._loop_ready:
+            raise CloudError('service_changed')
         if on_send is not None and not callable(on_send):
             raise CloudError('input_invalid')
         spec = self._rows[family]
         key = self._config._key
         body, reserve = _request(spec, messages, key, auto_review=self._config.auto_review,
-                                 autonomous=self._autonomous)
+                                 autonomous=self._autonomous, profile=self._output_profile, evidence_loop=self._loop)
         if self._ballots is not None:
-            from joint_engine import digest
             if not self._ballots or self._ballots[0] != (family, digest(messages)):
                 raise CloudError('service_changed')
         payload = json.loads(body)
@@ -665,11 +839,12 @@ class _Client:
         if self._autonomous and (not self._order or self._order[0][1] != family
                                  or not header.startswith(f'任务：{self._order[0][0]}\n')):
             raise CloudError('service_changed')
+        input_cap = _LOOP_INPUTS.get(self._order[0][0], _REVIEW_INPUT) if self._loop else _REVIEW_INPUT
         if self._autonomous:
             # Hold the full admitted input bound for this dispatch, even if
             # the shared ledger estimates a lower cost for this prompt.
             micro = Decimal('0.000001')
-            exposure = token_cost(spec, _REVIEW_INPUT, cap).quantize(micro, rounding=ROUND_CEILING)
+            exposure = token_cost(spec, input_cap, cap).quantize(micro, rounding=ROUND_CEILING)
             if self._turn_liability + exposure > self._AUTONOMOUS_TURN_LIMIT:
                 raise CloudError('turn_budget')
         ballot = self._config.auto_review and family == 'Claude' and header.startswith(_BALLOT_PHASES)
@@ -702,6 +877,12 @@ class _Client:
         progress = None
         settlement = dict(error_code='joint_unavailable')
 
+        def failure(code):
+            error = CloudError(code)
+            if sent and self._output_profile:
+                error.max_tokens = cap
+            return error
+
         def dispatch():
             nonlocal sent, progress, ticket
             if sent:
@@ -718,12 +899,18 @@ class _Client:
                     raise CloudError(exc.code if exc.code in allowed else 'joint_unavailable') from None
             if self._visitor_hold:
                 visitor_quota.commit(self._visitor_hold)
+                self._committed_start = visitor_quota._identity('hold', self._visitor_hold)
                 self._visitor_hold = None
+            if self._autonomous:
+                self._sent_tickets.append(ticket)
             progress = publish_request_progress('model', 'started', requested_model=spec['model'])
             self._remaining[family] -= 1
             if self._autonomous:
                 self._turn_liability += exposure
-                self._order.pop(0)
+                slot = self._order.pop(0)
+                if self._loop:
+                    self._loop_sent.append(slot)
+                    self._loop_ready = False
             if self._ballots is not None:
                 self._ballots.pop(0)
             if phase:
@@ -731,7 +918,7 @@ class _Client:
             sent = True
 
         def settle_receipt(response_id, receipt):
-            if self._config.auto_review and receipt['usage']['prompt_tokens'] > _REVIEW_INPUT:
+            if self._config.auto_review and receipt['usage']['prompt_tokens'] > input_cap:
                 raise CloudError('usage_invalid', **receipt)
             cost = receipt['usage']['cost']
             if Decimal(str(cost)) > reserve:
@@ -757,11 +944,33 @@ class _Client:
                         settle_receipt(raw['id'], dict(usage=exc.usage, actual_model=exc.actual_model))
                 raise
             settle_receipt(response_id, receipt)
+            if self._output_profile and len(content) > 8192:
+                oversized = CloudError('response_invalid', **receipt)
+                oversized.size_rejected = True
+                raise oversized
             if (not content.strip() or len(content) > 8192 or key in content
                     or _SENSITIVE.search(content) or redact(content) != content):
                 raise CloudError('response_invalid', **receipt)
+            if self._output_profile:
+                receipt.update(max_tokens=cap, finish_reason='stop', verified_receipt=True)
             return dict(content=content.strip(), provider=provider, response_id=response_id, **receipt)
         except CloudError as exc:
+            if sent and self._output_profile:
+                exc.max_tokens = cap
+                # Raw transport exceptions can claim arbitrary usage. Only
+                # settle_receipt has validated the route, cost and unique ID.
+                if settlement.get('cost_usd') is not None:
+                    from joint_engine import digest
+                    reason = raw['choices'][0].get('finish_reason')
+                    exc.finish_reason = reason if reason in _FINISH_REASONS else 'unknown'
+                    exc.response_id_hash = digest(raw['id'])
+                    exc.verified_receipt = True
+            if self._loop and sent and settlement.get('cost_usd') is None:
+                # Even a normally recoverable HTTP failure is an unknown
+                # debit after dispatch. Keep the reservation and require
+                # reconciliation before *any* subsequent model request.
+                exc.verified_receipt = False
+                self._stopped = True
             settlement['error_code'] = exc.code
             if exc.code not in ('http_429', 'timeout', 'network_error', 'http_502', 'http_503', 'http_504',
                                 'incomplete', 'response_invalid'):
@@ -769,7 +978,7 @@ class _Client:
             raise
         except Exception:
             self._stopped = True
-            raise CloudError('joint_unavailable') from None
+            raise failure('joint_unavailable') from None
         finally:
             # Pre-dispatch cancellation or connection failure cannot incur a
             # generation charge. After dispatch retain any uncertain reservation.
@@ -786,7 +995,7 @@ class _Client:
             except Exception:
                 self._stopped = True
                 settlement['error_code'] = 'settlement_unavailable'
-                raise CloudError('settlement_unavailable') from None
+                raise failure('settlement_unavailable') from None
             finally:
                 if sent:
                     event = 'failed' if settlement.get('error_code') else 'completed'
